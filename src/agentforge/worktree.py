@@ -1,0 +1,286 @@
+"""Trusted Git worktree ownership, scope checks and checkpoint creation."""
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import unicodedata
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from .gate_engine import Observation
+from .gate_spec import GateError, path_matches, relative_path
+from .repository import _check_git_metadata, _directory, _entry, inspect_repository
+from .runtime import Candidate
+
+_COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})\Z")
+_BRANCH = re.compile(r"af-candidate/[a-z0-9][a-z0-9-]{0,62}\Z")
+_PROTECTED = (".agentforge", ".github", "tests", "gates", "AGENTS.md", ".gitignore", "pyproject.toml", "uv.lock")
+
+
+@dataclass(frozen=True)
+class Change:
+    status: str
+    path: str
+    previous: str | None = None
+
+    def paths(self) -> tuple[str, ...]:
+        return (self.path,) if self.previous is None else (self.previous, self.path)
+
+
+@dataclass(frozen=True)
+class OwnedWorktree:
+    repository: str
+    root: str
+    branch: str
+    baseline: str
+
+
+def _safe_paths(paths: list[str] | tuple[str, ...]) -> None:
+    seen = {}
+    for path in paths:
+        relative_path(path)
+        if unicodedata.normalize("NFC", path) != path:
+            raise GateError(f"Noncanonical Unicode path: {path!r}")
+        parts = path.split("/")
+        for end in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:end])
+            previous = seen.setdefault(prefix.casefold(), prefix)
+            if previous != prefix:
+                raise GateError(f"Ambiguous case variants: {previous!r} and {prefix!r}")
+
+
+class Worktrees:
+    """Manage a dedicated directory writable only by the trusted orchestrator."""
+
+    def __init__(self, directory: Path):
+        self.directory = _directory(directory)
+        self.hooks = self.directory / "disabled-hooks"
+        self.hooks.mkdir(exist_ok=True)
+        _directory(self.hooks)
+        executable = shutil.which("git")
+        if executable is None:
+            raise GateError("Git is unavailable")
+        self.git = str(Path(executable).resolve(strict=True))
+
+    def _git(self, root: Path, *args: str, accepted=(0,), input_data=None) -> subprocess.CompletedProcess:
+        _directory(self.hooks)
+        if any(self.hooks.iterdir()):
+            raise GateError("Git hook directory is not empty")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(
+            GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
+            GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        )
+        try:
+            result = subprocess.run(
+                [self.git, "--no-pager", "--no-replace-objects", "-c", f"core.hooksPath={self.hooks}",
+                 "-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "-c", "commit.gpgsign=false",
+                 "-c", "user.name=AgentForge Orchestrator", "-c", "user.email=agentforge@localhost",
+                 "-C", str(root), *args],
+                capture_output=True, check=False, env=env, input=input_data, timeout=30,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GateError(f"Git {args[0]} timed out") from exc
+        if result.returncode not in accepted:
+            detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()[:1024]
+            raise GateError(f"Git {args[0]} exited {result.returncode}: {detail}")
+        return result
+
+    def _commit(self, root: Path, sha: str) -> str:
+        if not _COMMIT.fullmatch(sha):
+            raise GateError("An exact commit SHA is required")
+        actual = self._git(root, "rev-parse", "--verify", sha + "^{commit}").stdout.decode("ascii").strip()
+        if actual != sha:
+            raise GateError("Requested snapshot is not the exact commit")
+        return actual
+
+    def _tree_paths(self, root: Path, sha: str) -> list[str]:
+        result = self._git(root, "ls-tree", "-r", "-z", sha).stdout
+        paths = []
+        for entry in result.split(b"\0"):
+            if not entry:
+                continue
+            metadata, name = entry.split(b"\t", 1)
+            if metadata.split(b" ", 1)[0] not in (b"100644", b"100755"):
+                raise GateError("Commit includes a symbolic link or unsupported Git entry")
+            paths.append(name.decode("utf-8"))
+        _safe_paths(paths)
+        return paths
+
+    def _check_filters(self, root: Path, paths: list[str], source: str | None = None) -> None:
+        if not paths:
+            return
+        args = ("--source=" + source,) if source else ()
+        data = "\0".join(paths).encode("utf-8") + b"\0"
+        attrs = self._git(root, "check-attr", *args, "-z", "--stdin", "filter", input_data=data).stdout
+        if any(value not in (b"unspecified", b"unset") for value in attrs.split(b"\0")[2::3]):
+            raise GateError("Git filter attributes are unsupported in candidate worktrees")
+
+    def create(self, repository: Path, baseline: str, *, branch: str | None = None) -> OwnedWorktree:
+        report = inspect_repository(repository)
+        if report.error or not report.valid:
+            raise GateError(report.error or "Invalid source repository")
+        source = _directory(repository)
+        self._commit(source, baseline)
+        paths = self._tree_paths(source, baseline)
+        self._check_filters(source, paths, baseline)
+        identifier = uuid4().hex
+        branch = branch if branch is not None else f"af-candidate/{identifier}"
+        if not _BRANCH.fullmatch(branch):
+            raise GateError("Invalid owned candidate branch")
+        root = self.directory / f"candidate-{identifier}"
+        if self.directory.is_relative_to(source) or source.is_relative_to(self.directory):
+            raise GateError("Worktree registry must be separate from the source repository")
+        self._git(source, "worktree", "add", "-b", branch, str(root), baseline)
+        owned = OwnedWorktree(str(source), str(root), branch, baseline)
+        with self._record(root).open("x", encoding="utf-8") as stream:
+            json.dump(asdict(owned), stream, sort_keys=True)
+        self._identity(owned)
+        return owned
+
+    def _record(self, root: Path) -> Path:
+        if root.parent != self.directory or not re.fullmatch(r"candidate-[a-f0-9]{32}", root.name):
+            raise GateError("Worktree is outside the owned registry")
+        return self.directory / (root.name + ".json")
+
+    @staticmethod
+    def _pointer(path: Path) -> str:
+        _entry(path, directory=False)
+        if path.stat().st_size > 8192:
+            raise GateError("Git metadata pointer is too large")
+        return path.read_text(encoding="utf-8").rstrip("\r\n")
+
+    def _identity(self, owned: OwnedWorktree) -> Path:
+        root = _directory(Path(owned.root))
+        record = self._record(root)
+        if json.loads(self._pointer(record)) != asdict(owned):
+            raise GateError("Worktree ownership record differs")
+        source = _directory(Path(owned.repository))
+        common = _directory(source / ".git")
+        _check_git_metadata(common)
+        metadata = _directory(common / "worktrees" / root.name)
+        pointer = self._pointer(root / ".git")
+        if (not pointer.startswith("gitdir: ") or Path(pointer[8:]) != metadata
+                or Path(self._pointer(metadata / "gitdir")) != root / ".git"
+                or self._pointer(metadata / "commondir") != "../.."):
+            raise GateError("Worktree Git metadata relationship differs")
+        actual = self._git(root, "rev-parse", "--show-toplevel").stdout.decode("utf-8").strip()
+        branch = self._git(root, "symbolic-ref", "--short", "HEAD").stdout.decode("utf-8").strip()
+        if Path(actual) != root or branch != owned.branch:
+            raise GateError("Worktree identity or branch changed")
+        self._commit(source, owned.baseline)
+        return root
+
+    def _files(self, root: Path) -> list[str]:
+        paths = []
+        pending = [root]
+        while pending:
+            folder = pending.pop()
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if path == root / ".git":
+                        continue
+                    relative = relative_path(path.relative_to(root).as_posix())
+                    paths.append(relative)
+                    info = _entry(path, directory=None)
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                    elif info.st_nlink != 1:
+                        raise GateError(f"Candidate has a hard-linked file: {relative}")
+        _safe_paths(paths)
+        return paths
+
+    def inspect(self, owned: OwnedWorktree) -> tuple[Change, ...]:
+        root = self._identity(owned)
+        paths = self._files(root)
+        flags = self._git(root, "ls-files", "-v", "-z").stdout.split(b"\0")
+        if any(entry[:1] == b"S" or entry[:1].islower() for entry in flags):
+            raise GateError("Candidate uses hidden index flags")
+        tracked = self._git(root, "ls-files", "--stage", "-z").stdout.split(b"\0")
+        if any(entry and entry.split(b" ", 1)[0] not in (b"100644", b"100755") for entry in tracked):
+            raise GateError("Candidate index contains unsupported Git entries")
+        paths.extend(entry[2:].decode("utf-8") for entry in flags if entry)
+        _safe_paths(paths)
+        self._check_filters(root, paths)
+        raw = self._git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored").stdout
+        entries = iter(raw.decode("utf-8").rstrip("\0").split("\0")) if raw else iter(())
+        changes = []
+        for entry in entries:
+            status, path = entry[:2], entry[3:]
+            previous = next(entries) if "R" in status or "C" in status else None
+            changes.append(Change(status, path.rstrip("/") if status == "!!" else path, previous))
+        _safe_paths([path for change in changes for path in change.paths()])
+        return tuple(changes)
+
+    def _committed(self, root: Path, baseline: str, candidate: str) -> tuple[Change, ...]:
+        raw = self._git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z",
+                        "--find-renames", baseline, candidate, "--").stdout
+        entries = iter(raw.decode("utf-8").rstrip("\0").split("\0")) if raw else iter(())
+        changes = []
+        for status in entries:
+            path = next(entries)
+            if status.startswith(("R", "C")):
+                changes.append(Change(status, next(entries), path))
+            else:
+                changes.append(Change(status, path))
+        return tuple(changes)
+
+    @staticmethod
+    def _scope(changes: tuple[Change, ...], scope: tuple[str, ...], protected: tuple[str, ...]) -> None:
+        _safe_paths((*scope, *protected))
+        for change in changes:
+            if change.status == "!!":
+                raise GateError("Candidate contains ignored content")
+            for path in change.paths():
+                relative_path(path)
+                if Path(path).name.casefold() == ".gitattributes" or any(
+                    path_matches(path.casefold(), prefix.casefold()) for prefix in (*_PROTECTED, *protected)
+                ):
+                    raise GateError(f"Protected candidate path: {path}")
+                if not any(path_matches(path, allowed) for allowed in scope):
+                    raise GateError(f"Candidate path is outside approved scope: {path}")
+
+    def checkpoint(
+        self, owned: OwnedWorktree, scope: tuple[str, ...], message: str, *, protected: tuple[str, ...] = (),
+    ) -> str:
+        root = self._identity(owned)
+        self._scope(self.inspect(owned), scope, protected)
+        current = self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip()
+        self._git(root, "merge-base", "--is-ancestor", owned.baseline, current)
+        self._scope(self._committed(root, owned.baseline, current), scope, protected)
+        self._git(root, "add", "-A", "--", ".")
+        self._scope(self.inspect(owned), scope, protected)
+        self._git(root, "commit", "-m", message)
+        sha = self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip()
+        self.observe(owned, Candidate(sha=sha, baseline_sha=owned.baseline, plan_revision=1), scope,
+                     protected=protected)
+        return sha
+
+    def observe(
+        self, owned: OwnedWorktree, candidate: Candidate, scope: tuple[str, ...], *, protected: tuple[str, ...] = (),
+    ) -> Observation:
+        root = self._identity(owned)
+        if candidate.baseline_sha != owned.baseline:
+            raise GateError("Candidate baseline is not the owned worktree baseline")
+        sha = self._commit(root, candidate.sha)
+        if self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip() != sha or self.inspect(owned):
+            raise GateError("Worktree is not clean at the exact candidate")
+        self._git(root, "merge-base", "--is-ancestor", owned.baseline, sha)
+        self._tree_paths(root, sha)
+        changes = self._committed(root, owned.baseline, sha)
+        self._scope(changes, scope, protected)
+        return Observation(root, candidate, tuple(sorted({path for item in changes for path in item.paths()})))
+
+    def cleanup(self, owned: OwnedWorktree, *, confirmed: bool = False) -> None:
+        if not confirmed:
+            raise GateError("Cleaning up a worktree requires confirmation")
+        root = self._identity(owned)
+        if self.inspect(owned):
+            raise GateError("Refusing to remove a changed worktree")
+        self._git(Path(owned.repository), "worktree", "remove", str(root))
+        self._record(root).unlink()
