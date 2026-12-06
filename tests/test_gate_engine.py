@@ -97,6 +97,30 @@ def test_snapshot_mismatch_and_cancel(fixture):
     cancel.set()
     assert store.read(gate_engine.run(context, *command("pass"), lambda: observation, cancel=cancel)).outcome == "INTERRUPTED"
 
+    declaration, gate, policy = command("pass")
+
+    class ChangedDeclaration:
+        def run(self, *args):
+            declaration.argv.append("changed during execution")
+            return engine.ProcessResult("EXITED", 0)
+
+    changed = engine.GateEngine(store, ChangedDeclaration()).run(
+        context, declaration, gate, policy, lambda: observation,
+    )
+    assert store.read(changed).diagnostic_code == "snapshot_changed"
+
+
+def test_explicit_skip_never_launches_the_executor(fixture):
+    class NoExecutor:
+        def run(self, *args):
+            pytest.fail("Skipped gates cannot start an executor")
+
+    store, context, observation = fixture
+    gate_engine = engine.GateEngine(store, NoExecutor())
+    receipt = gate_engine.run(context, *command("pass"), lambda: observation, skip_reason="Fixture unavailable")
+    record = store.read(receipt)
+    assert (record.outcome, record.exit_code, record.diagnostic) == ("SKIPPED", None, "Fixture unavailable")
+
 
 @pytest.mark.parametrize(
     ("code", "timeout", "limit", "outcome"),

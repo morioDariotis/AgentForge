@@ -33,7 +33,7 @@ from .gate_spec import (
 )
 from .portable import GateSpec
 from .repository import _directory
-from .runtime import Candidate, DependencyAcceptance, Digest, Review
+from .runtime import Candidate, DependencyAcceptance, Digest, Review, gate_digest
 
 Outcome = Literal["PASS", "FAIL", "ERROR", "TIMEOUT", "REVIEW_REQUIRED", "SKIPPED", "INTERRUPTED"]
 _SECRET = re.compile(
@@ -234,9 +234,12 @@ class GateEngine:
     def run(
         self, context: GateContext, declaration: GateSpec, gate: TrustedGate,
         policy: ExecutionPolicy, observe: Callable[[], Observation], *, cancel: Event | None = None,
+        skip_reason: str | None = None,
     ) -> Receipt:
         cancel = cancel if cancel is not None else Event()
         context = GateContext.model_validate_json(context.model_dump_json())
+        if any(redact(text) != text for text in (context.project_id, context.task_id, gate.id, *context.dependencies)):
+            raise GateError("Evidence identifiers contain suspected credentials or control characters")
         started = datetime.now(UTC)
         begin = monotonic()
         outputs = {}
@@ -253,6 +256,10 @@ class GateEngine:
             cwd = str(directory)
             if cancel.is_set():
                 outcome, code, detail = "INTERRUPTED", "cancelled", "Cancellation requested"
+            elif skip_reason is not None:
+                if not skip_reason.strip():
+                    raise GateError("A skipped gate requires an explicit reason")
+                outcome, code, detail = "SKIPPED", "skipped", skip_reason
             elif isinstance(gate, CommandGate):
                 argv = (gate.invocation.executable, *gate.invocation.arguments)
                 if any(redact(arg) != arg for arg in argv):
@@ -285,6 +292,7 @@ class GateEngine:
                 outcome, code, detail = "REVIEW_REQUIRED", "manual_review", "Independent review required"
             after = observe()
             if (after != before or fingerprint(after.candidate) != observed
+                    or gate_digest(declaration) != gate.declaration_digest
                     or fingerprint(gate) != definition_digest or fingerprint(policy) != policy_digest):
                 outcome, code, detail = "ERROR", "snapshot_changed", "Candidate, definition or policy changed"
                 outputs.clear()

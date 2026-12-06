@@ -151,13 +151,14 @@ class AcceptanceService:
 
     def verify(
         self, approval: GateApproval, gate_id: str, *, candidate: Candidate | None = None,
-        cancel: Event | None = None,
+        cancel: Event | None = None, skip_reason: str | None = None,
     ) -> Receipt:
         view = self.runtime.view()
         context, declarations, gates = self._session(view, approval, candidate)
         gate = self._gate(gates, gate_id)
         receipt = self.engine.run(context, declarations[gate_id], gate, approval.policy,
-                                  lambda: self._observe(approval, context.candidate), cancel=cancel)
+                                  lambda: self._observe(approval, context.candidate),
+                                  cancel=cancel, skip_reason=skip_reason)
         self._attach(approval, view, context, declarations[gate_id], gate, receipt)
         return receipt
 
