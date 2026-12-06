@@ -20,7 +20,6 @@ from .gate_spec import (
 )
 from .portable import GateSpec
 from .runtime import (
-    BlockingReason,
     Candidate,
     Conflict,
     Digest,
@@ -72,13 +71,17 @@ class AcceptanceService:
         self.owned = owned
         self.engine = engine
 
-    def _observe(self, approval: GateApproval, candidate: Candidate):
+    def _observe(self, approval: GateApproval, context: GateContext):
         return self.worktrees.observe(
-            self.owned, candidate, approval.scope, protected=approval.protected,
+            self.owned, context.candidate, approval.scope, protected=approval.protected,
             approval=approval.protected_approval,
+            prerequisites=tuple(item.candidate.sha for item in context.dependencies.values()),
+            milestone=approval.subject == "milestone",
         )
 
     def _session(self, view: View, approval: GateApproval, candidate: Candidate | None):
+        if view.verification is not None:
+            raise Conflict("Outstanding verification requires explicit reconciliation")
         if (
             Path(view.repository) != Path(self.owned.repository) or approval.project_id != view.project_id
             or approval.revision != view.plan.revision or approval.baseline_sha != view.baseline_sha
@@ -136,10 +139,15 @@ class AcceptanceService:
                 declaration.type, declaration.required, gate_digest(declaration),
             ):
                 raise GateError("Approved gate definition differs from the active declaration")
+        composition = self.worktrees.composition(
+            self.owned, candidate, tuple(item.candidate.sha for item in dependencies.values()),
+            milestone=approval.subject == "milestone",
+        )
         context = GateContext(
             project_id=view.project_id, task_id=approval.identifier, subject=approval.subject,
             attempt_version=attempt, candidate=candidate, dependencies=dependencies,
             verification_version=view.version, approval_digest=fingerprint(approval),
+            composition_digest=composition.digest,
         )
         return context, declarations, gates
 
@@ -156,8 +164,18 @@ class AcceptanceService:
         view = self.runtime.view()
         context, declarations, gates = self._session(view, approval, candidate)
         gate = self._gate(gates, gate_id)
+        if gate.kind == "command" and skip_reason is None:
+            verification_id = self.runtime.begin_verification(
+                approval.subject, approval.identifier, context.candidate, gate_id, expected=view.version,
+            )
+            view = self.runtime.view()
+            if view.version != verification_id:
+                raise Conflict("Runtime changed before launch. Reconcile the outstanding verification")
+            context = context.model_copy(update={
+                "verification_id": verification_id, "verification_version": verification_id,
+            })
         receipt = self.engine.run(context, declarations[gate_id], gate, approval.policy,
-                                  lambda: self._observe(approval, context.candidate),
+                                  lambda: self._observe(approval, context),
                                   cancel=cancel, skip_reason=skip_reason)
         self._attach(approval, view, context, declarations[gate_id], gate, receipt)
         return receipt
@@ -167,7 +185,9 @@ class AcceptanceService:
     ) -> Evidence:
         evidence = self.engine.store.read(receipt)
         if (
-            evidence.context.model_copy(update={"verification_version": context.verification_version}) != context
+            evidence.context.model_copy(update={
+                "verification_version": context.verification_version, "verification_id": context.verification_id,
+            }) != context
             or evidence.context.verification_version is None
             or evidence.context.verification_version > context.verification_version
             or evidence.gate_id != gate.id or evidence.definition_digest != fingerprint(gate)
@@ -185,11 +205,12 @@ class AcceptanceService:
         gate: TrustedGate, receipt: Receipt,
     ) -> None:
         evidence = self._validate(approval, context, gate, receipt)
-        if evidence.context.verification_version != view.version:
+        if (evidence.context.verification_version != view.version
+                or evidence.context.verification_id != context.verification_id):
             raise Conflict("Gate result was produced for a stale runtime version")
         # A failed observation can still be recorded as non-PASS for diagnostics.
         if evidence.outcome in ("PASS", "REVIEW_REQUIRED"):
-            observation = self._observe(approval, context.candidate)
+            observation = self._observe(approval, context)
             authorize(declaration, gate, approval.policy, observation.worktree)
         verdict = "ERROR" if evidence.outcome == "INTERRUPTED" else evidence.outcome
         result = GateEvidence(
@@ -197,16 +218,22 @@ class AcceptanceService:
             definition_digest=gate_digest(declaration), reference=_reference(receipt),
             attempt_version=context.attempt_version,
         )
-        uncertainty = evidence.outcome in ("INTERRUPTED", "TIMEOUT") or evidence.diagnostic_code == "output_limit"
-        blocker = BlockingReason(
-            kind="VERIFICATION", detail="Gate process state requires operator reconciliation",
-        ) if uncertainty else None
+        uncertain = evidence.process_state == "UNCERTAIN"
         if approval.subject == "task":
-            self.runtime.record_gate(approval.identifier, result, expected=view.version, blocker=blocker)
+            self.runtime.record_gate(
+                approval.identifier, result, expected=view.version,
+                verification_id=context.verification_id, uncertain=uncertain,
+            )
         else:
             self.runtime.record_milestone_gate(
-                approval.identifier, result, expected=view.version, dependencies=context.dependencies, blocker=blocker,
+                approval.identifier, result, expected=view.version, dependencies=context.dependencies,
+                verification_id=context.verification_id, uncertain=uncertain,
             )
+
+    def reconcile(self, verification_id: int, decision: Review) -> None:
+        if any(redact(text) != text for text in (decision.reviewer, decision.reference)):
+            raise GateError("Reconciliation metadata contains suspected credentials or control characters")
+        self.runtime.reconcile_verification(verification_id, decision, expected=self.runtime.view().version)
 
     @staticmethod
     def _results(view: View, approval: GateApproval) -> dict[str, GateEvidence]:
@@ -228,7 +255,7 @@ class AcceptanceService:
         self._validate(approval, context, gate, receipt)
         if pending.outcome != "REVIEW_REQUIRED":
             raise GateError("Manual gate is not pending review")
-        self._observe(approval, context.candidate)
+        self._observe(approval, context)
         now = datetime.now(UTC).isoformat()
         decided = pending.model_copy(update={
             "context": context, "outcome": "PASS" if passed else "FAIL", "manual_review": decision,
@@ -241,7 +268,7 @@ class AcceptanceService:
 
     def _ticket(self, view: View, approval: GateApproval) -> tuple[ReviewTicket, GateContext]:
         context, declarations, gates = self._session(view, approval, None)
-        observation = self._observe(approval, context.candidate)
+        observation = self._observe(approval, context)
         results = self._results(view, approval)
         if results.keys() - gates.keys():
             raise GateError("Runtime has results outside the approved gate set")

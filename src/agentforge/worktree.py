@@ -1,5 +1,6 @@
 """Trusted Git worktree ownership, scope checks and checkpoint creation."""
 
+import hashlib
 import json
 import os
 import re
@@ -37,6 +38,13 @@ class OwnedWorktree:
     root: str
     branch: str
     baseline: str
+
+
+@dataclass(frozen=True)
+class Composition:
+    digest: str
+    changes: tuple[Change, ...]
+    cumulative: tuple[Change, ...]
 
 
 class ProtectedApproval(TrustedModel):
@@ -104,18 +112,22 @@ class Worktrees:
             raise GateError("Requested snapshot is not the exact commit")
         return actual
 
-    def _tree_paths(self, root: Path, sha: str) -> list[str]:
+    def _tree_entries(self, root: Path, sha: str) -> dict[str, tuple[bytes, bytes]]:
         result = self._git(root, "ls-tree", "-r", "-z", sha).stdout
-        paths = []
+        entries = {}
         for entry in result.split(b"\0"):
             if not entry:
                 continue
             metadata, name = entry.split(b"\t", 1)
-            if metadata.split(b" ", 1)[0] not in (b"100644", b"100755"):
+            mode, kind, oid = metadata.split()
+            if mode not in (b"100644", b"100755") or kind != b"blob":
                 raise GateError("Commit includes a symbolic link or unsupported Git entry")
-            paths.append(name.decode("utf-8"))
-        _safe_paths(paths)
-        return paths
+            entries[name.decode("utf-8")] = (mode, oid)
+        _safe_paths(list(entries))
+        return entries
+
+    def _tree_paths(self, root: Path, sha: str) -> list[str]:
+        return list(self._tree_entries(root, sha))
 
     def _check_filters(self, root: Path, paths: list[str], source: str | None = None) -> None:
         if not paths:
@@ -126,14 +138,18 @@ class Worktrees:
         if any(value not in (b"unspecified", b"unset") for value in attrs.split(b"\0")[2::3]):
             raise GateError("Git filter attributes are unsupported in candidate worktrees")
 
-    def create(self, repository: Path, baseline: str, *, branch: str | None = None) -> OwnedWorktree:
+    def create(
+        self, repository: Path, baseline: str, *, branch: str | None = None, start: str | None = None,
+    ) -> OwnedWorktree:
         report = inspect_repository(repository)
         if report.error or not report.valid:
             raise GateError(report.error or "Invalid source repository")
         source = _directory(repository)
         self._commit(source, baseline)
-        paths = self._tree_paths(source, baseline)
-        self._check_filters(source, paths, baseline)
+        start = baseline if start is None else self._commit(source, start)
+        self._require_ancestor(source, baseline, start)
+        paths = self._tree_paths(source, start)
+        self._check_filters(source, paths, start)
         identifier = uuid4().hex
         branch = branch if branch is not None else f"af-candidate/{identifier}"
         if not _BRANCH.fullmatch(branch):
@@ -143,7 +159,7 @@ class Worktrees:
             raise GateError("Candidate worktree path already exists")
         if self.directory.is_relative_to(source) or source.is_relative_to(self.directory):
             raise GateError("Worktree registry must be separate from the source repository")
-        self._git(source, "worktree", "add", "-b", branch, str(root), baseline)
+        self._git(source, "worktree", "add", "-b", branch, str(root), start)
         owned = OwnedWorktree(str(source), str(root), branch, baseline)
         with self._record(root).open("x", encoding="utf-8") as stream:
             json.dump(asdict(owned), stream, sort_keys=True)
@@ -238,12 +254,143 @@ class Worktrees:
                 changes.append(Change(status, path))
         return tuple(changes)
 
+    def _is_ancestor(self, root: Path, older: str, newer: str) -> bool:
+        return self._git(root, "merge-base", "--is-ancestor", older, newer, accepted=(0, 1)).returncode == 0
+
+    def _require_ancestor(self, root: Path, older: str, newer: str) -> None:
+        if not self._is_ancestor(root, older, newer):
+            raise GateError(f"Candidate history is missing required ancestor {older}")
+
+    def composition(
+        self, owned: OwnedWorktree, candidate: Candidate, prerequisites: tuple[str, ...], *, milestone: bool = False,
+    ) -> Composition:
+        return self._composition(self._identity(owned), owned, candidate, prerequisites, milestone)
+
+    def _composition(
+        self, root: Path, owned: OwnedWorktree, candidate: Candidate,
+        prerequisites: tuple[str, ...], milestone: bool,
+    ) -> Composition:
+        if candidate.baseline_sha != owned.baseline:
+            raise GateError("Candidate baseline is not the owned worktree baseline")
+        sha = self._commit(root, candidate.sha)
+        self._require_ancestor(root, owned.baseline, sha)
+        commits = sorted(set(prerequisites))
+        for commit in commits:
+            self._commit(root, commit)
+            self._require_ancestor(root, owned.baseline, commit)
+            self._require_ancestor(root, commit, sha)
+        cumulative = self._committed(root, owned.baseline, sha)
+        frontier = []
+        changes = cumulative
+        if commits and not milestone:
+            frontier = [commit for commit in commits if not any(
+                commit != other and self._is_ancestor(root, commit, other) for other in commits
+            )]
+            baseline = self._tree_entries(root, owned.baseline)
+            inherited = {}
+            for commit in frontier:
+                snapshot = self._tree_entries(root, commit)
+                for path in baseline.keys() | snapshot.keys():
+                    value = snapshot.get(path)
+                    if value != baseline.get(path):
+                        if path in inherited and inherited[path] != value:
+                            raise GateError(f"Divergent prerequisites changed the same path: {path}")
+                        inherited[path] = value
+            expected = baseline | inherited
+            actual = self._tree_entries(root, sha)
+            changes = tuple(
+                Change("M", path) for path in sorted(expected.keys() | actual.keys())
+                if expected.get(path) != actual.get(path)
+            )
+        material = json.dumps({
+            "candidate": sha, "baseline": owned.baseline, "prerequisites": commits,
+            "frontier": frontier, "milestone": milestone, "changes": [asdict(item) for item in changes],
+        }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return Composition(hashlib.sha256(material).hexdigest(), changes, cumulative)
+
+    def _blob_rules(self, root: Path, paths: list[str]) -> dict[str, dict[str, str]]:
+        if not paths:
+            return {}
+        names = ("text", "eol", "filter", "ident", "working-tree-encoding", "crlf")
+        data = "\0".join(paths).encode("utf-8") + b"\0"
+        result = self._git(root, "check-attr", "-z", "--stdin", *names, input_data=data).stdout
+        fields = result.decode("utf-8").split("\0")
+        rules = {path: {} for path in paths}
+        for path, name, value in zip(fields[0:-1:3], fields[1::3], fields[2::3], strict=True):
+            rules[path][name] = value
+        for path, attrs in rules.items():
+            if any(attrs[name] not in ("unspecified", "unset") for name in names[2:]):
+                raise GateError(f"Unsupported Git content transformation: {path}")
+            if attrs["text"] not in ("unspecified", "unset", "set", "auto"):
+                raise GateError(f"Unsupported Git text attribute: {path}")
+            if attrs["eol"] not in ("unspecified", "lf", "crlf"):
+                raise GateError(f"Unsupported Git eol attribute: {path}")
+            if attrs["text"] == "unset" and attrs["eol"] != "unspecified":
+                raise GateError(f"Conflicting Git text and eol attributes: {path}")
+        return rules
+
+    def _config(self, root: Path, key: str, default: str) -> str:
+        value = self._git(root, "config", "--get", key, accepted=(0, 1))
+        return value.stdout.decode("utf-8").strip().lower() if value.returncode == 0 else default
+
+    def _verify_content(self, root: Path, entries: dict[str, tuple[bytes, bytes]]) -> None:
+        raw = self._git(root, "ls-files", "--stage", "-z").stdout
+        index = {}
+        for entry in raw.split(b"\0"):
+            if entry:
+                metadata, path = entry.split(b"\t", 1)
+                mode, oid, stage = metadata.split()
+                if stage != b"0":
+                    raise GateError("Candidate index contains unmerged entries")
+                index[path.decode("utf-8")] = (mode, oid)
+        if index != entries:
+            raise GateError("Candidate index differs from the committed tree")
+        rules = self._blob_rules(root, list(entries))
+        algorithm = self._git(root, "rev-parse", "--show-object-format").stdout.decode("ascii").strip()
+        if algorithm not in ("sha1", "sha256"):
+            raise GateError("Unsupported Git object format")
+        autocrlf = self._config(root, "core.autocrlf", "false")
+        eol = self._config(root, "core.eol", "native")
+        if autocrlf not in ("true", "false", "input") or eol not in ("lf", "crlf", "native"):
+            raise GateError("Unsupported Git line-ending configuration")
+        for name, (mode, oid) in entries.items():
+            path = root / name
+            _directory(path.parent)
+            info = _entry(path, directory=False)
+            if info.st_nlink != 1:
+                raise GateError(f"Candidate has a hard-linked file: {name}")
+            if os.name != "nt" and bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+                raise GateError(f"Candidate executable mode differs from the committed tree: {name}")
+            with path.open("rb") as stream:
+                digest = hashlib.new(algorithm, f"blob {os.fstat(stream.fileno()).st_size}\0".encode("ascii"))
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest().encode("ascii") == oid:
+                continue
+            attrs = rules[name]
+            converts = attrs["text"] in ("set", "auto") or autocrlf == "true"
+            native_crlf = autocrlf == "true" or (
+                autocrlf == "false" and (eol == "crlf" or (eol == "native" and os.name == "nt"))
+            )
+            crlf = attrs["eol"] == "crlf" or (
+                attrs["eol"] == "unspecified" and attrs["text"] != "unset" and converts and native_crlf
+            )
+            if crlf:
+                with path.open("rb") as stream:
+                    contents = stream.read(16_777_217)
+                flattened = contents.replace(b"\r\n", b"")
+                if len(contents) <= 16_777_216 and b"\r" not in flattened and b"\n" not in flattened:
+                    actual = self._git(root, "hash-object", f"--path={name}", "--stdin", input_data=contents).stdout.strip()
+                    if actual == oid:
+                        continue
+            raise GateError(f"Candidate file content differs from the committed blob: {name}")
+
     @staticmethod
     def _scope(
-        changes: tuple[Change, ...], scope: tuple[str, ...], protected: tuple[str, ...],
+        changes: tuple[Change, ...], scope: tuple[str, ...] | None, protected: tuple[str, ...],
         approval: ProtectedApproval | None = None,
     ) -> None:
-        _safe_paths((*scope, *protected, *(approval.paths if approval else ())))
+        _safe_paths((*(scope or ()), *protected, *(approval.paths if approval else ())))
         for change in changes:
             if change.status == "!!":
                 raise GateError("Candidate contains ignored content")
@@ -255,18 +402,21 @@ class Worktrees:
                     path_matches(path.casefold(), prefix.casefold()) for prefix in (*_PROTECTED, *protected)
                 ) and (approval is None or path not in approval.paths):
                     raise GateError(f"Protected candidate path: {path}")
-                if not any(path_matches(path, allowed) for allowed in scope):
+                if scope is not None and not any(path_matches(path, allowed) for allowed in scope):
                     raise GateError(f"Candidate path is outside approved scope: {path}")
 
     def checkpoint(
         self, owned: OwnedWorktree, scope: tuple[str, ...], message: str, *, protected: tuple[str, ...] = (),
-        approval: ProtectedApproval | None = None,
+        approval: ProtectedApproval | None = None, prerequisites: tuple[str, ...] = (),
     ) -> str:
         root = self._identity(owned)
         self._scope(self.inspect(owned), scope, protected, approval)
         current = self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip()
-        self._git(root, "merge-base", "--is-ancestor", owned.baseline, current)
-        self._scope(self._committed(root, owned.baseline, current), scope, protected, approval)
+        parent = self._composition(root, owned, Candidate(
+            sha=current, baseline_sha=owned.baseline, plan_revision=1,
+        ), prerequisites, False)
+        self._scope(parent.cumulative, None, protected, approval)
+        self._scope(parent.changes, scope, protected, approval)
         self._git(root, "add", "-A", "--", ".")
         self._scope(self.inspect(owned), scope, protected, approval)
         tree = self._git(root, "write-tree").stdout.decode("ascii").strip()
@@ -276,32 +426,33 @@ class Worktrees:
         if tree == parent_tree:
             raise GateError("No candidate changes to checkpoint")
         self._tree_paths(root, tree)
-        self._scope(self._committed(root, owned.baseline, tree), scope, protected, approval)
+        self._scope(self._committed(root, current, tree), scope, protected, approval)
         sha = self._git(root, "commit-tree", tree, "-p", current, "-m", message).stdout.decode("ascii").strip()
         self._git(root, "update-ref", "refs/heads/" + owned.branch, sha, current)
         self.observe(owned, Candidate(sha=sha, baseline_sha=owned.baseline, plan_revision=1), scope,
-                     protected=protected, approval=approval)
+                     protected=protected, approval=approval, prerequisites=prerequisites)
         return sha
 
     def observe(
         self, owned: OwnedWorktree, candidate: Candidate, scope: tuple[str, ...], *, protected: tuple[str, ...] = (),
-        approval: ProtectedApproval | None = None,
+        approval: ProtectedApproval | None = None, prerequisites: tuple[str, ...] = (), milestone: bool = False,
     ) -> Observation:
         root = self._identity(owned)
-        if candidate.baseline_sha != owned.baseline:
-            raise GateError("Candidate baseline is not the owned worktree baseline")
-        sha = self._commit(root, candidate.sha)
+        composition = self._composition(root, owned, candidate, prerequisites, milestone)
+        sha = candidate.sha
         if self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip() != sha or self.inspect(owned):
             raise GateError("Worktree is not clean at the exact candidate")
-        self._git(root, "merge-base", "--is-ancestor", owned.baseline, sha)
-        self._tree_paths(root, sha)
-        changes = self._committed(root, owned.baseline, sha)
-        self._scope(changes, scope, protected, approval)
+        self._verify_content(root, self._tree_entries(root, sha))
+        self._scope(composition.cumulative, None, protected, approval)
+        self._scope(composition.changes, scope, protected, approval)
         if approval is not None:
             tree = self._git(root, "rev-parse", sha + "^{tree}").stdout.decode("ascii").strip()
             if tree != approval.tree:
                 raise GateError("Candidate tree does not match the independently approved protected changes")
-        return Observation(root, candidate, tuple(sorted({path for item in changes for path in item.paths()})))
+        return Observation(
+            root, candidate, tuple(sorted({path for item in composition.changes for path in item.paths()})),
+            composition.digest,
+        )
 
     def cleanup(self, owned: OwnedWorktree, *, confirmed: bool = False) -> None:
         if not confirmed:

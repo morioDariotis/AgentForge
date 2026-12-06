@@ -1,4 +1,5 @@
 import hashlib
+import io
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -110,6 +111,42 @@ def test_snapshot_mismatch_and_cancel(fixture):
     assert store.read(changed).diagnostic_code == "snapshot_changed"
 
 
+def test_timeout_uncertainty_survives_snapshot_mismatch(fixture):
+    store, context, observation = fixture
+    gate_engine = engine.GateEngine(store, FixtureExecutor(engine.ProcessResult("TIMEOUT")))
+    changed = engine.Observation(observation.worktree, observation.candidate, ("changed",))
+    snapshots = iter((observation, changed))
+    record = store.read(gate_engine.run(context, *command("pass"), lambda: next(snapshots)))
+    assert (record.outcome, record.diagnostic_code, record.process_state) == (
+        "ERROR", "snapshot_changed", "UNCERTAIN",
+    )
+
+
+def test_output_read_failure_after_launch_is_uncertain(monkeypatch, tmp_path):
+    class BrokenOutput(io.BytesIO):
+        def read1(self, size):
+            raise OSError("fixture: pipe read failed")
+
+    class Process:
+        stdout = BrokenOutput()
+        stderr = io.BytesIO()
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = 1
+
+        def wait(self, *, timeout):
+            return self.returncode
+
+    monkeypatch.setattr(engine.subprocess, "Popen", lambda *args, **kwargs: Process())
+    result = engine.LocalExecutor().run(("trusted-fixture",), tmp_path, 1, 100, Event())
+    assert (result.status, result.process_state) == ("ERROR", "UNCERTAIN")
+    assert "Could not read" in result.detail
+
+
 def test_explicit_skip_never_launches_the_executor(fixture):
     class NoExecutor:
         def run(self, *args):
@@ -135,7 +172,10 @@ def test_controlled_local_commands(fixture, code, timeout, limit, outcome):
     store, context, observation = fixture
     gate_engine = engine.GateEngine(store, engine.LocalExecutor())
     receipt = gate_engine.run(context, *command(code, timeout=timeout, limit=limit), lambda: observation)
-    assert store.read(receipt).outcome == outcome
+    record = store.read(receipt)
+    assert record.outcome == outcome
+    if outcome in ("ERROR", "TIMEOUT"):
+        assert record.process_state == "UNCERTAIN"
 
 
 def test_missing_executable_and_invalid_path_are_nonpass(fixture):
@@ -145,7 +185,7 @@ def test_missing_executable_and_invalid_path_are_nonpass(fixture):
     gate_engine = engine.GateEngine(store, engine.LocalExecutor())
     receipt = gate_engine.run(context, declaration, gate.model_copy(update={"invocation": missing}),
                               policy.model_copy(update={"commands": (missing,)}), lambda: observation)
-    assert store.read(receipt).outcome == "ERROR"
+    assert (store.read(receipt).outcome, store.read(receipt).process_state) == ("ERROR", "NOT_STARTED")
     file = portable.GateSpec(id="file", type="file")
     definition = spec.FileGate(id=file.id, declaration_digest=runtime.gate_digest(file), required=True,
                                timeout=1.0, max_output=100, path="missing/leaf", predicate="absent", max_bytes=100)

@@ -36,6 +36,7 @@ from .repository import _directory
 from .runtime import Candidate, DependencyAcceptance, Digest, Review, gate_digest
 
 Outcome = Literal["PASS", "FAIL", "ERROR", "TIMEOUT", "REVIEW_REQUIRED", "SKIPPED", "INTERRUPTED"]
+ProcessState = Literal["NOT_STARTED", "COMPLETED", "UNCERTAIN"]
 _SECRET = re.compile(
     r"(?is)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)"
     r"|(?i:\b(?:github_pat_[\w]+|gh[pousr]_[\w]+|sk-[\w-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b)"
@@ -58,6 +59,8 @@ class GateContext(TrustedModel):
     subject: Literal["task", "milestone"] = "task"
     verification_version: Annotated[int, Field(gt=0)] | None = None
     approval_digest: Digest | None = None
+    composition_digest: Digest | None = None
+    verification_id: Annotated[int, Field(gt=0)] | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,7 @@ class Observation:
     worktree: Path
     candidate: Candidate
     changed_paths: tuple[str, ...]
+    composition_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,7 @@ class ProcessResult:
     stdout: bytes = b""
     stderr: bytes = b""
     detail: str = ""
+    process_state: ProcessState | None = None
 
 
 class Executor(Protocol):
@@ -87,7 +92,7 @@ class LocalExecutor:
 
     def run(self, argv, cwd, timeout, limit, cancel):
         if cancel.is_set():
-            return ProcessResult("INTERRUPTED", detail="Cancellation requested before launch")
+            return ProcessResult("INTERRUPTED", detail="Cancellation requested before launch", process_state="NOT_STARTED")
         # Windows needs SystemRoot for some native executables. No inherited PATH,
         # credentials, proxy variables, Python settings or Git configuration.
         env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
@@ -98,7 +103,11 @@ class LocalExecutor:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
         except OSError as exc:
-            return ProcessResult("ERROR", detail=f"Could not launch approved executable: {type(exc).__name__}")
+            process_state = "NOT_STARTED" if isinstance(exc, (FileNotFoundError, PermissionError)) else "UNCERTAIN"
+            return ProcessResult(
+                "ERROR", detail=f"Could not launch approved executable: {type(exc).__name__}",
+                process_state=process_state,
+            )
 
         buffers = [bytearray(), bytearray()]
         lock = Lock()
@@ -113,7 +122,7 @@ class LocalExecutor:
                                 limit_hit.set()
                                 return
                             output.extend(chunk)
-            except OSError:
+            except (OSError, ValueError):
                 read_error.set()
 
         readers = [
@@ -145,8 +154,10 @@ class LocalExecutor:
                 except (OSError, subprocess.TimeoutExpired):
                     detail += ". Direct process termination unconfirmed"
             # Pipe readers may still be attached to a descendant process.
-            return ProcessResult(status, process.poll(), detail=detail + ". Process tree not verified")
-        return ProcessResult(status, process.returncode, bytes(buffers[0]), bytes(buffers[1]), detail)
+            return ProcessResult(
+                status, process.poll(), detail=detail + ". Process tree not verified", process_state="UNCERTAIN",
+            )
+        return ProcessResult(status, process.returncode, bytes(buffers[0]), bytes(buffers[1]), detail, "COMPLETED")
 
 
 class Artifact(TrustedModel):
@@ -170,6 +181,7 @@ class Evidence(TrustedModel):
     diagnostic_code: str
     diagnostic: str
     artifacts: tuple[Artifact, ...]
+    process_state: ProcessState | None = None
     manual_review: Review | None = None
     manual_parent: Digest | None = None
 
@@ -246,11 +258,14 @@ class GateEngine:
         argv = ()
         cwd = ""
         exit_code = None
+        process_state: ProcessState = "NOT_STARTED"
         definition_digest, policy_digest = fingerprint(gate), fingerprint(policy)
         try:
             before = observe()
             if before.candidate != context.candidate:
                 raise GateError("Observed snapshot does not match the candidate")
+            if before.composition_digest != context.composition_digest:
+                raise GateError("Observed Git composition does not match the gate context")
             observed = fingerprint(before.candidate)
             directory = authorize(declaration, gate, policy, before.worktree)
             cwd = str(directory)
@@ -264,9 +279,17 @@ class GateEngine:
                 argv = (gate.invocation.executable, *gate.invocation.arguments)
                 if any(redact(arg) != arg for arg in argv):
                     raise GateError("Command arguments contain suspected credentials or control characters")
+                # An executor exception does not prove that no process started.
+                process_state = "UNCERTAIN"
                 result = self.executor.run(argv, directory, gate.timeout, gate.max_output, cancel)
                 exit_code = result.exit_code
+                if result.process_state is not None:
+                    process_state = result.process_state
+                elif result.status == "EXITED" and exit_code is not None:
+                    process_state = "COMPLETED"
                 outcome, code, detail = self._command_outcome(result)
+                if outcome == "PASS" and process_state != "COMPLETED":
+                    outcome, code, detail = "ERROR", "process_unconfirmed", "Process completion unconfirmed"
                 if len(result.stdout) + len(result.stderr) > gate.max_output:
                     outcome, code, detail = "ERROR", "output_limit", "Executor exceeded its capture limit"
                 elif result.status == "EXITED":
@@ -311,6 +334,7 @@ class GateEngine:
             started_at=started.isoformat(), ended_at=datetime.now(UTC).isoformat(), duration=monotonic() - begin,
             exit_code=exit_code, outcome=outcome, diagnostic_code=code,
             diagnostic=redact(detail).encode("utf-8")[:gate.max_output].decode("utf-8", "ignore"), artifacts=artifacts,
+            process_state=process_state,
         )
         return self.store._publish(record, outputs)
 

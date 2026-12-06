@@ -108,6 +108,16 @@ class MilestoneRuntime(Record):
     blocker: BlockingReason | None = None
 
 
+class VerificationLifecycle(Record):
+    id: int
+    subject: Literal["task", "milestone"]
+    identifier: str
+    candidate: Candidate
+    gate_id: Text
+    status: Literal["IN_FLIGHT", "UNCERTAIN", "RESOLVED"]
+    evidence: str | None = None
+
+
 class EventData(Record):
     revision: int | None = None
     tasks: dict[str, TaskRuntime] = Field(default_factory=dict)
@@ -115,6 +125,7 @@ class EventData(Record):
     decision: Review | None = None
     proposal_id: Text | None = None
     proposal_digest: Digest | None = None
+    verification: VerificationLifecycle | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +137,7 @@ class View:
     plan: PortablePlan
     tasks: dict[str, TaskRuntime]
     milestones: dict[str, MilestoneRuntime]
+    verification: VerificationLifecycle | None = None
 
     def task(self, task_id: str) -> Task:
         for task in self.plan.tasks:
@@ -283,6 +295,7 @@ class RuntimeStore:
         milestones = {}
         revision = None
         version = 0
+        verification = None
         for version, payload in db.execute("SELECT seq, payload FROM events ORDER BY seq"):
             event = EventData.model_validate_json(payload)
             if event.revision is not None:
@@ -291,6 +304,8 @@ class RuntimeStore:
                 milestones.clear()
             tasks.update(event.tasks)
             milestones.update(event.milestones)
+            if event.verification is not None:
+                verification = None if event.verification.status == "RESOLVED" else event.verification
         row = db.execute("SELECT baseline_sha, document FROM plans WHERE revision = ?", (revision,)).fetchone()
         if row is None:
             raise RuntimeError("Runtime has no active plan snapshot")
@@ -303,7 +318,7 @@ class RuntimeStore:
             if record.evidence_version is None or record.dependencies is None:
                 record.evidence = None
                 record.acceptance = None
-        return View(*project, version, baseline_sha, PortablePlan.from_json(document), tasks, milestones)
+        return View(*project, version, baseline_sha, PortablePlan.from_json(document), tasks, milestones, verification)
 
     def view(self) -> View:
         with self._connection("ro") as db:
@@ -319,24 +334,88 @@ class RuntimeStore:
             ]
 
     @contextmanager
-    def _write(self, expected: int):
+    def _write(self, expected: int, *, verification_id: int | None = None, allow_pending: bool = False):
         with self._connection("rw") as db:
             self._schema(db)
             view = self._replay(db)
             if type(expected) is not int or expected != view.version:
                 raise Conflict(f"Expected runtime version {expected}; current version is {view.version}")
+            pending = view.verification
+            if verification_id is not None and (pending is None or pending.id != verification_id):
+                raise Conflict("Verification lifecycle no longer matches")
+            if pending is not None and verification_id is None and not allow_pending:
+                raise Conflict("Outstanding verification requires explicit reconciliation")
             yield db, view
 
     @contextmanager
-    def _change(self, expected: int, task_id: str, event: str, allowed: tuple[TaskState, ...]):
-        with self._write(expected) as (db, view):
+    def _change(
+        self, expected: int, task_id: str, event: str, allowed: tuple[TaskState, ...], *,
+        verification_id: int | None = None, evidence: GateEvidence | None = None, uncertain: bool = False,
+    ):
+        with self._write(expected, verification_id=verification_id, allow_pending=event == "approve") as (db, view):
             task = view.task(task_id)
             state = view.tasks[task_id]
             if state.state not in allowed:
                 raise RuntimeError(f"Cannot {event} task {task_id} in {state.state}")
             yield view, task, state
             record = TaskRuntime.model_validate(state.model_dump())
-            self._append(db, event, EventData(tasks={task_id: record}))
+            verification = self._verification_result(view, "task", task_id, evidence, uncertain) if verification_id else None
+            self._append(db, event, EventData(tasks={task_id: record}, verification=verification))
+
+    def begin_verification(
+        self, subject: Literal["task", "milestone"], identifier: str, candidate: Candidate,
+        gate_id: str, *, expected: int,
+    ) -> int:
+        with self._write(expected) as (db, view):
+            tasks = {}
+            milestones = {}
+            if subject == "task":
+                task = view.task(identifier)
+                state = view.tasks[identifier]
+                if (state.state not in ("VERIFYING", "REVIEW_REQUIRED") or state.candidate != candidate
+                        or not view.matches_dependencies(task) or not any(gate.id == gate_id for gate in task.gates)):
+                    raise Conflict("Task verification no longer matches the active attempt and gate")
+                state.gates.pop(gate_id, None)
+                state.state = "VERIFYING"
+                tasks[identifier] = state
+            else:
+                state = view.milestone(identifier)
+                if (state.gate is None or state.gate.id != gate_id or state.blocker is not None
+                        or candidate.baseline_sha != view.baseline_sha or candidate.plan_revision != view.plan.revision):
+                    raise Conflict("Milestone verification no longer matches the active revision and gate")
+                state.evidence = None
+                state.evidence_version = None
+                state.dependencies = None
+                state.acceptance = None
+                milestones[identifier] = state
+            verification = VerificationLifecycle(
+                id=view.version + 1, subject=subject, identifier=identifier, gate_id=gate_id,
+                candidate=candidate, status="IN_FLIGHT",
+            )
+            self._append(db, "begin_verification", EventData(
+                tasks=tasks, milestones=milestones, verification=verification,
+            ))
+            return verification.id
+
+    @staticmethod
+    def _verification_result(
+        view: View, subject: str, identifier: str, evidence: GateEvidence | None, uncertain: bool,
+    ) -> VerificationLifecycle:
+        pending = view.verification
+        if (pending is None or pending.status != "IN_FLIGHT" or evidence is None
+                or (pending.subject, pending.identifier, pending.candidate, pending.gate_id)
+                != (subject, identifier, evidence.candidate, evidence.gate_id)):
+            raise Conflict("Gate result does not match the in-flight verification")
+        if uncertain and evidence.outcome == "PASS":
+            raise RuntimeError("Uncertain verification cannot pass")
+        return pending.model_copy(update={
+            "status": "UNCERTAIN" if uncertain else "RESOLVED", "evidence": evidence.reference,
+        })
+
+    def reconcile_verification(self, verification_id: int, decision: Review, *, expected: int) -> None:
+        with self._write(expected, verification_id=verification_id) as (db, view):
+            resolved = view.verification.model_copy(update={"status": "RESOLVED"})
+            self._append(db, "reconcile_verification", EventData(verification=resolved, decision=decision))
 
     @staticmethod
     def _check_ready(view: View, task: Task, state: TaskRuntime) -> None:
@@ -435,8 +514,12 @@ class RuntimeStore:
 
     def record_gate(
         self, task_id: str, evidence: GateEvidence, *, expected: int, blocker: BlockingReason | None = None,
+        verification_id: int | None = None, uncertain: bool = False,
     ) -> None:
-        with self._change(expected, task_id, "record_gate", ("VERIFYING", "REVIEW_REQUIRED")) as (view, task, state):
+        with self._change(
+            expected, task_id, "record_gate", ("VERIFYING", "REVIEW_REQUIRED"),
+            verification_id=verification_id, evidence=evidence, uncertain=uncertain,
+        ) as (view, task, state):
             self._check_binding(view, task, state, evidence.attempt_version)
             definitions = {gate.id: gate_digest(gate) for gate in task.gates}
             if evidence.candidate != state.candidate or definitions.get(evidence.gate_id) != evidence.definition_digest:
@@ -556,8 +639,9 @@ class RuntimeStore:
         self, milestone_id: str, evidence: GateEvidence, *, expected: int,
         dependencies: dict[str, DependencyAcceptance] | None = None,
         blocker: BlockingReason | None = None,
+        verification_id: int | None = None, uncertain: bool = False,
     ) -> None:
-        with self._write(expected) as (db, view):
+        with self._write(expected, verification_id=verification_id) as (db, view):
             record = view.milestone(milestone_id)
             if record.blocker is not None:
                 raise RuntimeError("Milestone verification requires reconciliation")
@@ -579,7 +663,13 @@ class RuntimeStore:
             record.dependencies = current
             record.acceptance = None
             record.blocker = blocker
-            self._append(db, "record_milestone_gate", EventData(milestones={milestone_id: record}))
+            verification = (
+                self._verification_result(view, "milestone", milestone_id, evidence, uncertain)
+                if verification_id else None
+            )
+            self._append(db, "record_milestone_gate", EventData(
+                milestones={milestone_id: record}, verification=verification,
+            ))
 
     def reconcile_milestone(self, milestone_id: str, decision: Review, *, expected: int) -> None:
         with self._write(expected) as (db, view):

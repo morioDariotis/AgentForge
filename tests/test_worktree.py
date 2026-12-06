@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 from dataclasses import replace
@@ -9,6 +10,9 @@ import pytest
 pytest.importorskip("pydantic")
 worktree = import_module("agentforge.worktree")
 runtime = import_module("agentforge.runtime")
+engine = import_module("agentforge.gate_engine")
+spec = import_module("agentforge.gate_spec")
+portable = import_module("agentforge.portable")
 
 
 def git(root, *args):
@@ -124,3 +128,67 @@ def test_failed_checkpoint_does_not_change_source_or_candidate_head(fixture):
     with pytest.raises(worktree.GateError, match="No candidate changes"):
         service.checkpoint(owned, ("src",), "No changes")
     assert git(source, "rev-parse", "HEAD") == git(Path(owned.root), "rev-parse", "HEAD") == baseline
+
+
+def test_same_size_and_mtime_cannot_hide_candidate_bytes(fixture, tmp_path):
+    source, service, baseline = fixture
+    owned = service.create(source, baseline)
+    root = Path(owned.root)
+    path = root / "src/before.txt"
+    path.write_bytes(b"BAD!")
+    sha = service.checkpoint(owned, ("src",), "Rejected candidate")
+    candidate = runtime.Candidate(sha=sha, baseline_sha=baseline, plan_revision=1)
+    git(root, "config", "core.trustctime", "false")
+    git(root, "config", "core.checkStat", "minimal")
+    old_mtime = path.stat().st_mtime_ns - 10_000_000_000
+    os.utime(path, ns=(old_mtime, old_mtime))
+    git(root, "update-index", "--refresh")
+    path.write_bytes(b"GOOD")
+    os.utime(path, ns=(old_mtime, old_mtime))
+    assert git(root, "ls-files", "-v", "--", "src/before.txt") == "H src/before.txt"
+    assert git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored") == ""
+    with pytest.raises(spec.GateError, match="content differs"):
+        service.observe(owned, candidate, ("src",))
+
+    declaration = portable.GateSpec(id="bytes", type="file")
+    gate = spec.FileGate(
+        id=declaration.id, declaration_digest=runtime.gate_digest(declaration),
+        required=True, timeout=1, max_output=512, max_bytes=512,
+        path="src/before.txt", predicate="sha256", sha256=hashlib.sha256(b"GOOD").hexdigest(),
+    )
+    context = engine.GateContext(
+        project_id="fixture", task_id="T", attempt_version=1, candidate=candidate, dependencies={},
+        composition_digest=service.composition(owned, candidate, ()).digest,
+    )
+    store = engine.EvidenceStore(tmp_path, b"fixture verifier key only for tests" * 2)
+    receipt = engine.GateEngine(store, engine.LocalExecutor()).run(
+        context, declaration, gate, spec.ExecutionPolicy(max_timeout=2, max_output=512),
+        lambda: service.observe(owned, candidate, ("src",)),
+    )
+    assert store.read(receipt).outcome == "ERROR"
+
+
+def test_explicit_crlf_checkout_matches_lf_blob_on_windows_and_posix(fixture):
+    source, service, _ = fixture
+    (source / ".gitattributes").write_bytes(b"src/*.txt text eol=crlf\n")
+    (source / "src/before.txt").write_bytes(b"one\ntwo\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "CRLF baseline")
+    baseline = git(source, "rev-parse", "HEAD")
+    owned = service.create(source, baseline)
+    path = Path(owned.root) / "src/before.txt"
+    assert path.read_bytes() == b"one\r\ntwo\r\n"
+    candidate = runtime.Candidate(sha=baseline, baseline_sha=baseline, plan_revision=1)
+    assert service.observe(owned, candidate, ("src",)).candidate == candidate
+
+
+def test_unsupported_checkout_transform_is_rejected(fixture):
+    source, service, _ = fixture
+    (source / ".gitattributes").write_bytes(b"src/*.txt ident\n")
+    git(source, "add", ".gitattributes")
+    git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Ident baseline")
+    baseline = git(source, "rev-parse", "HEAD")
+    owned = service.create(source, baseline)
+    candidate = runtime.Candidate(sha=baseline, baseline_sha=baseline, plan_revision=1)
+    with pytest.raises(spec.GateError, match="Unsupported Git content transformation"):
+        service.observe(owned, candidate, ("src",))

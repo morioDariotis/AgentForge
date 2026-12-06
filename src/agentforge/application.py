@@ -92,6 +92,7 @@ class ProjectRuntime:
             "baseline_sha": view.baseline_sha,
             "revision": view.plan.revision,
             "version": view.version,
+            "verification": view.verification.model_dump() if view.verification is not None else None,
             "tasks": readiness(view),
             "milestones": progress(view),
         }

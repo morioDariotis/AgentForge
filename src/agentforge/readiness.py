@@ -51,6 +51,8 @@ def task_eligibility(
                 reasons.append(f"gate:{gate.id}:{evidence.outcome}")
     if current.approval is None:
         reasons.append("approval_required")
+    if view.verification is not None:
+        reasons.append("verification_reconciliation_required")
     if not required_gates(task):
         reasons.append("required_gate_missing")
     if current.state in ("RUNNING", "VERIFYING", "REVIEW_REQUIRED") and not view.matches_dependencies(task, accepted):

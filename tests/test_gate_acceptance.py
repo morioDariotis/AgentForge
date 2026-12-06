@@ -31,7 +31,7 @@ def manual(declaration):
 
 
 @pytest.fixture
-def fixture(tmp_path):
+def fixture(tmp_path, request):
     source, control, logs = (tmp_path / name for name in ("source", "control", "evidence"))
     for path in (source, control, logs):
         path.mkdir()
@@ -46,15 +46,21 @@ def fixture(tmp_path):
     manager = worktree.Worktrees(control)
     owned = manager.create(source, baseline)
     store = runtime.RuntimeStore(tmp_path / "runtime.sqlite")
-    authored = portable.GateSpec(id="controlled-check", type="command", argv=["python", "descriptive"])
+    variant = getattr(request, "param", None)
+    authored = portable.GateSpec(
+        id="controlled-check", type="command", argv=["python", "descriptive"], required=variant != "optional",
+    )
     human = portable.GateSpec(id="human", type="manual")
     payload = {
         "id": "T", "milestone": "M", "title": "Synthetic", "spec": "docs/spec.md", "objective": "Verify",
         "scope": ["src"], "acceptance": ["Independent review"], "depends_on": [],
         "gates": [authored.model_dump(), human.model_dump()],
     }
+    tasks = [payload]
+    if variant == "dependent":
+        tasks.append(payload | {"id": "B", "depends_on": ["T"], "scope": ["docs"], "gates": [human.model_dump()]})
     plan = portable.PortablePlan.model_validate({
-        "schema_version": 1, "revision": 1, "milestones": [{"id": "M"}], "tasks": [payload],
+        "schema_version": 1, "revision": 1, "milestones": [{"id": "M"}], "tasks": tasks,
     })
     store.initialize("fixture", source, baseline, plan)
     exe = Path(sys.executable).resolve()
@@ -67,7 +73,7 @@ def fixture(tmp_path):
         arguments=("-I", "-S", "-c", check),
     )
     command = spec.CommandGate(
-        id=authored.id, declaration_digest=runtime.gate_digest(authored), required=True,
+        id=authored.id, declaration_digest=runtime.gate_digest(authored), required=authored.required,
         timeout=2, max_output=1024, invocation=invoke,
     )
     policy = spec.ExecutionPolicy(commands=(invoke,), max_timeout=3, max_output=1024)
@@ -175,15 +181,16 @@ def test_untrusted_receipt_and_dirty_candidate_cannot_authorize(fixture):
         service.prepare_review(approval)
 
 
-def test_interrupted_gate_is_recorded_and_blocks_runtime(fixture):
+def test_cancel_before_launch_is_recorded_without_process_uncertainty(fixture):
     service, approval, root = fixture
     candidate_attempt(service, approval, root, "repaired")
     cancelled = Event()
     cancelled.set()
     result = service.verify(approval, "controlled-check", cancel=cancelled)
-    assert service.engine.store.read(result).outcome == "INTERRUPTED"
+    evidence = service.engine.store.read(result)
+    assert (evidence.outcome, evidence.process_state) == ("INTERRUPTED", "NOT_STARTED")
     view = service.runtime.view()
-    assert view.tasks["T"].state == "BLOCKED" and view.tasks["T"].gates["controlled-check"].outcome == "ERROR"
+    assert view.verification is None and view.tasks["T"].gates["controlled-check"].outcome == "ERROR"
 
 
 def test_milestone_ticket_binds_task_acceptance_even_with_same_candidate(fixture):
@@ -243,3 +250,135 @@ def test_protected_test_edit_requires_an_exact_separate_tree_approval(fixture):
         service.worktrees.checkpoint(service.owned, (*approval.scope, "tests"), "Changed edit", approval=allowed)
     path.write_text("assert False\n", encoding="utf-8")
     assert service.worktrees.checkpoint(service.owned, (*approval.scope, "tests"), "Reviewed edit", approval=allowed)
+
+
+@pytest.mark.parametrize("fixture", ["optional"], indirect=True)
+def test_uncertain_optional_gate_blocks_acceptance_until_reconciled(fixture):
+    service, approval, root = fixture
+    store = service.runtime
+    candidate_attempt(service, approval, root, "repaired")
+    pending = service.verify(approval, "human")
+    service.decide_manual(approval, pending, review("fixture:manual"), passed=True)
+    old_ticket = service.prepare_review(approval)
+    executor = service.engine.executor
+
+    class Interrupted:
+        def run(self, *args):
+            assert store.view().verification.status == "IN_FLIGHT"
+            return gate_engine.ProcessResult("INTERRUPTED", process_state="UNCERTAIN")
+
+    service.engine.executor = Interrupted()
+    receipt = service.verify(approval, "controlled-check")
+    assert service.engine.store.read(receipt).process_state == "UNCERTAIN"
+    reopened = runtime.RuntimeStore(store.path)
+    view = reopened.view()
+    assert view.verification.status == "UNCERTAIN"
+    assert receipt.digest in view.verification.evidence
+    with pytest.raises(runtime.Conflict):
+        service.accept(approval, old_ticket, review("fixture:stale"))
+    with pytest.raises(runtime.Conflict, match="reconciliation"):
+        service.prepare_review(approval)
+    with pytest.raises(runtime.Conflict, match="reconciliation"):
+        reopened.revise_plan(view.plan, base_revision=1, baseline_sha=view.baseline_sha,
+                             decision=review("fixture:revision"), expected=view.version)
+    with pytest.raises(runtime.Conflict, match="reconciliation"):
+        reopened.invalidate("T", review("fixture:invalidation"), expected=view.version)
+    service.reconcile(view.verification.id, review("fixture:operator-confirmed-no-live-process"))
+    assert reopened.view().verification is None
+    service.engine.executor = executor
+    assert service.engine.store.read(service.verify(approval, "controlled-check")).outcome == "PASS"
+    service.accept(approval, service.prepare_review(approval), review("fixture:after-reconciliation"))
+
+
+@pytest.mark.parametrize("fixture", ["dependent"], indirect=True)
+def test_optimistic_conflict_keeps_in_flight_record_on_reopen(fixture):
+    service, approval, root = fixture
+    store = service.runtime
+    candidate_attempt(service, approval, root, "repaired")
+    executor = service.engine.executor
+
+    class ConcurrentApproval:
+        def run(self, *args):
+            view = store.view()
+            assert view.verification.status == "IN_FLIGHT"
+            runtime.RuntimeStore(store.path).approve("B", review("fixture:parallel-approval"), expected=view.version)
+            return gate_engine.ProcessResult("TIMEOUT", process_state="UNCERTAIN")
+
+    service.engine.executor = ConcurrentApproval()
+    with pytest.raises(runtime.Conflict, match="Expected runtime version"):
+        service.verify(approval, "controlled-check")
+    pending = runtime.RuntimeStore(store.path).view().verification
+    assert pending.status == "IN_FLIGHT" and pending.gate_id == "controlled-check"
+    with pytest.raises(runtime.Conflict, match="reconciliation"):
+        service.verify(approval, "controlled-check")
+    service.reconcile(pending.id, review("fixture:operator-reconciled"))
+    service.engine.executor = executor
+    assert service.engine.store.read(service.verify(approval, "controlled-check")).outcome == "PASS"
+
+
+@pytest.mark.parametrize("fixture", ["dependent"], indirect=True)
+def test_dependent_and_milestone_require_actual_git_composition(fixture):
+    service, approval, root = fixture
+    first = candidate_attempt(service, approval, root, "repaired")
+    verify_and_accept(service, approval)
+    store, worktrees = service.runtime, service.worktrees
+    original = Path(service.owned.repository)
+    gate = store.view().task("B").gates[0]
+    approved_b = approval.model_copy(update={"identifier": "B", "scope": ("docs",), "gates": (manual(gate),)})
+    uncomposed = worktrees.create(original, approval.baseline_sha)
+    composed = worktrees.create(original, approval.baseline_sha, start=first.sha)
+    store.approve("B", review("fixture:approve-B"), expected=store.view().version)
+
+    def finish_b(owned, prerequisites=()):
+        docs = Path(owned.root) / "docs"
+        docs.mkdir()
+        (docs / "B.txt").write_text("B integrated", encoding="utf-8")
+        sha = worktrees.checkpoint(owned, ("docs",), "Implement B", prerequisites=prerequisites)
+        candidate = runtime.Candidate(sha=sha, baseline_sha=approval.baseline_sha, plan_revision=1)
+        store.ready("B", expected=store.view().version)
+        store.start("B", "fixture-B", expected=store.view().version)
+        version = store.view().version
+        store.finish("B", runtime.Attempt(id="fixture-B", outcome="EXITED", exit_code=0),
+                     expected=version, attempt_version=version, candidate=candidate)
+        return candidate
+
+    finish_b(uncomposed)
+    wrong = orchestration.AcceptanceService(store, worktrees, uncomposed, service.engine)
+    with pytest.raises(spec.GateError, match="missing required ancestor"):
+        wrong.verify(approved_b, "human")
+    with pytest.raises(spec.GateError, match="missing required ancestor"):
+        wrong.prepare_review(approved_b)
+    store.pause("B", runtime.BlockingReason(kind="IMPLEMENTATION", detail="Compose the prerequisite"),
+                expected=store.view().version)
+    second = finish_b(composed, (first.sha,))
+    integrated = orchestration.AcceptanceService(store, worktrees, composed, service.engine)
+    observed = worktrees.observe(composed, second, ("docs",), prerequisites=(first.sha,))
+    assert observed.changed_paths == ("docs/B.txt",)
+    pending = integrated.verify(approved_b, "human")
+    record = service.engine.store.read(pending)
+    assert record.context.dependencies["T"].candidate == first
+    assert record.context.composition_digest == observed.composition_digest
+    integrated.decide_manual(approved_b, pending, review("fixture:manual-B"), passed=True)
+    integrated.accept(approved_b, integrated.prepare_review(approved_b), review("fixture:accept-B"))
+
+    gate = portable.GateSpec(id="integrated", type="command", argv=["python", "descriptive"])
+    store.define_milestone_gate("M", gate, approval.decision, expected=store.view().version)
+    check = (
+        "from pathlib import Path; assert Path('src/value.txt').read_text() == 'repaired'; "
+        "assert Path('docs/B.txt').read_text() == 'B integrated'"
+    )
+    inv = approval.policy.commands[0].model_copy(update={
+        "arguments": ("-I", "-S", "-c", check),
+    })
+    trusted = spec.CommandGate(id=gate.id, declaration_digest=runtime.gate_digest(gate), required=True,
+                               timeout=2, max_output=1024, invocation=inv)
+    final = approval.model_copy(update={
+        "subject": "milestone", "identifier": "M", "scope": ("src", "docs"), "gates": (trusted,),
+        "policy": approval.policy.model_copy(update={"commands": (inv,)}),
+    })
+    with pytest.raises(spec.GateError, match="missing required ancestor"):
+        service.verify(final, "integrated", candidate=first)
+    result = integrated.verify(final, "integrated", candidate=second)
+    assert service.engine.store.read(result).outcome == "PASS"
+    integrated.accept(final, integrated.prepare_review(final), review("fixture:accept-milestone"))
+    assert runtime.RuntimeStore(store.path).view().milestone("M").acceptance.candidate == second
