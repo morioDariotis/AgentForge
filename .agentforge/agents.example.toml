@@ -1,0 +1,28 @@
+# Illustrative profiles only; select and validate actual installed models in AF03.
+# Cloud transfer and usage require opt-in. Do not copy credentials into this file.
+[profiles.local_fast]
+provider = "opencode"
+model = "ollama/qwen3.5:9b"
+max_attempts = 2
+timeout_seconds = 900
+
+[profiles.local_strong]
+provider = "opencode"
+model = "ollama/qwen3.6:35b"
+max_attempts = 1
+timeout_seconds = 1800
+
+[profiles.codex]
+provider = "codex"
+auth = "chatgpt"
+max_attempts = 1
+timeout_seconds = 1800
+requires_cloud_consent = true
+
+[chains.default]
+profiles = ["local_fast", "local_strong", "codex"]
+
+[architect.local]
+provider = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3.6:35b"

@@ -1,0 +1,461 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "milestones": [
+    {
+      "id": "AF00",
+      "title": "Foundation / bootstrap",
+      "decomposition": "drafted",
+      "acceptance": "all required tasks accepted plus independent milestone review"
+    },
+    {
+      "id": "AF01",
+      "title": "Project model / state",
+      "decomposition": "drafted",
+      "acceptance": "all required tasks accepted plus independent milestone review"
+    },
+    {
+      "id": "AF02",
+      "title": "Independent Gate Engine",
+      "decomposition": "drafted",
+      "acceptance": "all required tasks accepted plus independent milestone review"
+    },
+    {
+      "id": "AF03",
+      "title": "Agent adapters / prompts",
+      "decomposition": "drafted",
+      "acceptance": "all required tasks accepted plus independent milestone review"
+    },
+    {
+      "id": "AF04",
+      "title": "Scheduler / recursive MVP",
+      "decomposition": "drafted",
+      "acceptance": "all required tasks accepted plus independent milestone review"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "AF00.01",
+      "milestone": "AF00",
+      "title": "Зафиксировать окружение и архитектурные границы",
+      "objective": "Зафиксировать окружение и архитектурные границы",
+      "depends_on": [],
+      "scope": [
+        "pyproject.toml",
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "uv sync --extra dev работает на Windows Python 3.12",
+        "af doctor честно сообщает наличие инструментов",
+        "добавить lockfile и инструкции повторного развёртывания"
+      ],
+      "spec": "milestones/AF00.md#af00-01"
+    },
+    {
+      "id": "AF00.02",
+      "milestone": "AF00",
+      "title": "Безопасное подключение репозитория",
+      "objective": "Безопасное подключение репозитория",
+      "depends_on": [
+        "AF00.01"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "выбор Git root и проверка прав",
+        "инициализация .agentforge только после согласия, существующие файлы не перезаписываются",
+        "тесты на dirty repo, symlink/junction и неверный root"
+      ],
+      "spec": "milestones/AF00.md#af00-02"
+    },
+    {
+      "id": "AF00.03",
+      "milestone": "AF00",
+      "title": "Зафиксировать контракты и baseline",
+      "objective": "Зафиксировать контракты и baseline",
+      "depends_on": [
+        "AF00.02"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "публичные интерфейсы ядра отделены от UI",
+        "baseline тестов и отчёт с commit SHA",
+        "план валиден, AF00 принят отдельно от AF01"
+      ],
+      "spec": "milestones/AF00.md#af00-03"
+    },
+    {
+      "id": "AF01.01",
+      "milestone": "AF01",
+      "title": "Типизированная схема проекта и DAG",
+      "objective": "Типизированная схема проекта и DAG",
+      "depends_on": [
+        "AF00.03"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "Pydantic schema с version",
+        "duplicate, missing dependency и cycle отклоняются",
+        "схема экспортируется и имеет round-trip тест"
+      ],
+      "spec": "milestones/AF01.md#af01-01"
+    },
+    {
+      "id": "AF01.02",
+      "milestone": "AF01",
+      "title": "SQLite и журнал событий",
+      "objective": "SQLite и журнал событий",
+      "depends_on": [
+        "AF01.01"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "транзакционные переходы и optimistic revision",
+        "миграции и повторное открытие",
+        "события неизменяемы и реконструируют состояние"
+      ],
+      "spec": "milestones/AF01.md#af01-02"
+    },
+    {
+      "id": "AF01.03",
+      "milestone": "AF01",
+      "title": "Проверка готовности и прогресс",
+      "objective": "Проверка готовности и прогресс",
+      "depends_on": [
+        "AF01.02"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "раздельно execution/decomposition readiness",
+        "зависимости блокируют старт",
+        "milestone PASS только при принятых задачах и финальном gate"
+      ],
+      "spec": "milestones/AF01.md#af01-03"
+    },
+    {
+      "id": "AF01.04",
+      "milestone": "AF01",
+      "title": "CLI и импорт/экспорт плана",
+      "objective": "CLI и импорт/экспорт плана",
+      "depends_on": [
+        "AF01.03"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "plan/status/next показывают реальные состояния",
+        "предложение изменения плана не применяется без подтверждения",
+        "конфликт revision отклоняется"
+      ],
+      "spec": "milestones/AF01.md#af01-04"
+    },
+    {
+      "id": "AF02.01",
+      "milestone": "AF02",
+      "title": "Типы gates и валидируемая спецификация",
+      "objective": "Типы gates и валидируемая спецификация",
+      "depends_on": [
+        "AF01.04"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "command/file/diff/manual gates",
+        "argv без shell",
+        "политика trusted commands и ограничений путей"
+      ],
+      "spec": "milestones/AF02.md#af02-01"
+    },
+    {
+      "id": "AF02.02",
+      "milestone": "AF02",
+      "title": "Выполнение gates и сохранение evidence",
+      "objective": "Выполнение gates и сохранение evidence",
+      "depends_on": [
+        "AF02.01"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "timeout и ненулевой exit не PASS",
+        "лог, argv, duration, SHA и snapshot",
+        "ограничение размера и маскирование секретов"
+      ],
+      "spec": "milestones/AF02.md#af02-02"
+    },
+    {
+      "id": "AF02.03",
+      "milestone": "AF02",
+      "title": "Контроль изменений и checkpoints",
+      "objective": "Контроль изменений и checkpoints",
+      "depends_on": [
+        "AF02.02"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "isolated Git worktree с выделенной веткой",
+        "проверка scope и запрещённых файлов",
+        "никаких reset --hard/clean в пользовательском checkout"
+      ],
+      "spec": "milestones/AF02.md#af02-03"
+    },
+    {
+      "id": "AF02.04",
+      "milestone": "AF02",
+      "title": "Независимая приёмка и регрессия",
+      "objective": "Независимая приёмка и регрессия",
+      "depends_on": [
+        "AF02.03"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "ложный PASS в stdout не принимается",
+        "изменение gate или тестов требует независимого решения",
+        "manual gate и interrupted gate блокируют acceptance"
+      ],
+      "spec": "milestones/AF02.md#af02-04"
+    },
+    {
+      "id": "AF03.01",
+      "milestone": "AF03",
+      "title": "Интерфейс адаптеров и fake agent",
+      "objective": "Интерфейс адаптеров и fake agent",
+      "depends_on": [
+        "AF02.04"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "AgentRequest/AgentResult и события",
+        "детерминированный fake adapter",
+        "stdout/stderr, timeout, cancel и cleanup процесса проверены"
+      ],
+      "spec": "milestones/AF03.md#af03-01"
+    },
+    {
+      "id": "AF03.02",
+      "milestone": "AF03",
+      "title": "OpenCode + локальные модели",
+      "objective": "OpenCode + локальные модели",
+      "depends_on": [
+        "AF03.01"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "probe версии/CLI и доступных моделей",
+        "JSON события преобразуются в общий контракт",
+        "живой smoke в временном repo либо явно BLOCKED_EXTERNAL"
+      ],
+      "spec": "milestones/AF03.md#af03-02"
+    },
+    {
+      "id": "AF03.03",
+      "milestone": "AF03",
+      "title": "Codex adapter и контроль consent",
+      "objective": "Codex adapter и контроль consent",
+      "depends_on": [
+        "AF03.01"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "проверка установленного CLI и login mode",
+        "workspace-write только в worktree и read-only для архитектора",
+        "cloud consent, no paid fallback, live smoke или BLOCKED_EXTERNAL"
+      ],
+      "spec": "milestones/AF03.md#af03-03"
+    },
+    {
+      "id": "AF03.04",
+      "milestone": "AF03",
+      "title": "Динамический prompt builder",
+      "objective": "Динамический prompt builder",
+      "depends_on": [
+        "AF03.02",
+        "AF03.03"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs",
+        "prompts"
+      ],
+      "acceptance": [
+        "prompt строится из одной задачи, scope, dependencies и последних gate failures",
+        "ограниченный context budget и provenance",
+        "секреты исключены, логи считаются данными"
+      ],
+      "spec": "milestones/AF03.md#af03-04"
+    },
+    {
+      "id": "AF03.05",
+      "milestone": "AF03",
+      "title": "Профили агентов и цепочки",
+      "objective": "Профили агентов и цепочки",
+      "depends_on": [
+        "AF03.04"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "упорядоченные профили с max_attempts, timeout и budget",
+        "preflight проверяет capabilities и настройки",
+        "нет автоматической эскалации на платный API"
+      ],
+      "spec": "milestones/AF03.md#af03-05"
+    },
+    {
+      "id": "AF04.01",
+      "milestone": "AF04",
+      "title": "Детерминированный планировщик",
+      "objective": "Детерминированный планировщик",
+      "depends_on": [
+        "AF03.05"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "один write task на repo",
+        "выбор только READY по DAG",
+        "limits и pause/cancel на границе задач"
+      ],
+      "spec": "milestones/AF04.md#af04-01"
+    },
+    {
+      "id": "AF04.02",
+      "milestone": "AF04",
+      "title": "Retries и последовательная эскалация",
+      "objective": "Retries и последовательная эскалация",
+      "depends_on": [
+        "AF04.01"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "разные failure classes",
+        "новый prompt с evidence и ограниченный retry",
+        "при exhaustion задача BLOCKED, downstream не стартует"
+      ],
+      "spec": "milestones/AF04.md#af04-02"
+    },
+    {
+      "id": "AF04.03",
+      "milestone": "AF04",
+      "title": "Resume, recovery и фиксация принятого результата",
+      "objective": "Resume, recovery и фиксация принятого результата",
+      "depends_on": [
+        "AF04.02"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "перезапуск не дублирует активную попытку",
+        "прерванный процесс маркируется INTERRUPTED",
+        "сверка commit/snapshot перед acceptance и дальнейшим стартом"
+      ],
+      "spec": "milestones/AF04.md#af04-03"
+    },
+    {
+      "id": "AF04.04",
+      "milestone": "AF04",
+      "title": "Минимальный desktop GUI",
+      "objective": "Минимальный desktop GUI",
+      "depends_on": [
+        "AF04.03"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs"
+      ],
+      "acceptance": [
+        "выбор repo, chain editor и запуск/пауза",
+        "таблица milestone/task/decomposition и детали evidence",
+        "UI отзывчив при исполнении и не обходит policy"
+      ],
+      "spec": "milestones/AF04.md#af04-04"
+    },
+    {
+      "id": "AF04.05",
+      "milestone": "AF04",
+      "title": "Рекурсивный dry-run и self-host pilot",
+      "objective": "Рекурсивный dry-run и self-host pilot",
+      "depends_on": [
+        "AF04.04"
+      ],
+      "scope": [
+        "src/agentforge",
+        "tests",
+        "docs",
+        "examples"
+      ],
+      "acceptance": [
+        "fake workflow на отдельном fixture repo проходит failure/retry/escalation",
+        "закреплённая внешняя версия AF управляет отдельным worktree AF",
+        "реальный pilot на узкой AF05 задаче только с consent и внешней проверкой",
+        "никакого автоматического обновления runner"
+      ],
+      "spec": "milestones/AF04.md#af04-05"
+    }
+  ]
+}

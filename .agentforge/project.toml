@@ -1,0 +1,11 @@
+schema_version = 1
+project_id = "agentforge"
+plan = ".agentforge/plan.json"
+instructions = "AGENTS.md"
+
+[policy]
+max_parallel = 1
+allow_remote_writes = false
+allow_paid_api = false
+allow_network = false
+require_human_for_plan_changes = true
