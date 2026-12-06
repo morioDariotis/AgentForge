@@ -95,6 +95,8 @@ class EventData(Record):
     tasks: dict[str, TaskRuntime] = Field(default_factory=dict)
     milestones: dict[str, MilestoneRuntime] = Field(default_factory=dict)
     decision: Review | None = None
+    proposal_id: Text | None = None
+    proposal_digest: Digest | None = None
 
 
 @dataclass(frozen=True)
@@ -372,8 +374,11 @@ class RuntimeStore:
 
     def revise_plan(
         self, plan: PortablePlan, *, base_revision: int, baseline_sha: str,
-        decision: Review, expected: int,
+        decision: Review, expected: int, proposal_id: str | None = None,
+        proposal_digest: str | None = None,
     ) -> View:
+        if (proposal_id is None) != (proposal_digest is None):
+            raise RuntimeError("Proposal ID and digest must be recorded together")
         with self._write(expected) as (db, view):
             if base_revision != view.plan.revision or baseline_sha != view.baseline_sha:
                 raise Conflict("Proposal base revision or baseline does not match the active snapshot")
@@ -392,6 +397,7 @@ class RuntimeStore:
             self._insert_plan(db, baseline_sha, plan)
             self._append(db, "revise_plan", EventData(
                 revision=plan.revision, tasks=replacement, decision=decision,
+                proposal_id=proposal_id, proposal_digest=proposal_digest,
             ))
             return self._replay(db)
 

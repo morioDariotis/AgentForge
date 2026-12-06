@@ -64,3 +64,24 @@ Python callers see `None` and CLI JSON shows `null`. For path and metadata check
 | `af [--repo PATH] repo init --confirm` | Returns JSON with `result` set to `initialized` or `already_initialized`, exit 0. Missing confirmation, refusal or a handled write error exits 2 with a diagnostic on stderr. |
 
 `validate` and `plan` resolve `.agentforge/project.toml` and its configured plan path within the selected directory. These read commands check resolved path containment and do not require a Git checkout. They do not perform repository onboarding or change execution state. Handled operational errors use stderr except for the structured `repo inspect` report.
+
+## Local runtime
+
+The following commands require the optional `core` extra and emit JSON. Bootstrap commands remain available with the `dev` extra alone. The runtime belongs to the project identity and canonical repository root. It stores its data in `.agentforge/runtime/runtime.sqlite`.
+
+| Command | Behavior |
+|---|---|
+| `af runtime init --confirm [--plan FILE]` | Creates the runtime from the configured portable plan or imports an explicit typed plan into the new database. Requires a valid Git root and committed HEAD. |
+| `af status` | Shows the active runtime revision, task readiness, and milestone counts and reasons. |
+| `af next` | Shows the first eligible task in deterministic dependency order, or null. |
+| `af plan --runtime` | Shows the active plan and actual execution eligibility. |
+| `af plan import FILE` | Reads and validates the typed plan and reports its revision and counts. Use initialization or an approved proposal to persist it. |
+| `af plan export [--out FILE]` | Exports the current SQLite plan snapshot to stdout or an explicitly named new file. |
+| `af proposal preview FILE` | Validates the proposal and its base against the active plan and repository HEAD. Includes the proposed plan, task and milestone change summaries, and a digest. |
+| `af proposal apply FILE --confirm --digest SHA256 --reviewer NAME --evidence REF` | Revalidates the confirmed digest and active base, applies exactly the next plan revision in SQLite, and records the proposal and reviewer decision. |
+
+Use the global `--repo PATH` before the command to select the worktree root. A proposal JSON object contains `id`, `base_revision`, `baseline_sha`, and the complete revised typed `plan`. Proposal edits cover portable plan data. Project configuration and policy are outside that surface. A proposal conflicts if its revision or baseline differs from the active snapshot, or repository HEAD differs from the runtime baseline. Keep Git stable during application because the HEAD observation and SQLite transaction are separate. The CLI identifies the operator through the supplied review record and relies on OS access controls for the local trust boundary.
+
+Read-only commands leave the database and portable files untouched. Proposal application commits only SQLite state and its audit event. Export reads a committed snapshot separately and creates a new file without overwriting existing files or targeting the configured portable plan. If export is interrupted, the SQLite snapshot can be exported again to a new path. There is no cross-resource transaction.
+
+Trusted local callers can use `agentforge.runtime.RuntimeStore` to record task approvals, attempt outcomes, gate evidence, and acceptance decisions. They can reconstruct state from the ordered event stream and query readiness and progress with `agentforge.readiness`. The runtime persists these observations and does not execute gates or reconcile live processes.

@@ -40,7 +40,25 @@ def main(argv=None):
         ),
     )
     sub.add_parser("validate")
-    sub.add_parser("plan")
+    plan_parser = sub.add_parser("plan")
+    plan_parser.add_argument("--runtime", action="store_true", help="show the active SQLite plan and readiness")
+    plan_commands = plan_parser.add_subparsers(dest="plan_command")
+    plan_commands.add_parser("import").add_argument("file", type=Path)
+    plan_commands.add_parser("export").add_argument("--out", type=Path)
+    sub.add_parser("status", help="show runtime status and milestone progress")
+    sub.add_parser("next", help="show the first eligible runtime task")
+    runtime = sub.add_parser("runtime").add_subparsers(dest="runtime_command", required=True)
+    runtime_init = runtime.add_parser("init")
+    runtime_init.add_argument("--confirm", action="store_true")
+    runtime_init.add_argument("--plan", type=Path)
+    proposals = sub.add_parser("proposal").add_subparsers(dest="proposal_command", required=True)
+    proposals.add_parser("preview").add_argument("file", type=Path)
+    apply = proposals.add_parser("apply")
+    apply.add_argument("file", type=Path)
+    apply.add_argument("--confirm", action="store_true")
+    apply.add_argument("--digest", required=True)
+    apply.add_argument("--reviewer", required=True)
+    apply.add_argument("--evidence", required=True)
     repo = sub.add_parser("repo", help="inspect or initialize a Git worktree")
     repo_sub = repo.add_subparsers(dest="repo_command", required=True)
     repo_sub.add_parser("inspect")
@@ -71,6 +89,16 @@ def main(argv=None):
             result = initialize_repository(args.repo, confirmed=args.confirm)
             print(json.dumps({"result": result}))
             return 0
+        if args.command in ("status", "next", "runtime", "proposal") or (
+            args.command == "plan" and (args.runtime or args.plan_command)
+        ):
+            try:
+                from .runtime_cli import run_runtime
+            except ModuleNotFoundError as exc:
+                if exc.name not in ("pydantic", "pydantic_core"):
+                    raise
+                raise ValueError("Runtime commands require the core extra. Install with uv sync --locked --extra core") from exc
+            return run_runtime(args)
         plan = load_plan(project_plan(args.repo))
         order = validate_plan(plan)
         if args.command == "validate":
