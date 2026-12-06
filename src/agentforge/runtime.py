@@ -83,9 +83,17 @@ class TaskRuntime(Record):
     repairs: int = 0
 
 
+class MilestoneRuntime(Record):
+    gate: GateSpec | None = None
+    gate_approval: Review | None = None
+    evidence: GateEvidence | None = None
+    acceptance: Acceptance | None = None
+
+
 class EventData(Record):
     revision: int | None = None
     tasks: dict[str, TaskRuntime] = Field(default_factory=dict)
+    milestones: dict[str, MilestoneRuntime] = Field(default_factory=dict)
     decision: Review | None = None
 
 
@@ -97,6 +105,7 @@ class View:
     baseline_sha: str
     plan: PortablePlan
     tasks: dict[str, TaskRuntime]
+    milestones: dict[str, MilestoneRuntime]
 
     def task(self, task_id: str) -> Task:
         for task in self.plan.tasks:
@@ -118,6 +127,14 @@ class View:
             and binding.plan_revision == self.plan.revision
             and binding.baseline_sha == self.baseline_sha
         )
+
+    def milestone(self, milestone_id: str) -> MilestoneRuntime:
+        if not any(item.id == milestone_id for item in self.plan.milestones):
+            raise RuntimeError(f"Unknown milestone: {milestone_id}")
+        return self.milestones.get(milestone_id, MilestoneRuntime())
+
+    def required_tasks(self, milestone_id: str) -> list[Task]:
+        return [task for task in self.plan.tasks if task.milestone == milestone_id and task.required]
 
 
 def gate_digest(gate: GateSpec) -> str:
@@ -201,6 +218,7 @@ class RuntimeStore:
         if project is None:
             raise RuntimeError("Runtime is not initialized")
         tasks = {}
+        milestones = {}
         revision = None
         version = 0
         for version, payload in db.execute("SELECT seq, payload FROM events ORDER BY seq"):
@@ -208,12 +226,14 @@ class RuntimeStore:
             if event.revision is not None:
                 revision = event.revision
                 tasks.clear()
+                milestones.clear()
             tasks.update(event.tasks)
+            milestones.update(event.milestones)
         row = db.execute("SELECT baseline_sha, document FROM plans WHERE revision = ?", (revision,)).fetchone()
         if row is None:
             raise RuntimeError("Runtime has no active plan snapshot")
         baseline_sha, document = row
-        return View(*project, version, baseline_sha, PortablePlan.from_json(document), tasks)
+        return View(*project, version, baseline_sha, PortablePlan.from_json(document), tasks, milestones)
 
     def view(self) -> View:
         with self._connection("ro") as db:
@@ -349,3 +369,100 @@ class RuntimeStore:
                 gate_definitions={gate.id: gate_digest(gate) for gate in task.gates}, evidence=state.gates,
             )
             state.state = "ACCEPTED"
+
+    def revise_plan(
+        self, plan: PortablePlan, *, base_revision: int, baseline_sha: str,
+        decision: Review, expected: int,
+    ) -> View:
+        with self._write(expected) as (db, view):
+            if base_revision != view.plan.revision or baseline_sha != view.baseline_sha:
+                raise Conflict("Proposal base revision or baseline does not match the active snapshot")
+            if plan.revision != view.plan.revision + 1:
+                raise RuntimeError("New plan revision must be exactly one greater than the active revision")
+            if any(state.state == "RUNNING" for state in view.tasks.values()):
+                raise RuntimeError("Finish or reconcile running attempts before revising the plan")
+            replacement = {}
+            for task in plan.tasks:
+                previous = view.tasks.get(task.id)
+                stale = previous is not None and previous.state in ("ACCEPTED", "STALE")
+                replacement[task.id] = TaskRuntime(
+                    state="STALE" if stale else "PLANNED",
+                    reason=BlockingReason(kind="VERIFICATION", detail="Plan revision changed") if stale else None,
+                )
+            self._insert_plan(db, baseline_sha, plan)
+            self._append(db, "revise_plan", EventData(
+                revision=plan.revision, tasks=replacement, decision=decision,
+            ))
+            return self._replay(db)
+
+    def invalidate(self, task_id: str, decision: Review, *, expected: int) -> None:
+        with self._write(expected) as (db, view):
+            view.task(task_id)
+            if not view.is_accepted(task_id):
+                raise RuntimeError("Only current task acceptance can be invalidated")
+            affected = {task_id}
+            milestones = {}
+            changes = {}
+            definitions = {task.id: task for task in view.plan.tasks}
+            for current in view.plan.dependency_order():
+                task = definitions[current]
+                if current in affected or affected.intersection(task.depends_on):
+                    affected.add(current)
+                    state = view.tasks[current]
+                    if state.state == "ACCEPTED":
+                        state.state = "STALE"
+                        state.reason = BlockingReason(kind="VERIFICATION", detail="Acceptance evidence invalidated")
+                        changes[current] = state
+                    if task.milestone in view.milestones:
+                        milestone = view.milestones[task.milestone]
+                        milestone.evidence = None
+                        milestone.acceptance = None
+                        milestones[task.milestone] = milestone
+            self._append(db, "invalidate", EventData(tasks=changes, milestones=milestones, decision=decision))
+
+    def define_milestone_gate(
+        self, milestone_id: str, gate: GateSpec, approval: Review, *, expected: int,
+    ) -> None:
+        if not gate.required:
+            raise RuntimeError("A milestone gate must be required")
+        # Revalidate edits made to an existing typed gate before persisting it.
+        gate = GateSpec.from_json(gate.to_json())
+        with self._write(expected) as (db, view):
+            view.milestone(milestone_id)
+            record = MilestoneRuntime(gate=gate, gate_approval=approval)
+            self._append(db, "define_milestone_gate", EventData(milestones={milestone_id: record}))
+
+    def record_milestone_gate(self, milestone_id: str, evidence: GateEvidence, *, expected: int) -> None:
+        with self._write(expected) as (db, view):
+            record = view.milestone(milestone_id)
+            binding = evidence.candidate
+            if (record.gate is None or evidence.gate_id != record.gate.id
+                    or evidence.definition_digest != gate_digest(record.gate)
+                    or binding.plan_revision != view.plan.revision or binding.baseline_sha != view.baseline_sha):
+                raise RuntimeError("Milestone evidence does not match the approved gate and active revision")
+            if not any(task.milestone == milestone_id for task in view.plan.tasks):
+                raise RuntimeError("Empty milestones cannot be verified")
+            if any(not view.is_accepted(task.id) for task in view.required_tasks(milestone_id)):
+                raise RuntimeError("Required milestone tasks must be accepted before final verification")
+            record.evidence = evidence
+            record.acceptance = None
+            self._append(db, "record_milestone_gate", EventData(milestones={milestone_id: record}))
+
+    def accept_milestone(
+        self, milestone_id: str, candidate: Candidate, decision: Review, *, expected: int,
+    ) -> None:
+        with self._write(expected) as (db, view):
+            record = view.milestone(milestone_id)
+            evidence = record.evidence
+            if not any(task.milestone == milestone_id for task in view.plan.tasks):
+                raise RuntimeError("Empty milestones cannot be accepted")
+            if any(not view.is_accepted(task.id) for task in view.required_tasks(milestone_id)):
+                raise RuntimeError("Required milestone tasks must be accepted")
+            if evidence is None or evidence.outcome != "PASS" or evidence.candidate != candidate:
+                raise RuntimeError("Milestone requires passing gate evidence for this candidate")
+            record.acceptance = Acceptance(
+                candidate=candidate, decision=decision,
+                gate_definitions={evidence.gate_id: evidence.definition_digest},
+                evidence={evidence.gate_id: evidence},
+            )
+            self._append(db, "accept_milestone", EventData(milestones={milestone_id: record}))

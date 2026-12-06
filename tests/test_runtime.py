@@ -6,6 +6,7 @@ import pytest
 pytest.importorskip("pydantic")
 runtime = import_module("agentforge.runtime")
 portable = import_module("agentforge.portable")
+readiness = import_module("agentforge.readiness")
 BASE = "a" * 40
 CANDIDATE = "b" * 40
 
@@ -194,3 +195,97 @@ def test_migration_versions_and_append_only_tables(store, tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         absent.view()
     assert not absent.path.exists()
+
+
+def test_branching_readiness_uses_explicit_approval(tmp_path):
+    store = runtime.RuntimeStore(tmp_path / "branch.sqlite")
+    store.initialize("fixture", tmp_path, BASE, plan(
+        task("D", ["B", "C"]), task("C", ["A"], required=False),
+        task("B", ["A"]), task("A", readiness="APPROVED"),
+    ))
+    initial = readiness.readiness(store.view())
+    assert [item.task_id for item in initial] == ["A", "B", "C", "D"]
+    assert initial[0].authored_readiness == "APPROVED"
+    assert initial[0].reasons == ("approval_required",)
+    assert readiness.next_task(store.view()) is None
+    for task_id in ("D", "C", "B"):
+        store.approve(task_id, review(), expected=store.view().version)
+    assert readiness.next_task(store.view()) is None
+    verifying(store)
+    store.request_review("A", expected=store.view().version)
+    store.accept("A", binding(), review(), expected=store.view().version)
+    assert readiness.next_task(store.view()) == "B"
+    view = store.view()
+    progress = readiness.progress(view)[0]
+    assert progress.decomposition == readiness.Counts(4, 4)
+    assert progress.required_execution == readiness.Counts(1, 3)
+    assert progress.optional_execution == readiness.Counts(0, 1)
+    assert readiness.readiness(view)[-1].reasons == ("dependency:B", "dependency:C")
+
+
+def test_milestone_requires_gate_and_independent_decision(store):
+    accept_a(store)
+    verifying(store, "B")
+    store.request_review("B", expected=store.view().version)
+    store.accept("B", binding(), review(), expected=store.view().version)
+    assert not readiness.progress(store.view())[0].passed
+    gate = portable.GateSpec(id="final", type="manual")
+    store.define_milestone_gate("M", gate, review(), expected=store.view().version)
+    result = runtime.GateEvidence(
+        gate_id=gate.id, outcome="FAIL", candidate=binding(), definition_digest=runtime.gate_digest(gate),
+        reference="fixture:milestone",
+    )
+    store.record_milestone_gate("M", result, expected=store.view().version)
+    assert "milestone_gate:FAIL" in readiness.progress(store.view())[0].reasons
+    with pytest.raises(runtime.RuntimeError, match="passing gate"):
+        store.accept_milestone("M", binding(), review(), expected=store.view().version)
+    result.outcome = "PASS"
+    store.record_milestone_gate("M", result, expected=store.view().version)
+    assert readiness.progress(store.view())[0].reasons == ("independent_acceptance_required",)
+    store.accept_milestone("M", binding(), review(), expected=store.view().version)
+    assert readiness.progress(store.view())[0].passed
+    store.invalidate("A", review(), expected=store.view().version)
+    view = store.view()
+    assert (view.tasks["A"].state, view.tasks["B"].state) == ("STALE", "STALE")
+    assert view.milestone("M").acceptance is None
+    assert readiness.progress(view)[0].required_execution == readiness.Counts(0, 2)
+
+
+def test_empty_milestone_and_optional_tasks(tmp_path):
+    data = plan(task("A", required=False)).model_dump()
+    data["milestones"].append({"id": "EMPTY"})
+    store = runtime.RuntimeStore(tmp_path / "empty.sqlite")
+    store.initialize("fixture", tmp_path, BASE, portable.PortablePlan.model_validate(data))
+    empty, optional = readiness.progress(store.view())
+    assert empty.required_execution == empty.decomposition == readiness.Counts(0, 0)
+    assert not empty.passed and "empty_milestone" in empty.reasons
+    assert optional.required_execution == readiness.Counts(0, 0)
+    assert optional.optional_execution == readiness.Counts(0, 1)
+    assert "required_tasks_pending" not in optional.reasons
+    with pytest.raises(runtime.RuntimeError, match="Empty milestones"):
+        store.accept_milestone("EMPTY", binding(), review(), expected=store.view().version)
+
+
+def test_revision_restarts_approvals_and_marks_previous_acceptance_stale(store):
+    accept_a(store)
+    before = store.view()
+    revised = plan(task("A"), task("B", ["A"]), revision=2)
+    view = store.revise_plan(revised, base_revision=1, baseline_sha=BASE,
+                             decision=review(), expected=before.version)
+    assert view.plan.revision == 2 and view.tasks["A"].state == "STALE"
+    assert view.tasks["A"].approval is None and not view.is_accepted("A")
+    assert "dependency:A" in readiness.readiness(view)[1].reasons
+    assert store.events()[-2][2].tasks["A"].acceptance.candidate == binding()
+    with pytest.raises(runtime.Conflict):
+        store.revise_plan(revised, base_revision=1, baseline_sha=BASE,
+                          decision=review(), expected=view.version)
+
+
+def test_blocked_task_and_rejected_task_gate_are_explained(store):
+    verifying(store)
+    store.record_gate("A", evidence(store, "FAIL"), expected=store.view().version)
+    assert "gate:check:FAIL" in readiness.readiness(store.view())[0].reasons
+    store.pause("A", runtime.BlockingReason(kind="EXTERNAL", detail="dependency unavailable"),
+                expected=store.view().version)
+    item = readiness.readiness(store.view())[0]
+    assert not item.eligible and "EXTERNAL:dependency unavailable" in item.reasons
