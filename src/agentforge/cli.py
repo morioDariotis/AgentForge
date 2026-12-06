@@ -28,14 +28,34 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor")
+    sub.add_parser(
+        "doctor",
+        help="report Python compatibility and executable paths found on PATH",
+        description=(
+            "Report Python compatibility and executable paths found on PATH. "
+            "A null path means the tool was not found on PATH. "
+            "Doctor does not launch tools or verify their versions, health, or authentication."
+        ),
+    )
     sub.add_parser("validate")
     sub.add_parser("plan")
     try:
         args = parser.parse_args(argv)
         if args.command == "doctor":
-            print(json.dumps({"version": __version__, "python": sys.version.split()[0], "python_supported": sys.version_info >= (3, 12), "executables": {name: shutil.which(name) for name in ("git", "uv", "opencode", "codex", "ollama", "gh")}, "mode": "BOOTSTRAP_READ_ONLY"}, indent=2))
-            return 0 if sys.version_info >= (3, 12) else 1
+            python_supported = sys.version_info >= (3, 12)
+            executables = {
+                name: shutil.which(name)
+                for name in ("git", "uv", "opencode", "codex", "ollama", "gh")
+            }
+            report = {
+                "version": __version__,
+                "python": sys.version.split()[0],
+                "python_supported": python_supported,
+                "executables": executables,
+                "mode": "BOOTSTRAP_READ_ONLY",
+            }
+            print(json.dumps(report, indent=2))
+            return 0 if python_supported else 1
         plan = load_plan(project_plan(args.repo))
         order = validate_plan(plan)
         if args.command == "validate":
