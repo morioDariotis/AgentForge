@@ -1,6 +1,6 @@
 # Runtime contracts (normative target; AF01–AF04 implement)
 
-This document defines future runtime behavior. The implemented Python and CLI surfaces are documented separately. [AF00 public foundation](FOUNDATION.md)
+This document defines future runtime behavior. The implemented bootstrap and typed portable interfaces are documented separately. [Public foundation](FOUNDATION.md)
 
 ## Plan and revisions
 Portable plan schema v1: project config points to JSON with schema_version, revision, milestones, tasks. Task stable id, milestone, title, objective, dependencies, scope, spec, acceptance. AF01 adds structured gates, readiness metadata, required flags and validates schema migrations; don't silently change v1 semantics. A planned task with natural-language acceptance isn't automatically runnable: human approves exact scope and machine gates first. Proposal: id, base_revision, base_commit, rationale, operations, risk, changed dependencies/gates, affected tasks. Validate graph and compare revision before apply; transactional, append audit event; changing accepted task invalidates its evidence and dependent acceptance or requires explicit review.

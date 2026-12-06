@@ -12,6 +12,23 @@ These are the implemented, UI-independent Python and CLI interfaces. [Runtime co
 
 Schema v1 requires integer `schema_version = 1` and nonempty `milestones` and `tasks` lists. Milestone and task IDs are nonempty and unique within their respective lists. Each task references a known milestone and provides nonblank `title`, `objective`, and `spec` strings, nonempty string lists for `scope` and `acceptance`, and a `depends_on` list of unique task IDs. Dependencies must exist and be acyclic. The bootstrap does not validate the contents of referenced specs, enforce scopes, evaluate acceptance text, or validate `revision` semantics. Plan loading and validation convey no task readiness or acceptance.
 
+## Typed portable documents
+
+The `core` extra adds `agentforge.portable`. The bootstrap interfaces above and the existing CLI still use the standard-library validator. The typed layer also uses the bootstrap's graph validation and dependency ordering.
+
+| Interface | Contract |
+|---|---|
+| `ProjectConfig.model_validate(mapping)` | Validates the portable configuration, including a project ID, relative plan path, optional instructions path, and optional typed policy. Use `tomllib` to read the existing TOML. |
+| `PortablePlan.model_validate(mapping)` | Validates a revisioned plan of `Milestone` and `Task` records. `dependency_order()` returns the same dependency layers and ID order as the bootstrap. |
+| `ProjectConfig.from_json(text)`, `PortablePlan.from_json(text)` | Decode JSON text and validate it. Invalid documents raise `ValueError` or a Pydantic `ValidationError`. The strict JSON entry point rejects duplicate object keys and nonfinite numbers. |
+| `document.to_json()` | Revalidates the current data and exports deterministic JSON with sorted object keys, original array order, and typed defaults included. The export leaves the source intact. |
+| `ProjectConfig.model_json_schema()`, `PortablePlan.model_json_schema()` | Return JSON Schema mappings for the supported shapes. Graph checks, lexical path checks, gate cross-field rules, and duplicate JSON key checks also run in Python. |
+| `PlanSnapshot(plan)` | Stores the plan's validated JSON as immutable text. `to_json()` returns that text and `to_plan()` creates a fresh mutable typed view each time. Changes to the original plan or a view leave the snapshot intact. |
+
+Both typed documents require integer schema version 1. Plans require a positive integer revision. Identifiers are nonempty strings without whitespace. Unknown structural keys are rejected, including runtime execution state. Each typed record supports an explicit `extensions` map for named JSON data. Nested JSON data is preserved, and array ordering remains significant. Editable model instances can carry nested edits until revalidation at export or snapshot creation.
+
+Milestone decomposition and acceptance text retain their original meaning. Task metadata can declare `required` (default true), `readiness` (`DRAFT`, `SPECIFIED`, or `APPROVED`), and structured `gates` (default empty). Gate declarations have a unique ID per task and may describe command, file, diff, or manual verification. Command declarations require an argument vector. Authored readiness, gate declarations, and natural-language acceptance do not grant approval or execute anything. Existing schema-v1 plans may omit the metadata and need no migration.
+
 ## Repository onboarding
 
 | Interface | Inputs and results | Errors and side effects |
