@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from .portable import Task
-from .runtime import TaskState, View
+from .runtime import DependencyAcceptance, TaskState, View, required_gates
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,11 @@ class MilestoneProgress:
     reasons: tuple[str, ...]
 
 
-def task_eligibility(view: View, task: Task) -> Eligibility:
+def task_eligibility(
+    view: View, task: Task, accepted: dict[str, DependencyAcceptance] | None = None,
+) -> Eligibility:
+    if accepted is None:
+        accepted = view.accepted_dependencies()
     current = view.tasks[task.id]
     reasons = []
     if current.state not in ("PLANNED", "READY", "RETRY_PENDING", "STALE"):
@@ -47,7 +51,11 @@ def task_eligibility(view: View, task: Task) -> Eligibility:
                 reasons.append(f"gate:{gate.id}:{evidence.outcome}")
     if current.approval is None:
         reasons.append("approval_required")
-    reasons.extend(f"dependency:{dep}" for dep in sorted(view.missing_dependencies(task)))
+    if not required_gates(task):
+        reasons.append("required_gate_missing")
+    if current.state in ("RUNNING", "VERIFYING", "REVIEW_REQUIRED") and not view.matches_dependencies(task, accepted):
+        reasons.append("dependency_binding_stale")
+    reasons.extend(f"dependency:{dep}" for dep in sorted(view.missing_dependencies(task, accepted)))
     return Eligibility(
         task.id, current.state, task.readiness, current.approval is not None,
         task.required, not reasons, tuple(reasons),
@@ -56,7 +64,8 @@ def task_eligibility(view: View, task: Task) -> Eligibility:
 
 def readiness(view: View) -> tuple[Eligibility, ...]:
     tasks = {task.id: task for task in view.plan.tasks}
-    return tuple(task_eligibility(view, tasks[task_id]) for task_id in view.plan.dependency_order())
+    accepted = view.accepted_dependencies()
+    return tuple(task_eligibility(view, tasks[task_id], accepted) for task_id in view.plan.dependency_order())
 
 
 def next_task(view: View) -> str | None:
@@ -65,11 +74,12 @@ def next_task(view: View) -> str | None:
 
 def progress(view: View) -> tuple[MilestoneProgress, ...]:
     output = []
+    current = view.accepted_dependencies()
     for milestone in sorted(view.plan.milestones, key=lambda item: item.id):
         tasks = [task for task in view.plan.tasks if task.milestone == milestone.id]
         required = [task for task in tasks if task.required]
         optional = [task for task in tasks if not task.required]
-        accepted = Counts(sum(view.is_accepted(task.id) for task in required), len(required))
+        accepted = Counts(sum(task.id in current for task in required), len(required))
         record = view.milestone(milestone.id)
         reasons = []
         if not tasks:
@@ -86,7 +96,7 @@ def progress(view: View) -> tuple[MilestoneProgress, ...]:
             milestone.id, milestone.decomposition,
             Counts(sum(view.tasks[task.id].approval is not None for task in tasks), len(tasks)),
             accepted,
-            Counts(sum(view.is_accepted(task.id) for task in optional), len(optional)),
+            Counts(sum(task.id in current for task in optional), len(optional)),
             not reasons, tuple(reasons),
         ))
     return tuple(output)

@@ -16,6 +16,8 @@ A candidate snapshot identifies the exact proposed content by an immutable Git c
 
 Bind acceptance to the reviewed candidate SHA, the base checkpoint SHA, approved plan revision, and required gate definitions and evidence. Record the gate revision or configuration digest, each evidence reference or digest, reviewer identity, and decision. A report-only acceptance commit can record that decision and become the new baseline after integration. The record still identifies the original reviewed candidate. A change to reviewed implementation, applicable plan revision, or gate evidence requires reconciliation and renewed review of affected findings before promotion.
 
+Execution requires at least one explicitly defined required gate. Acceptance requires passing evidence for every required gate, including any required manual gate. Natural-language acceptance remains descriptive. Bind attempts to the exact accepted dependency candidates and acceptance events used at start. Candidate completion, task gate evidence, and acceptance must use that binding. Invalidation propagates to transitive dependents. Reconcile affected running attempts before invalidating their prerequisites.
+
 The current manual GitHub workflow starts a dedicated `review/<task-id>` branch from accepted `master`. A scoped candidate commit goes to the review branch. Independent review checks the candidate SHA and its evidence. After explicit acceptance, the orchestrator records the decision, fast-forwards `master` to the accepted history, and verifies the remote checkpoint. If `master` has diverged, stop and reconcile with the orchestrator. AF00 uses operator-driven Git for these steps. Future automated Git integration follows the consent rules below.
 
 ## Execution and blocking

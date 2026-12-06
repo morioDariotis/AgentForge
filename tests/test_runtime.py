@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from importlib import import_module
 
@@ -15,6 +16,7 @@ def task(id_, deps=(), **metadata):
     return {
         "id": id_, "milestone": "M", "title": id_, "objective": id_, "spec": "docs/spec.md",
         "depends_on": list(deps), "scope": ["docs"], "acceptance": ["Independent review"],
+        "gates": [{"id": "check", "type": "manual"}],
         **metadata,
     }
 
@@ -37,32 +39,47 @@ def binding(revision=1):
 def store(tmp_path):
     result = runtime.RuntimeStore(tmp_path / "runtime.sqlite")
     result.initialize("fixture", tmp_path, BASE, plan(
-        task("A", gates=[{"id": "check", "type": "manual"}]), task("B", ["A"]),
+        task("A"), task("B", ["A"]),
     ))
     return result
 
 
-def verifying(store, task_id="A"):
-    store.approve(task_id, review(), expected=store.view().version)
+def verifying(store, task_id="A", candidate=None):
+    if store.view().tasks[task_id].approval is None:
+        store.approve(task_id, review(), expected=store.view().version)
     store.ready(task_id, expected=store.view().version)
     store.start(task_id, "attempt-1", expected=store.view().version)
+    version = store.view().version
     store.finish(task_id, runtime.Attempt(id="attempt-1", outcome="EXITED", exit_code=0),
-                 candidate=binding(), expected=store.view().version)
+                 candidate=candidate or binding(), expected=version, attempt_version=version)
 
 
-def evidence(store, outcome="PASS", **overrides):
+def evidence(store, outcome="PASS", task_id="A", **overrides):
+    view = store.view()
     fields = {
-        "gate_id": "check", "outcome": outcome, "candidate": binding(), "reference": "fixture:gate",
-        "definition_digest": runtime.gate_digest(store.view().task("A").gates[0]),
+        "gate_id": "check", "outcome": outcome, "candidate": view.tasks[task_id].candidate,
+        "reference": "fixture:gate", "definition_digest": runtime.gate_digest(view.task(task_id).gates[0]),
+        "attempt_version": view.tasks[task_id].execution.start_version,
     }
     return runtime.GateEvidence(**(fields | overrides))
 
 
+def decide(store, task_id, candidate):
+    view = store.view()
+    store.accept(task_id, candidate, review(), expected=view.version,
+                 attempt_version=view.tasks[task_id].execution.start_version)
+
+
+def pass_review(store, task_id="A"):
+    result = evidence(store, task_id=task_id)
+    store.record_gate(task_id, result, expected=store.view().version)
+    store.request_review(task_id, expected=store.view().version)
+    decide(store, task_id, result.candidate)
+
+
 def accept_a(store):
     verifying(store)
-    store.record_gate("A", evidence(store), expected=store.view().version)
-    store.request_review("A", expected=store.view().version)
-    store.accept("A", binding(), review(), expected=store.view().version)
+    pass_review(store)
 
 
 def test_reopen_and_reconstruct_accepted_evidence(store):
@@ -109,14 +126,14 @@ def test_stale_writer_and_illegal_transition_are_rejected(store):
 def test_required_gate_and_explicit_review(store):
     verifying(store)
     with pytest.raises(runtime.RuntimeError, match="Cannot accept"):
-        store.accept("A", binding(), review(), expected=store.view().version)
+        decide(store, "A", binding())
     for result in (None, "FAIL", "SKIPPED"):
         if result is not None:
             store.record_gate("A", evidence(store, result), expected=store.view().version)
         store.request_review("A", expected=store.view().version)
         token = store.view().version
         with pytest.raises(runtime.RuntimeError, match="passing evidence"):
-            store.accept("A", binding(), review(), expected=token)
+            decide(store, "A", binding())
         assert store.view().version == token
 
 
@@ -154,8 +171,10 @@ def test_interrupted_attempt_remains_distinct(store):
     store.start("A", "attempt-1", expected=3)
     reason = runtime.BlockingReason(kind="EXTERNAL", detail="Fixture process interrupted")
     with pytest.raises(runtime.RuntimeError, match="active attempt"):
-        store.finish("A", runtime.Attempt(id="wrong", outcome="INTERRUPTED"), reason=reason, expected=4)
-    store.finish("A", runtime.Attempt(id="attempt-1", outcome="INTERRUPTED"), reason=reason, expected=4)
+        store.finish("A", runtime.Attempt(id="wrong", outcome="INTERRUPTED"),
+                     reason=reason, expected=4, attempt_version=4)
+    store.finish("A", runtime.Attempt(id="attempt-1", outcome="INTERRUPTED"),
+                 reason=reason, expected=4, attempt_version=4)
     state = store.view().tasks["A"]
     assert (state.state, state.attempt.outcome, state.reason.kind, state.repairs) == (
         "INTERRUPTED", "INTERRUPTED", "EXTERNAL", 0,
@@ -212,8 +231,7 @@ def test_branching_readiness_uses_explicit_approval(tmp_path):
         store.approve(task_id, review(), expected=store.view().version)
     assert readiness.next_task(store.view()) is None
     verifying(store)
-    store.request_review("A", expected=store.view().version)
-    store.accept("A", binding(), review(), expected=store.view().version)
+    pass_review(store)
     assert readiness.next_task(store.view()) == "B"
     view = store.view()
     progress = readiness.progress(view)[0]
@@ -226,8 +244,7 @@ def test_branching_readiness_uses_explicit_approval(tmp_path):
 def test_milestone_requires_gate_and_independent_decision(store):
     accept_a(store)
     verifying(store, "B")
-    store.request_review("B", expected=store.view().version)
-    store.accept("B", binding(), review(), expected=store.view().version)
+    pass_review(store, "B")
     assert not readiness.progress(store.view())[0].passed
     gate = portable.GateSpec(id="final", type="manual")
     store.define_milestone_gate("M", gate, review(), expected=store.view().version)
@@ -289,3 +306,168 @@ def test_blocked_task_and_rejected_task_gate_are_explained(store):
                 expected=store.view().version)
     item = readiness.readiness(store.view())[0]
     assert not item.eligible and "EXTERNAL:dependency unavailable" in item.reasons
+
+
+@pytest.mark.parametrize("gates", [None, [{"id": "optional", "type": "manual", "required": False}]])
+def test_missing_required_gates_block_runtime_not_portable_validation(tmp_path, monkeypatch, gates):
+    authored = task("A")
+    if gates is None:
+        del authored["gates"]
+    else:
+        authored["gates"] = gates
+    store = runtime.RuntimeStore(tmp_path / "no-required.sqlite")
+    store.initialize("fixture", tmp_path, BASE, plan(authored))
+    store.approve("A", review(), expected=1)
+    assert readiness.readiness(store.view())[0].reasons == ("required_gate_missing",)
+    with pytest.raises(runtime.RuntimeError, match="required gate"):
+        store.ready("A", expected=2)
+
+    original = store._replay
+    stage = "READY"
+
+    def replay(db):
+        view = original(db)
+        record = view.tasks["A"]
+        record.state = stage
+        record.candidate = binding()
+        record.execution = runtime.ExecutionBinding(start_version=2, dependencies={})
+        return view
+
+    monkeypatch.setattr(store, "_replay", replay)
+    with pytest.raises(runtime.RuntimeError, match="required gate"):
+        store.start("A", "legacy", expected=2)
+    stage = "REVIEW_REQUIRED"
+    with pytest.raises(runtime.RuntimeError, match="required gate"):
+        store.accept("A", binding(), review(), expected=2, attempt_version=2)
+    assert len(store.events()) == 2
+
+
+@pytest.mark.parametrize("stage", ["VERIFYING", "REVIEW_REQUIRED"])
+@pytest.mark.parametrize("same_sha", [False, True])
+def test_replaced_dependency_prevents_reuse_of_dependent_evidence(store, stage, same_sha):
+    accept_a(store)
+    original = store.view().tasks["A"].acceptance
+    verifying(store, "B")
+    old_gate = evidence(store, task_id="B")
+    store.record_gate("B", old_gate, expected=store.view().version)
+    if stage == "REVIEW_REQUIRED":
+        store.request_review("B", expected=store.view().version)
+    stale_token = store.view().version
+    store.invalidate("A", review(), expected=stale_token)
+
+    reopened = runtime.RuntimeStore(store.path)
+    stale = reopened.view().tasks["B"]
+    assert stale.state == "STALE" and stale.candidate is None and not stale.gates
+    assert stale.execution.dependencies["A"].event_version == original.event_version
+    assert "dependency:A" in readiness.readiness(reopened.view())[1].reasons
+    assert any(event.tasks.get("B") and event.tasks["B"].gates.get("check") == old_gate
+               for _, _, event in reopened.events())
+
+    replacement = binding() if same_sha else binding().model_copy(update={"sha": "c" * 40})
+    verifying(reopened, candidate=replacement)
+    reopened.record_gate("A", evidence(reopened, reference="fixture:replacement"),
+                         expected=reopened.view().version)
+    reopened.request_review("A", expected=reopened.view().version)
+    decide(reopened, "A", replacement)
+    current = reopened.view()
+    assert current.tasks["A"].acceptance.event_version != original.event_version
+    assert not current.matches_dependencies(current.task("B"))
+    assert readiness.readiness(current)[1].eligible
+    with pytest.raises(runtime.Conflict):
+        reopened.accept("B", old_gate.candidate, review(), expected=stale_token,
+                        attempt_version=old_gate.attempt_version)
+    with pytest.raises(runtime.RuntimeError, match="Cannot accept"):
+        reopened.accept("B", old_gate.candidate, review(), expected=current.version,
+                        attempt_version=old_gate.attempt_version)
+
+    verifying(reopened, "B", candidate=old_gate.candidate)
+    current = reopened.view()
+    assert current.matches_dependencies(current.task("B"))
+    assert current.tasks["B"].execution.dependencies["A"].event_version == (
+        current.tasks["A"].acceptance.event_version
+    )
+    with pytest.raises(runtime.RuntimeError, match="active attempt version"):
+        reopened.record_gate("B", old_gate, expected=current.version)
+    reopened.record_gate("B", evidence(reopened, task_id="B"), expected=current.version)
+    reopened.request_review("B", expected=reopened.view().version)
+    with pytest.raises(runtime.RuntimeError, match="active attempt version"):
+        reopened.accept("B", old_gate.candidate, review(), expected=reopened.view().version,
+                        attempt_version=old_gate.attempt_version)
+    decide(reopened, "B", old_gate.candidate)
+    assert reopened.view().is_accepted("B")
+
+
+def test_running_transitive_attempt_prevents_invalidation(tmp_path):
+    store = runtime.RuntimeStore(tmp_path / "transitive.sqlite")
+    store.initialize("fixture", tmp_path, BASE, plan(task("A"), task("B", ["A"]), task("C", ["B"])))
+    accept_a(store)
+    verifying(store, "B")
+    pass_review(store, "B")
+    store.approve("C", review(), expected=store.view().version)
+    store.ready("C", expected=store.view().version)
+    store.start("C", "attempt-1", expected=store.view().version)
+    token = store.view().version
+    with pytest.raises(runtime.RuntimeError, match="running dependent attempts: C"):
+        store.invalidate("A", review(), expected=token)
+    assert store.view().version == token
+    assert store.view().is_accepted("A") and store.view().tasks["C"].attempt.outcome == "STARTED"
+    stopped = runtime.Attempt(id="attempt-1", outcome="CANCELLED")
+    reason = runtime.BlockingReason(kind="VERIFICATION", detail="Operator reconciled the attempt")
+    with pytest.raises(runtime.RuntimeError, match="active attempt version"):
+        store.finish("C", stopped, expected=token, attempt_version=token - 1, reason=reason)
+    store.finish("C", stopped, expected=token, attempt_version=token, reason=reason)
+    store.invalidate("A", review(), expected=store.view().version)
+    view = runtime.RuntimeStore(store.path).view()
+    assert [view.tasks[id_].state for id_ in ("A", "B", "C")] == ["STALE", "STALE", "CANCELLED"]
+    assert not view.matches_dependencies(view.task("C"))
+
+
+def test_legacy_event_payload_replays_without_granting_acceptance(store):
+    accept_a(store)
+    legacy = runtime.EventData(tasks={"A": store.view().tasks["A"]}).model_dump()
+    del legacy["tasks"]["A"]["execution"]
+    del legacy["tasks"]["A"]["acceptance"]["execution"]
+    del legacy["tasks"]["A"]["acceptance"]["event_version"]
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO events(kind, payload) VALUES (?, ?)", ("legacy_fixture", json.dumps(legacy)))
+    reopened = runtime.RuntimeStore(store.path)
+    assert reopened.events()[-1][2].tasks["A"].state == "ACCEPTED"
+    assert reopened.view().tasks["A"].state == "STALE"
+    assert not reopened.view().is_accepted("A")
+
+
+@pytest.mark.parametrize("operation", ["finish", "record_gate", "accept"])
+def test_transitions_check_binding_even_with_current_accepted_dependency(store, monkeypatch, operation):
+    accept_a(store)
+    if operation == "finish":
+        store.approve("B", review(), expected=store.view().version)
+        store.ready("B", expected=store.view().version)
+        store.start("B", "attempt-1", expected=store.view().version)
+    else:
+        verifying(store, "B")
+    result = evidence(store, task_id="B") if operation != "finish" else None
+    if operation == "accept":
+        store.record_gate("B", result, expected=store.view().version)
+        store.request_review("B", expected=store.view().version)
+
+    original = store._replay
+
+    def replay(db):
+        view = original(db)
+        view.tasks["B"].execution.dependencies["A"].event_version -= 1
+        return view
+
+    monkeypatch.setattr(store, "_replay", replay)
+    view = store.view()
+    version = view.tasks["B"].execution.start_version
+    assert not view.missing_dependencies(view.task("B"))
+    assert "dependency_binding_stale" in readiness.readiness(view)[1].reasons
+    with pytest.raises(runtime.RuntimeError, match="dependency binding is stale"):
+        if operation == "finish":
+            store.finish("B", runtime.Attempt(id="attempt-1", outcome="EXITED", exit_code=0),
+                         candidate=binding(), expected=view.version, attempt_version=version)
+        elif operation == "record_gate":
+            store.record_gate("B", result, expected=view.version)
+        else:
+            store.accept("B", binding(), review(), expected=view.version, attempt_version=version)
+    assert store.view().version == view.version

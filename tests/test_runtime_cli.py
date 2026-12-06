@@ -41,7 +41,7 @@ def make_plan(tmp_path):
         "depends_on": [], "scope": ["docs"], "acceptance": ["Independent review"],
         "gates": [{"id": "manual", "type": "manual"}],
     }
-    second = first | {"id": "B", "depends_on": ["A"], "gates": []}
+    second = first | {"id": "B", "depends_on": ["A"]}
     plan.write_text(json.dumps({
         "schema_version": 1, "revision": 1, "milestones": [{"id": "M"}], "tasks": [first, second],
     }), encoding="utf-8")
@@ -76,15 +76,16 @@ def test_synthetic_project_end_to_end(project, tmp_path, capsys):
     assert cli("next") == {"next": "A"}
     store.ready("A", expected=store.view().version)
     store.start("A", "synthetic-attempt", expected=store.view().version)
+    attempt_version = store.view().version
     store.finish("A", runtime.Attempt(id="synthetic-attempt", outcome="EXITED", exit_code=0),
-                 candidate=binding, expected=store.view().version)
+                 candidate=binding, expected=store.view().version, attempt_version=attempt_version)
     gate = store.view().task("A").gates[0]
     store.record_gate("A", runtime.GateEvidence(
         gate_id=gate.id, candidate=binding, definition_digest=runtime.gate_digest(gate),
-        outcome="PASS", reference="fixture:gate",
+        outcome="PASS", reference="fixture:gate", attempt_version=attempt_version,
     ), expected=store.view().version)
     store.request_review("A", expected=store.view().version)
-    store.accept("A", binding, decision, expected=store.view().version)
+    store.accept("A", binding, decision, expected=store.view().version, attempt_version=attempt_version)
     assert cli("next") == {"next": "B"}
     assert cli("status")["milestones"][0]["required_execution"] == {"completed": 1, "total": 2}
 
