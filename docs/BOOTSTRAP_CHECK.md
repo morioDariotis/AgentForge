@@ -10,21 +10,36 @@ The generation run did not cover a clean `uv sync`, Windows/Python 3.12, live Ol
 
 ## Reproduce the bootstrap on Windows
 
-From the repository root in PowerShell, use Git, uv, and an installed CPython 3.12 interpreter. Use a fresh project environment so an existing `.venv` can keep its own Python version. For an offline run, point uv at a writable cache that already contains the required packages and build dependencies.
+From the repository root in a fresh PowerShell session, use Git, uv, and an installed CPython 3.12 interpreter. Use a fresh project environment and a writable cache already populated with the locked packages and build dependencies.
 
 ```powershell
-$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD ('.venv/af0001-' + [guid]::NewGuid().ToString('N'))
+$afRun = Join-Path $PWD ('.venv/af-verify-' + [guid]::NewGuid().ToString('N'))
+$afTemp = (New-Item -ItemType Directory -Path (Join-Path $afRun 'tmp') -Force -ErrorAction Stop).FullName
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $afRun 'env'
 $env:UV_CACHE_DIR = Join-Path $PWD '.venv/af0001-cache'
 $env:UV_OFFLINE = '1'
 $env:UV_PYTHON_DOWNLOADS = 'never'
+$env:PYTHONPATH = $null
+$env:TEMP = $afTemp
+$env:TMP = $afTemp
+$afPytestCache = (Join-Path $afRun 'pytest-cache').Replace('\', '/')
+$env:PYTEST_ADDOPTS = '-o "cache_dir=' + $afPytestCache + '"'
 
-uv sync --locked --extra dev --python 3.12
-uv run --no-sync python --version
-uv run --no-sync af doctor
-uv run --no-sync af validate
-uv run --no-sync pytest -q
+$afCommands = @(
+    'sync --locked --extra dev --python 3.12'
+    'run --no-sync python --version'
+    'run --no-sync af doctor'
+    'run --no-sync af validate'
+    'run --no-sync pytest -q'
+    'run --no-sync ruff check src tests'
+)
+foreach ($afCommand in $afCommands) {
+    $afArgs = $afCommand.Split(' ')
+    uv @afArgs
+    if ($LASTEXITCODE -ne 0) { throw "uv $afCommand exited $LASTEXITCODE" }
+}
 ```
 
-Continue after sync succeeds. The version check should report Python 3.12.x. `--locked` requires the checked-in lockfile to match the project, and `--no-sync` runs each check against the environment just installed. If the offline cache lacks packages, arrange approved access to the locked dependencies before retrying.
+The version check should report Python 3.12.x. `--locked` requires the checked-in lockfile to match the project, and `--no-sync` runs each check against the environment just installed. The workspace-local temp and pytest cache paths keep fixtures and cache writes in the disposable run directory while the full suite runs. Adjust `UV_CACHE_DIR` if the populated cache lives elsewhere. If the cache lacks packages, arrange approved access to the locked dependencies before retrying with `UV_OFFLINE=0`.
 
 `af doctor` reports Python compatibility and executable paths found on PATH. A `null` path means discovery found no executable for that name. Tool versions, health, and authentication require separate checks. The bootstrap commands produce evidence for independent review.

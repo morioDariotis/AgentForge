@@ -1,8 +1,10 @@
 import copy
 from pathlib import Path
+
 import pytest
-from agentforge.plan import load_plan, validate_plan, PlanError
+
 from agentforge.cli import main, project_plan
+from agentforge.plan import PlanError, load_plan, validate_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,6 +19,17 @@ def test_order():
     assert len(order) == len(data['tasks'])
     for task in data['tasks']:
         assert all(order.index(d) < order.index(task['id']) for d in task['depends_on'])
+
+
+def test_validation_order_is_deterministic_without_mutating_the_plan():
+    data = plan()
+    expected = validate_plan(data)
+    reordered = copy.deepcopy(data)
+    reordered["tasks"].reverse()
+    original = copy.deepcopy(reordered)
+
+    assert validate_plan(reordered) == expected
+    assert reordered == original
 
 
 @pytest.mark.parametrize('kind', ['duplicate', 'cycle', 'missing', 'empty_scope', 'unknown_ms'])
