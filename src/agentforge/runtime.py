@@ -83,6 +83,7 @@ class Acceptance(Record):
     evidence: dict[str, GateEvidence]
     event_version: int | None = None
     execution: ExecutionBinding | None = None
+    review_digest: Digest | None = None
 
 
 class TaskRuntime(Record):
@@ -102,7 +103,9 @@ class MilestoneRuntime(Record):
     gate_approval: Review | None = None
     evidence: GateEvidence | None = None
     evidence_version: int | None = None
+    dependencies: dict[str, DependencyAcceptance] | None = None
     acceptance: Acceptance | None = None
+    blocker: BlockingReason | None = None
 
 
 class EventData(Record):
@@ -177,6 +180,11 @@ class View:
 
     def required_tasks(self, milestone_id: str) -> list[Task]:
         return [task for task in self.plan.tasks if task.milestone == milestone_id and task.required]
+
+    def milestone_dependencies(self, milestone_id: str) -> dict[str, DependencyAcceptance]:
+        current = self.accepted_dependencies()
+        return {task.id: current[task.id] for task in self.plan.tasks
+                if task.milestone == milestone_id and task.id in current}
 
 
 def gate_digest(gate: GateSpec) -> str:
@@ -292,7 +300,7 @@ class RuntimeStore:
             if state.execution is None and state.state in ("VERIFYING", "REVIEW_REQUIRED", "ACCEPTED"):
                 _stale(state, "Legacy attempt has no dependency binding")
         for record in milestones.values():
-            if record.evidence_version is None:
+            if record.evidence_version is None or record.dependencies is None:
                 record.evidence = None
                 record.acceptance = None
         return View(*project, version, baseline_sha, PortablePlan.from_json(document), tasks, milestones)
@@ -425,7 +433,9 @@ class RuntimeStore:
             state.reason = None
             self._append(db, "resume", EventData(tasks={task_id: state}, decision=decision))
 
-    def record_gate(self, task_id: str, evidence: GateEvidence, *, expected: int) -> None:
+    def record_gate(
+        self, task_id: str, evidence: GateEvidence, *, expected: int, blocker: BlockingReason | None = None,
+    ) -> None:
         with self._change(expected, task_id, "record_gate", ("VERIFYING", "REVIEW_REQUIRED")) as (view, task, state):
             self._check_binding(view, task, state, evidence.attempt_version)
             definitions = {gate.id: gate_digest(gate) for gate in task.gates}
@@ -433,6 +443,8 @@ class RuntimeStore:
                 raise RuntimeError("Gate evidence does not match the candidate and gate definition")
             state.gates[evidence.gate_id] = evidence
             state.state = "VERIFYING"
+            if blocker is not None:
+                self._pause(state, blocker)
 
     def request_review(self, task_id: str, *, expected: int) -> None:
         with self._change(expected, task_id, "request_review", ("VERIFYING",)) as (view, task, state):
@@ -442,6 +454,7 @@ class RuntimeStore:
 
     def accept(
         self, task_id: str, candidate: Candidate, decision: Review, *, expected: int, attempt_version: int,
+        review_digest: str | None = None,
     ) -> None:
         with self._change(expected, task_id, "accept", ("REVIEW_REQUIRED",)) as (view, task, state):
             self._check_ready(view, task, state)
@@ -456,6 +469,7 @@ class RuntimeStore:
                 candidate=candidate, decision=decision,
                 gate_definitions={gate.id: gate_digest(gate) for gate in task.gates}, evidence=state.gates,
                 event_version=view.version + 1, execution=state.execution,
+                review_digest=review_digest,
             )
             state.state = "ACCEPTED"
 
@@ -473,6 +487,8 @@ class RuntimeStore:
                 raise RuntimeError("New plan revision must be exactly one greater than the active revision")
             if any(state.state == "RUNNING" for state in view.tasks.values()):
                 raise RuntimeError("Finish or reconcile running attempts before revising the plan")
+            if any(record.blocker is not None for record in view.milestones.values()):
+                raise RuntimeError("Reconcile interrupted milestone verification before revising the plan")
             replacement = {}
             for task in plan.tasks:
                 previous = view.tasks.get(task.id)
@@ -518,6 +534,7 @@ class RuntimeStore:
                     milestone = view.milestones[milestone_id]
                     milestone.evidence = None
                     milestone.evidence_version = None
+                    milestone.dependencies = None
                     milestone.acceptance = None
                     milestones[milestone_id] = milestone
             self._append(db, "invalidate", EventData(tasks=changes, milestones=milestones, decision=decision))
@@ -530,13 +547,20 @@ class RuntimeStore:
         # Revalidate edits made to an existing typed gate before persisting it.
         gate = GateSpec.from_json(gate.to_json())
         with self._write(expected) as (db, view):
-            view.milestone(milestone_id)
+            if view.milestone(milestone_id).blocker is not None:
+                raise RuntimeError("Milestone verification requires reconciliation")
             record = MilestoneRuntime(gate=gate, gate_approval=approval)
             self._append(db, "define_milestone_gate", EventData(milestones={milestone_id: record}))
 
-    def record_milestone_gate(self, milestone_id: str, evidence: GateEvidence, *, expected: int) -> None:
+    def record_milestone_gate(
+        self, milestone_id: str, evidence: GateEvidence, *, expected: int,
+        dependencies: dict[str, DependencyAcceptance] | None = None,
+        blocker: BlockingReason | None = None,
+    ) -> None:
         with self._write(expected) as (db, view):
             record = view.milestone(milestone_id)
+            if record.blocker is not None:
+                raise RuntimeError("Milestone verification requires reconciliation")
             binding = evidence.candidate
             if (record.gate is None or evidence.gate_id != record.gate.id
                     or evidence.definition_digest != gate_digest(record.gate)
@@ -547,17 +571,33 @@ class RuntimeStore:
             accepted = view.accepted_dependencies()
             if any(task.id not in accepted for task in view.required_tasks(milestone_id)):
                 raise RuntimeError("Required milestone tasks must be accepted before final verification")
+            current = view.milestone_dependencies(milestone_id)
+            if dependencies is not None and dependencies != current:
+                raise Conflict("Milestone acceptance evidence has a stale task binding")
             record.evidence = evidence
             record.evidence_version = view.version + 1
+            record.dependencies = current
             record.acceptance = None
+            record.blocker = blocker
             self._append(db, "record_milestone_gate", EventData(milestones={milestone_id: record}))
+
+    def reconcile_milestone(self, milestone_id: str, decision: Review, *, expected: int) -> None:
+        with self._write(expected) as (db, view):
+            record = view.milestone(milestone_id)
+            if record.blocker is None:
+                raise RuntimeError("Milestone verification does not require reconciliation")
+            record.blocker = None
+            self._append(db, "reconcile_milestone", EventData(milestones={milestone_id: record}, decision=decision))
 
     def accept_milestone(
         self, milestone_id: str, candidate: Candidate, decision: Review, *, expected: int,
+        review_digest: str | None = None,
     ) -> None:
         with self._write(expected) as (db, view):
             record = view.milestone(milestone_id)
             evidence = record.evidence
+            if record.blocker is not None:
+                raise RuntimeError("Milestone verification requires reconciliation")
             if not any(task.milestone == milestone_id for task in view.plan.tasks):
                 raise RuntimeError("Empty milestones cannot be accepted")
             accepted = view.accepted_dependencies()
@@ -565,10 +605,13 @@ class RuntimeStore:
                 raise RuntimeError("Required milestone tasks must be accepted")
             if evidence is None or evidence.outcome != "PASS" or evidence.candidate != candidate:
                 raise RuntimeError("Milestone requires passing gate evidence for this candidate")
+            if record.dependencies != view.milestone_dependencies(milestone_id):
+                raise Conflict("Milestone acceptance evidence has a stale task binding")
             record.acceptance = Acceptance(
                 candidate=candidate, decision=decision,
                 gate_definitions={evidence.gate_id: evidence.definition_digest},
                 evidence={evidence.gate_id: evidence},
                 event_version=view.version + 1,
+                review_digest=review_digest,
             )
             self._append(db, "accept_milestone", EventData(milestones={milestone_id: record}))

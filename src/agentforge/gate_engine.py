@@ -52,9 +52,12 @@ def redact(text: str) -> str:
 class GateContext(TrustedModel):
     project_id: str
     task_id: str
-    attempt_version: Annotated[int, Field(gt=0)]
+    attempt_version: Annotated[int, Field(gt=0)] | None
     candidate: Candidate
     dependencies: dict[str, DependencyAcceptance]
+    subject: Literal["task", "milestone"] = "task"
+    verification_version: Annotated[int, Field(gt=0)] | None = None
+    approval_digest: Digest | None = None
 
 
 @dataclass(frozen=True)
@@ -285,7 +288,7 @@ class GateEngine:
                     or fingerprint(gate) != definition_digest or fingerprint(policy) != policy_digest):
                 outcome, code, detail = "ERROR", "snapshot_changed", "Candidate, definition or policy changed"
                 outputs.clear()
-            elif cancel.is_set():
+            elif cancel.is_set() and outcome != "INTERRUPTED":
                 outcome, code, detail = "INTERRUPTED", "cancelled", "Cancellation requested"
         except Exception as exc:  # noqa: BLE001 - executor and observer plugins must fail closed
             outcome, code, detail = "ERROR", "verification_error", str(exc) or type(exc).__name__

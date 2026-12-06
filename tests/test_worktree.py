@@ -121,6 +121,6 @@ def test_unsafe_link_and_missing_snapshot(fixture, tmp_path):
 def test_failed_checkpoint_does_not_change_source_or_candidate_head(fixture):
     source, service, baseline = fixture
     owned = service.create(source, baseline)
-    with pytest.raises(worktree.GateError, match="Git commit exited"):
+    with pytest.raises(worktree.GateError, match="No candidate changes"):
         service.checkpoint(owned, ("src",), "No changes")
     assert git(source, "rev-parse", "HEAD") == git(Path(owned.root), "rev-parse", "HEAD") == baseline

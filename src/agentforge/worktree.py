@@ -12,9 +12,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from .gate_engine import Observation
-from .gate_spec import GateError, path_matches, relative_path
+from .gate_spec import GateError, TrustedModel, path_matches, relative_path
 from .repository import _check_git_metadata, _directory, _entry, inspect_repository
-from .runtime import Candidate
+from .runtime import Candidate, Commit, Review
 
 _COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})\Z")
 _BRANCH = re.compile(r"af-candidate/[a-z0-9][a-z0-9-]{0,62}\Z")
@@ -37,6 +37,12 @@ class OwnedWorktree:
     root: str
     branch: str
     baseline: str
+
+
+class ProtectedApproval(TrustedModel):
+    tree: Commit
+    paths: tuple[str, ...]
+    decision: Review
 
 
 def _safe_paths(paths: list[str] | tuple[str, ...]) -> None:
@@ -132,7 +138,9 @@ class Worktrees:
         branch = branch if branch is not None else f"af-candidate/{identifier}"
         if not _BRANCH.fullmatch(branch):
             raise GateError("Invalid owned candidate branch")
-        root = self.directory / f"candidate-{identifier}"
+        root = self.directory / f"wt-{identifier[:16]}"
+        if root.exists() or self._record(root).exists():
+            raise GateError("Candidate worktree path already exists")
         if self.directory.is_relative_to(source) or source.is_relative_to(self.directory):
             raise GateError("Worktree registry must be separate from the source repository")
         self._git(source, "worktree", "add", "-b", branch, str(root), baseline)
@@ -143,7 +151,7 @@ class Worktrees:
         return owned
 
     def _record(self, root: Path) -> Path:
-        if root.parent != self.directory or not re.fullmatch(r"candidate-[a-f0-9]{32}", root.name):
+        if root.parent != self.directory or not re.fullmatch(r"wt-[a-f0-9]{16}", root.name):
             raise GateError("Worktree is outside the owned registry")
         return self.directory / (root.name + ".json")
 
@@ -231,38 +239,53 @@ class Worktrees:
         return tuple(changes)
 
     @staticmethod
-    def _scope(changes: tuple[Change, ...], scope: tuple[str, ...], protected: tuple[str, ...]) -> None:
-        _safe_paths((*scope, *protected))
+    def _scope(
+        changes: tuple[Change, ...], scope: tuple[str, ...], protected: tuple[str, ...],
+        approval: ProtectedApproval | None = None,
+    ) -> None:
+        _safe_paths((*scope, *protected, *(approval.paths if approval else ())))
         for change in changes:
             if change.status == "!!":
                 raise GateError("Candidate contains ignored content")
             for path in change.paths():
                 relative_path(path)
-                if Path(path).name.casefold() == ".gitattributes" or any(
+                if Path(path).name.casefold() == ".gitattributes":
+                    raise GateError(f"Protected candidate path: {path}")
+                if any(
                     path_matches(path.casefold(), prefix.casefold()) for prefix in (*_PROTECTED, *protected)
-                ):
+                ) and (approval is None or path not in approval.paths):
                     raise GateError(f"Protected candidate path: {path}")
                 if not any(path_matches(path, allowed) for allowed in scope):
                     raise GateError(f"Candidate path is outside approved scope: {path}")
 
     def checkpoint(
         self, owned: OwnedWorktree, scope: tuple[str, ...], message: str, *, protected: tuple[str, ...] = (),
+        approval: ProtectedApproval | None = None,
     ) -> str:
         root = self._identity(owned)
-        self._scope(self.inspect(owned), scope, protected)
+        self._scope(self.inspect(owned), scope, protected, approval)
         current = self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip()
         self._git(root, "merge-base", "--is-ancestor", owned.baseline, current)
-        self._scope(self._committed(root, owned.baseline, current), scope, protected)
+        self._scope(self._committed(root, owned.baseline, current), scope, protected, approval)
         self._git(root, "add", "-A", "--", ".")
-        self._scope(self.inspect(owned), scope, protected)
-        self._git(root, "commit", "-m", message)
-        sha = self._git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip()
+        self._scope(self.inspect(owned), scope, protected, approval)
+        tree = self._git(root, "write-tree").stdout.decode("ascii").strip()
+        if approval is not None and tree != approval.tree:
+            raise GateError("Staged tree does not match the independently approved protected changes")
+        parent_tree = self._git(root, "rev-parse", current + "^{tree}").stdout.decode("ascii").strip()
+        if tree == parent_tree:
+            raise GateError("No candidate changes to checkpoint")
+        self._tree_paths(root, tree)
+        self._scope(self._committed(root, owned.baseline, tree), scope, protected, approval)
+        sha = self._git(root, "commit-tree", tree, "-p", current, "-m", message).stdout.decode("ascii").strip()
+        self._git(root, "update-ref", "refs/heads/" + owned.branch, sha, current)
         self.observe(owned, Candidate(sha=sha, baseline_sha=owned.baseline, plan_revision=1), scope,
-                     protected=protected)
+                     protected=protected, approval=approval)
         return sha
 
     def observe(
         self, owned: OwnedWorktree, candidate: Candidate, scope: tuple[str, ...], *, protected: tuple[str, ...] = (),
+        approval: ProtectedApproval | None = None,
     ) -> Observation:
         root = self._identity(owned)
         if candidate.baseline_sha != owned.baseline:
@@ -273,7 +296,11 @@ class Worktrees:
         self._git(root, "merge-base", "--is-ancestor", owned.baseline, sha)
         self._tree_paths(root, sha)
         changes = self._committed(root, owned.baseline, sha)
-        self._scope(changes, scope, protected)
+        self._scope(changes, scope, protected, approval)
+        if approval is not None:
+            tree = self._git(root, "rev-parse", sha + "^{tree}").stdout.decode("ascii").strip()
+            if tree != approval.tree:
+                raise GateError("Candidate tree does not match the independently approved protected changes")
         return Observation(root, candidate, tuple(sorted({path for item in changes for path in item.paths()})))
 
     def cleanup(self, owned: OwnedWorktree, *, confirmed: bool = False) -> None:

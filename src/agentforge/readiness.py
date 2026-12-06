@@ -82,6 +82,8 @@ def progress(view: View) -> tuple[MilestoneProgress, ...]:
         accepted = Counts(sum(task.id in current for task in required), len(required))
         record = view.milestone(milestone.id)
         reasons = []
+        if record.blocker is not None:
+            reasons.append(f"{record.blocker.kind}:{record.blocker.detail}")
         if not tasks:
             reasons.append("empty_milestone")
         if accepted.completed != accepted.total:
@@ -92,6 +94,8 @@ def progress(view: View) -> tuple[MilestoneProgress, ...]:
             reasons.append(f"milestone_gate:{record.evidence.outcome}")
         if record.acceptance is None:
             reasons.append("independent_acceptance_required")
+        if record.evidence is not None and record.dependencies != view.milestone_dependencies(milestone.id):
+            reasons.append("milestone_task_binding_stale")
         output.append(MilestoneProgress(
             milestone.id, milestone.decomposition,
             Counts(sum(view.tasks[task.id].approval is not None for task in tasks), len(tasks)),
