@@ -16,6 +16,8 @@ AF — control plane, не новый coding agent. Отделяем намер�
 ## Единая интеграция
 В каждом repo только `.agentforge/project.toml` и `plan.json` обязательны; `AGENTS.md` — совместимая инструкция, не обязательная для чужого проекта и никогда не перезаписывается. Подробные specs в существующей docs/ или milestones/. Profiles и policies могут храниться в локальном app config; credentials только OS vault или provider's own auth. `.agentforge/runtime/` исключить из git или хранить вне repo. Project UUID/канонический путь предотвращают коллизии; portable ID сам по себе не является доверенным.
 
+Temporary review patches belong in `.agentforge/runtime/reviews/`. Versioned evidence reports belong in `docs/reports/`.
+
 ## UI концепция
 Левая панель: registry repo + branch/dirty/connection; центр: milestones accordion и DAG, отдельные progress indicators execution и decomposition; справа: выбранная задача, scope, gates, attempts, diff, evidence. Нижняя панель: живой лог, pause/cancel. Вкладка Agents: drag/reorder chain, retries, timeout, model discovery, consent, budget. Вкладка Architect: чат с context preview и provider/model, proposal diff, approve/reject, revision history. Git: fetch/status, pull ff-only, push выбранной branch с preview/confirm. UI не просит повторять известный контекст, собирает его из файлов и evidence.
 

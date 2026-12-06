@@ -1,12 +1,14 @@
 import argparse
 import json
-from pathlib import Path
 import shutil
 import sys
 import tomllib
+from dataclasses import asdict
+from pathlib import Path
 
 from . import __version__
 from .plan import load_plan, validate_plan
+from .repository import initialize_repository, inspect_repository
 
 
 def project_plan(repo: Path) -> Path:
@@ -24,7 +26,7 @@ def project_plan(repo: Path) -> Path:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="af", description="AgentForge bootstrap (read-only)")
+    parser = argparse.ArgumentParser(prog="af", description="AgentForge bootstrap and repository onboarding")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
@@ -39,6 +41,11 @@ def main(argv=None):
     )
     sub.add_parser("validate")
     sub.add_parser("plan")
+    repo = sub.add_parser("repo", help="inspect or initialize a Git worktree")
+    repo_sub = repo.add_subparsers(dest="repo_command", required=True)
+    repo_sub.add_parser("inspect")
+    repo_init = repo_sub.add_parser("init")
+    repo_init.add_argument("--confirm", action="store_true")
     try:
         args = parser.parse_args(argv)
         if args.command == "doctor":
@@ -56,6 +63,14 @@ def main(argv=None):
             }
             print(json.dumps(report, indent=2))
             return 0 if python_supported else 1
+        if args.command == "repo":
+            if args.repo_command == "inspect":
+                inspection = inspect_repository(args.repo)
+                print(json.dumps(asdict(inspection), indent=2))
+                return 2 if inspection.error else 0
+            result = initialize_repository(args.repo, confirmed=args.confirm)
+            print(json.dumps({"result": result}))
+            return 0
         plan = load_plan(project_plan(args.repo))
         order = validate_plan(plan)
         if args.command == "validate":
