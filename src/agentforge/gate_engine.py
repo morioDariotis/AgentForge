@@ -91,12 +91,14 @@ class Executor(Protocol):
 class LocalExecutor:
     """Runs only invocations authorized by the gate service in a trusted process."""
 
-    def run(self, argv, cwd, timeout, limit, cancel, *, supervise_group=False):
+    def run(self, argv, cwd, timeout, limit, cancel, *, supervise_group=False, environment=None):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", detail="Cancellation requested before launch", process_state="NOT_STARTED")
         # Windows needs SystemRoot for some native executables. No inherited PATH,
         # credentials, proxy variables, Python settings or Git configuration.
         env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
+        if environment is not None:
+            env.update(environment)
         deadline = monotonic() + timeout
         grouped = supervise_group and os.name == "posix"
         try:
