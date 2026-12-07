@@ -1,0 +1,144 @@
+"""Host-side policy and streaming for a single approved Ollama inference route."""
+
+import http.client
+import json
+import socket
+import time
+from collections.abc import Callable
+from threading import Event, Thread
+
+from .providers import loopback
+
+CHAT_PATH = "/v1/chat/completions"
+MAX_REQUEST = 128 * 1024
+MAX_RESPONSE = 2 * 1024 * 1024
+ALLOWED_FIELDS = frozenset({
+    "model", "messages", "stream", "stream_options", "tools", "tool_choice",
+    "temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed",
+})
+
+
+class RelayError(ValueError):
+    """Inference was denied or could not be completed within the approved bounds."""
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise RelayError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_value):
+    raise RelayError("Non-finite JSON value")
+
+
+def validate_request(method: str, path: str, body: bytes, model: str) -> bytes:
+    if method != "POST" or path != CHAT_PATH:
+        raise RelayError("Only Ollama chat completions are authorized")
+    if not body or len(body) > MAX_REQUEST:
+        raise RelayError("Inference request exceeds the byte limit or is empty")
+    try:
+        payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise RelayError("Inference request is invalid JSON") from exc
+    if not isinstance(payload, dict) or payload.keys() - ALLOWED_FIELDS or payload.get("model") != model:
+        raise RelayError("Inference request contains an unauthorized parameter or model")
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise RelayError("Inference requires a nonempty message array")
+    # Text and tool-call messages suffice for the fixture. The relay never fetches media.
+    for message in messages:
+        if not isinstance(message, dict) or message.keys() - {"role", "content", "tool_calls", "tool_call_id", "name"}:
+            raise RelayError("Unsupported message structure")
+        if message.get("role") not in ("system", "developer", "user", "assistant", "tool"):
+            raise RelayError("Unsupported chat role")
+        if message.get("content") is not None and not isinstance(message["content"], str):
+            raise RelayError("Only text chat content is authorized")
+    if "stream" in payload and type(payload["stream"]) is not bool:
+        raise RelayError("Invalid streaming flag")
+    for key in ("max_tokens", "max_completion_tokens"):
+        if key in payload and (type(payload[key]) is not int or not 1 <= payload[key] <= 4096):
+            raise RelayError("Token limit exceeds the approved bound")
+    if "max_tokens" not in payload and "max_completion_tokens" not in payload:
+        payload["max_tokens"] = 4096
+    try:
+        encoded = json.dumps(payload, allow_nan=False, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    except (ValueError, RecursionError) as exc:
+        raise RelayError("Inference parameters could not be encoded") from exc
+    if len(encoded) > MAX_REQUEST:
+        raise RelayError("Normalized inference request exceeds the byte limit")
+    return encoded
+
+
+def relay_chat(
+    endpoint: str, model: str, method: str, path: str, body: bytes, *,
+    timeout: float, cancel: Event, start: Callable[[str], None], write: Callable[[bytes], None],
+) -> int:
+    """Stream Ollama bytes to a trusted sink. Errors contain no upstream response body."""
+    host, port = loopback(endpoint)
+    approved = validate_request(method, path, body, model)
+    if not 0 < timeout <= 300:
+        raise RelayError("Invalid inference timeout")
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if cancel.is_set() or budget <= 0:
+            raise RelayError("Inference cancelled or timed out")
+        return budget
+
+    connection = http.client.HTTPConnection(host, port, timeout=min(remaining(), 5))
+    done = Event()
+    watcher = None
+    try:
+        connection.connect()
+        transport = connection.sock
+        if transport is None:
+            raise RelayError("Ollama connection did not expose a socket")
+
+        def interrupt() -> None:
+            while not done.wait(timeout=0.1):
+                if cancel.is_set() or time.monotonic() >= deadline:
+                    try:
+                        transport.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+
+        watcher = Thread(target=interrupt, daemon=True)
+        watcher.start()
+        transport.settimeout(remaining())
+        connection.request("POST", CHAT_PATH, body=approved, headers={"Content-Type": "application/json"})
+        transport.settimeout(remaining())
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RelayError(f"Ollama returned HTTP {response.status}")
+            kind = response.headers.get_content_type()
+            if kind not in ("application/json", "text/event-stream"):
+                raise RelayError("Ollama returned an unsupported content type")
+            if response.length is not None and response.length > MAX_RESPONSE:
+                raise RelayError("Ollama response exceeds the byte limit")
+            remaining()
+            start(kind)
+            size = 0
+            while True:
+                transport.settimeout(remaining())
+                block = response.read1(min(8192, MAX_RESPONSE + 1 - size))
+                remaining()
+                if not block:
+                    return size
+                size += len(block)
+                if size > MAX_RESPONSE:
+                    raise RelayError("Ollama response exceeds the byte limit")
+                write(block)
+    except (OSError, http.client.HTTPException) as exc:
+        remaining()
+        raise RelayError(f"Ollama transport failed ({type(exc).__name__})") from exc
+    finally:
+        done.set()
+        connection.close()
+        if watcher is not None:
+            watcher.join()

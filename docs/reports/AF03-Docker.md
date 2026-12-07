@@ -62,3 +62,21 @@ try {
 ## Automated evidence
 
 Fresh locked Windows Python 3.12.13 environments with cleared PYTHONPATH. Dev+core sync, `af doctor`, `af validate` and `af agents smoke --provider fake --confirm` exited 0. The fake fixture produced six events, FAIL then PASS gate evidence and persisted fixture acceptance. The final dev+core run of `python -m pytest -q -p no:cacheprovider` exited 0 with 209 passed in 153.02 seconds. The Docker and archive tests accounted for 11 passing cases. The separate locked dev-only regression exited 0 with 34 passed and 13 skipped in 9.29 seconds. Repository-wide Ruff, PowerShell syntax parsing, Git whitespace and protected-path checks passed.
+
+## Operator offline fixture evidence and local relay work
+
+On 2026-12-08, the operator reported a successful desktop PowerShell run of candidate `84a7e3159e6fbd04de833b1ea7b9d45d79388aa8` on Windows 11 with the Docker Desktop Linux engine, WSL2 and locked Python 3.12.13 dev+core dependencies in `.venv-operator`. The image was `sha256:16457f79427b3ec54ad8f6032047074920ee41f342877ecb3ca33775059bcbde`. The probe exited 0 and returned:
+
+```json
+{"fixture_observed": true, "status": "EXITED", "exit_code": 0, "process_state": "COMPLETED", "detail": ""}
+```
+
+This is operator-observed execution and cleanup of the fixed offline command. Effective provider containment and inference remain unverified.
+
+The host relay policy now accepts only `POST /v1/chat/completions` for one configured model at a literal Ollama loopback address. It uses no HTTP proxy, redirects or user-provided headers and rejects management paths, other models, URL parameters, duplicate keys and media input. It applies per-call request, response, timeout and completion token bounds and streams response bytes through trusted callbacks. A cancellation watcher shuts down an active upstream socket. Completion, cleanup and evidence for the entire agent attempt still need orchestration across the container transport.
+
+The relay currently has no container-side caller. The proposed transport uses a single attached bidirectional Docker stream with bounded frames. A container process would serve HTTP on container loopback and send only fixed chat frames to the Windows host. The host would invoke the relay policy and return streaming response frames. Host stdin/stdout handling, container receiver, OpenCode toolchain verification, exact request approval, behavioral probes and the AF02 transfer and verification workflow remain implementation work. The accepted master, offline fixture image and Ollama configuration require no changes for this update. No additional image provisioning, inference approval or desktop rerun is requested until there is an executable local smoke.
+
+Codex remains independently blocked pending native containment, enforceable subscription-only billing and consent for exact cloud context. No Codex research or cloud inference was performed in this iteration.
+
+The fresh locked Windows dev+core run passed 217 tests in 164.56 seconds. The focused relay run passed 8 tests in 0.16 seconds. The fresh dev-only run passed 34 tests with 14 skipped in 9.09 seconds. Both installs used CPython 3.12.13 and cleared PYTHONPATH. Repository-wide Ruff, doctor, plan validation, the fake smoke, PowerShell syntax, Git whitespace and protected-path checks passed.
