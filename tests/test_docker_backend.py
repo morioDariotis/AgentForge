@@ -87,6 +87,24 @@ def test_recovery_requires_positive_ownership(tmp_path):
     assert docker.recover(engine.run_id)
 
 
+def test_container_removal_does_not_clear_unreconciled_transport(tmp_path, monkeypatch):
+    docker, engine = fixture(tmp_path)
+
+    def timeout(*args, **kwargs):
+        state = json.loads((tmp_path / engine.run_id / "lifecycle.json").read_text())
+        assert state["state"] == "STARTING" and state["transport_uncertain"]
+        return ProcessResult("TIMEOUT", process_state="COMPLETED")
+
+    monkeypatch.setattr(backend, "supervise", timeout)
+    identity = backend.LocalIdentity(
+        endpoint="http://127.0.0.1:11434", version="fixture", model="fixture",
+        digest="a" * 64, size=1, context_length=4096,
+    )
+    result = docker.run_attached(IMAGE, ("/bin/echo",), 3, 1024, Event(), identity=identity)
+    assert result.process_state == "UNCERTAIN"
+    assert not docker.recover(engine.run_id)
+
+
 def test_invalid_image_or_cancelled_run_never_reaches_engine(tmp_path):
     docker, engine = fixture(tmp_path)
     with pytest.raises(backend.DockerBoundaryError, match="image ID"):

@@ -10,3 +10,7 @@ Starting checkpoint `4f833859e1dba66af0027c3655cedc21e229ebe8`. Accepted master 
 - [ ] Exercise the complete workflow and containment probes.
 - [ ] Deliver the desktop PowerShell workflow and evidence commands.
 - [ ] Run locked gates and publish the completed review branch.
+
+The current attached backend removes the coding container in its cleanup block. A complete workflow needs a separate owned workspace that survives that cleanup, an export path that only runs after confirmed agent-container termination, and ownership-checked workspace removal. A disappearing tmpfs cannot provide that export. The AF02 verification entry point consumes only a complete validated archive supplied by the trusted backend. The desktop script must wire provisioning, preparation, exact approval, execution and recovery together before an operator smoke is ready.
+
+Locked Windows CPython 3.12.13 gates passed with cleared PYTHONPATH. Dev+core passed 226 tests in 176.72 seconds before the final recovery regression was added. The final focused run covered the recovery change and passed 21 tests in 8.17 seconds. Dev-only passed 34 tests with 18 skipped. Ruff, doctor, validation, fake integration, PowerShell syntax and protected-path comparison passed. No provider inference ran. Status remains IMPLEMENTATION_INCOMPLETE, with the checkpoints kept local until the execution workflow is complete.

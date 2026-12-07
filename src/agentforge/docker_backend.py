@@ -110,7 +110,7 @@ class DockerBackend:
         if not self._remove(run_id, container):
             return False
         self._store(record, {**payload, "container": container, "state": "REMOVED"})
-        return True
+        return not payload.get("transport_uncertain", False)
 
     def run_offline(self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event) -> ProcessResult:
         return self._run(image, argv, timeout, limit, cancel)
@@ -141,7 +141,10 @@ class DockerBackend:
         if created.status != "EXITED" or created.exit_code != 0 or not CONTAINER_ID.fullmatch(container):
             return ProcessResult("ERROR", detail=f"Container creation requires reconciliation ({run_id})",
                                  process_state="UNCERTAIN")
-        self._store(record, {"run_id": run_id, "image": image, "container": container, "state": "STARTING"})
+        self._store(record, {
+            "run_id": run_id, "image": image, "container": container, "state": "STARTING",
+            "transport_uncertain": relay is not None,
+        })
         if not self._owned(run_id, container):
             return ProcessResult("ERROR", detail=f"Container ownership unverified ({run_id})",
                                  process_state="UNCERTAIN")
