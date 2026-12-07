@@ -129,11 +129,15 @@ def relay_chat(
                 block = response.read1(min(8192, MAX_RESPONSE + 1 - size))
                 remaining()
                 if not block:
+                    if response.length:
+                        raise RelayError("Ollama response ended before its declared length")
                     return size
                 size += len(block)
                 if size > MAX_RESPONSE:
                     raise RelayError("Ollama response exceeds the byte limit")
                 write(block)
+                if response.length == 0:
+                    return size
     except (OSError, http.client.HTTPException) as exc:
         remaining()
         raise RelayError(f"Ollama transport failed ({type(exc).__name__})") from exc

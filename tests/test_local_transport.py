@@ -1,0 +1,75 @@
+import http.client
+import io
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib import import_module
+from threading import Event, Thread
+
+import pytest
+
+pytest.importorskip("pydantic")
+bridge = import_module("agentforge.container_bridge")
+transport = import_module("agentforge.local_transport")
+
+
+def test_framing_rejects_truncation_and_oversize():
+    for frame in (b"Q", bridge.HEADER.pack(b"Q", 1, 4) + b"x",
+                  bridge.HEADER.pack(b"Q", 1, bridge.FRAME_LIMITS[b"Q"] + 1)):
+        with pytest.raises(bridge.ProtocolError):
+            bridge.receive(io.BytesIO(frame))
+
+
+def test_actual_subprocess_bridge_streams_real_loopback_response():
+    request = b'{"model":"fixture","messages":[{"role":"user","content":"test"}],"stream":true}'
+    response = b"data: [DONE]\n\n"
+    arrived = Event()
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == bridge.CHAT_PATH
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            assert b'"max_tokens":4096' in body
+            arrived.set()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    with HTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        server = Thread(target=upstream.serve_forever, daemon=True)
+        server.start()
+        try:
+            with subprocess.Popen(
+                [sys.executable, bridge.__file__, "0"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process, ThreadPoolExecutor() as workers:
+                try:
+                    port = int(workers.submit(process.stderr.readline).result(timeout=5))
+                    dispatch = workers.submit(
+                        transport.dispatch, process.stdout, process.stdin,
+                        f"http://127.0.0.1:{upstream.server_port}", "fixture",
+                        deadline=time.monotonic() + 10, cancel=Event(),
+                    )
+                    client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        client.request("POST", "/api/pull", request)
+                        with client.getresponse() as result:
+                            assert result.status == 403
+                        assert not arrived.is_set()
+                        client.request("POST", bridge.CHAT_PATH, request)
+                        with client.getresponse() as result:
+                            assert result.status == 200 and result.read() == response
+                        assert arrived.is_set()
+                    finally:
+                        client.close()
+                finally:
+                    process.terminate()
+                    process.wait(timeout=5)
+                assert dispatch.result(timeout=5)[0] == 1
+        finally:
+            upstream.shutdown()
+            server.join(timeout=5)

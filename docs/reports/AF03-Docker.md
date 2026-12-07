@@ -80,3 +80,22 @@ The relay currently has no container-side caller. The proposed transport uses a 
 Codex remains independently blocked pending native containment, enforceable subscription-only billing and consent for exact cloud context. No Codex research or cloud inference was performed in this iteration.
 
 The fresh locked Windows dev+core run passed 217 tests in 164.56 seconds. The focused relay run passed 8 tests in 0.16 seconds. The fresh dev-only run passed 34 tests with 14 skipped in 9.09 seconds. Both installs used CPython 3.12.13 and cleared PYTHONPATH. Repository-wide Ruff, doctor, plan validation, the fake smoke, PowerShell syntax, Git whitespace and protected-path checks passed.
+
+## End-to-end closure iteration
+
+Status **IMPLEMENTATION_INCOMPLETE**. The previously reported offline fixture evidence still applies to its exact candidate and image.
+
+| Stage | Result |
+|---|---|
+| 1. Bidirectional transport | A standalone bridge listens on container loopback and exchanges length-bounded, sequenced frames with the host dispatcher. A Windows test launches a real bridge child process, uses a real synthetic loopback HTTP upstream and verifies streamed delivery and management-route denial. Docker attachment and supervising blocked reads and writes remain open. |
+| 2. OpenCode image | Open. OpenCode documents an explicitly configured custom OpenAI-compatible provider and a single-model map. A pinned Linux build and verification of its executable and runtime package remain open. [OpenCode provider configuration](https://opencode.ai/docs/providers/) |
+| 3. Relay hardening | Single-flight dispatch, 12 requests and 8 MiB cumulative payload per attempt are enforced. The dispatcher checks the deadline between operations and the relay rejects fixed-length truncation. A supervisor must cut off blocked I/O and preserve uncertainty on termination. Model digest and local execution verification remain open. |
+| 4. Prepared smoke | Open. Exact approvals, expiry and durable consumption need to be bound to the implemented launcher and model identity. |
+| 5. AF02 integration | Open. The container run needs owned workspace input and complete output validation after confirmed termination before trusted transfer, checkpoint and gates. |
+| 6. End-to-end tests | The subprocess transport is exercised. Prepare/Execute, recovery and real containment probes remain open. |
+| 7. Operator workflow | The existing offline fixture script remains available. There is no executable provisioning, approval or live smoke workflow for the OpenCode image in this iteration. |
+| 8. Regression and publication | Scope is restricted to the review branch. Codex remains independently blocked and untouched. |
+
+The immediate technical gap is a Docker-attached process supervisor that can terminate both ends of a blocked exchange, reconcile the owned container and determine when workspace bytes are safe to read. The new bridge expects that outer boundary. No local or cloud inference was invoked. There are no new provisioning or live smoke commands for the operator.
+
+Locked Windows CPython 3.12.13 gates passed with cleared PYTHONPATH. Dev+core pytest exited 0 with 219 passed in 159.55 seconds. Dev-only pytest exited 0 with 34 passed and 15 skipped in 8.92 seconds. The focused relay and transport run passed 10 tests. Ruff, doctor, plan validation, the fake smoke, PowerShell syntax, Git whitespace and protected-path checks passed.
