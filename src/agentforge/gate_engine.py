@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import os
 import re
+import signal
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -90,17 +91,19 @@ class Executor(Protocol):
 class LocalExecutor:
     """Runs only invocations authorized by the gate service in a trusted process."""
 
-    def run(self, argv, cwd, timeout, limit, cancel):
+    def run(self, argv, cwd, timeout, limit, cancel, *, supervise_group=False):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", detail="Cancellation requested before launch", process_state="NOT_STARTED")
         # Windows needs SystemRoot for some native executables. No inherited PATH,
         # credentials, proxy variables, Python settings or Git configuration.
         env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
         deadline = monotonic() + timeout
+        grouped = supervise_group and os.name == "posix"
         try:
             process = subprocess.Popen(
                 argv, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=grouped,
             )
         except OSError as exc:
             process_state = "NOT_STARTED" if isinstance(exc, (FileNotFoundError, PermissionError)) else "UNCERTAIN"
@@ -149,10 +152,20 @@ class LocalExecutor:
                 continue
             if process.poll() is None:
                 try:
-                    process.kill()
+                    if grouped:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
                     process.wait(timeout=0.5)
                 except (OSError, subprocess.TimeoutExpired):
                     detail += ". Direct process termination unconfirmed"
+            elif grouped:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    detail += ". Process group termination unconfirmed"
             # Pipe readers may still be attached to a descendant process.
             return ProcessResult(
                 status, process.poll(), detail=detail + ". Process tree not verified", process_state="UNCERTAIN",
