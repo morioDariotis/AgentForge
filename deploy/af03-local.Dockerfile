@@ -1,4 +1,4 @@
-ARG PYTHON_BASE
+ARG PYTHON_BASE=scratch
 FROM ${PYTHON_BASE}
 ARG OPENCODE_SHA256
 ARG OPENCODE_VERSION
@@ -12,6 +12,8 @@ RUN set -eu; \
         printf '%s\n' "$help" | grep -Fq -- "$flag"; \
     done
 LABEL org.agentforge.opencode.version="${OPENCODE_VERSION}" org.agentforge.opencode.sha256="${OPENCODE_SHA256}"
-COPY --chmod=0444 container_bridge.py export_workspace.py probe_workspace.py run_opencode.py /opt/agentforge/
+RUN install -d -o 0 -g 0 -m 0755 /opt/agentforge
+COPY --chown=0:0 container_bridge.py export_workspace.py probe_workspace.py run_opencode.py /opt/agentforge/
+RUN chmod 0444 /opt/agentforge/*.py && chmod 0555 /opt/agentforge
 USER 65532:65532
 WORKDIR /tmp

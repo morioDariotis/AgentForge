@@ -9,7 +9,8 @@ param(
     [string]$OpenCodeBinary = '',
     [string]$OpenCodeSha256 = '',
     [string]$OpenCodeVersion = '',
-    [switch]$ConfirmAction
+    [switch]$ConfirmAction,
+    [switch]$CachedBaseOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,18 +38,40 @@ if ($Action -eq 'Provision') {
         Copy-Item -LiteralPath (Join-Path $repo "deploy/$file") -Destination $context
     }
     Copy-Item -LiteralPath (Join-Path $repo 'src/agentforge/container_bridge.py') -Destination $context
-    Write-Output "Pulling approved base $PythonBase and building from explicit inputs."
-    & $docker @dockerOptions pull $PythonBase
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $buildBase = $PythonBase
+    if ($CachedBaseOnly) {
+        $baseId = & $docker @dockerOptions image inspect --format '{{.Id}}' $PythonBase
+        if ($LASTEXITCODE -or $baseId -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            throw 'The verified digest-pinned base is unavailable locally.'
+        }
+        $buildBase = 'localhost/agentforge-af03-python-cache:' + $baseId.Substring(7) + '-' + [guid]::NewGuid().ToString('N')
+        & $docker @dockerOptions image tag $baseId $buildBase
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        Write-Output "Building with the locally available pinned base $PythonBase."
+    } else {
+        Write-Output "Pulling approved base $PythonBase and building from explicit inputs."
+        & $docker @dockerOptions pull $PythonBase
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    }
     $tag = "agentforge-af03-local:$OpenCodeVersion"
     $build = @(
         'build', '--pull=false', '--network', 'none',
-        '--build-arg', "PYTHON_BASE=$PythonBase", '--build-arg', "OPENCODE_SHA256=$OpenCodeSha256",
+        '--build-arg', "PYTHON_BASE=$buildBase", '--build-arg', "OPENCODE_SHA256=$OpenCodeSha256",
         '--build-arg', "OPENCODE_VERSION=$OpenCodeVersion",
         '-f', (Join-Path $context 'af03-local.Dockerfile'), '-t', $tag, $context
     )
-    & $docker @dockerOptions @build
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($CachedBaseOnly) {
+        $build = @('build', '--builder', 'default') + $build[1..($build.Count - 1)]
+    }
+    try {
+        & $docker @dockerOptions @build
+        $buildExit = $LASTEXITCODE
+    } finally {
+        if ($CachedBaseOnly) {
+            & $docker @dockerOptions image rm $buildBase | Out-Null
+        }
+    }
+    if ($buildExit) { exit $buildExit }
     & $docker @dockerOptions image inspect --format '{{.Id}}' $tag
     exit $LASTEXITCODE
 }

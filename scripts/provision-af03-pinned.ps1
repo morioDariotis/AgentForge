@@ -1,7 +1,12 @@
-param([switch]$ConfirmAction)
+param(
+    [switch]$ConfirmAction,
+    [switch]$RebuildFromCache,
+    [string]$CachedPythonBase = '',
+    [string]$VerifyImageId = ''
+)
 
 $ErrorActionPreference = 'Stop'
-if (-not $ConfirmAction) {
+if (-not $ConfirmAction -and -not $VerifyImageId) {
     throw 'Pass -ConfirmAction to download the pinned OpenCode archive and pull the official Python base.'
 }
 $docker = (Get-Command docker.exe -CommandType Application).Source
@@ -24,49 +29,115 @@ switch -Regex ($engine) {
 }
 
 $base = 'docker.io/library/python:3.12.16-bookworm'
-$manifest = & $docker @dockerOptions buildx imagetools inspect $base --raw | Out-String
-if ($LASTEXITCODE) { throw 'Python image registry metadata unavailable.' }
-$matching = @(($manifest | ConvertFrom-Json).manifests | Where-Object {
-    $_.platform.os -ceq 'linux' -and $_.platform.architecture -ceq $arch
-})
-if ($matching.Count -ne 1 -or $matching[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
-    throw 'Expected one immutable Python manifest for the Docker engine architecture.'
-}
-$pythonBase = "$base@$($matching[0].digest)"
+$state = Join-Path $env:LOCALAPPDATA 'AgentForge/AF03LocalSmoke'
 $version = '2.4.3'
-$url = "https://github.com/anomalyco/opencode/releases/download/v$version/$asset"
-$work = Join-Path $env:LOCALAPPDATA ('AgentForge/AF03LocalSmoke/download-' + [guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $work -Force
-$archive = Join-Path $work $asset
-Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
-if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
-    throw 'Archive does not match the SHA256 published in GitHub release metadata.'
-}
-$members = @(& $tar -tzf $archive)
-if ($LASTEXITCODE) { throw 'Could not list the verified OpenCode archive.' }
-$binaryMembers = @($members | Where-Object { $_ -cmatch '^(?:[.]/)?(?:opencode-linux-(?:x64|arm64)/)?opencode$' })
-if ($binaryMembers.Count -ne 1) { throw 'Expected one standalone OpenCode executable.' }
-& $tar -xzf $archive -C $work -- $binaryMembers[0]
-if ($LASTEXITCODE) { throw 'Could not extract the verified OpenCode executable.' }
-$binary = Join-Path $work $binaryMembers[0]
-$binarySha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($VerifyImageId) {
+    if ($RebuildFromCache -or $VerifyImageId -cnotmatch '^sha256:[0-9a-f]{64}$') {
+        throw 'Verification requires one immutable local image ID.'
+    }
+    $image = $VerifyImageId
+} else {
+    if ($RebuildFromCache) {
+        if (-not $CachedPythonBase) {
+            $rows = @(& $docker @dockerOptions image ls --digests --format '{{.Repository}} {{.Digest}}')
+            if ($LASTEXITCODE) { throw 'Could not list locally cached image digests.' }
+            $digests = @($rows | ForEach-Object {
+                if ($_ -cmatch '^(?:docker[.]io/library/|library/)?python (sha256:[0-9a-f]{64})$') { $Matches[1] }
+            } | Sort-Object -Unique)
+            if ($digests.Count -ne 1) {
+                throw 'Pass -CachedPythonBase with the exact digest-pinned Python base printed by the original provision run.'
+            }
+            $CachedPythonBase = "$base@$($digests[0])"
+        }
+        if ($CachedPythonBase -cnotmatch '^docker[.]io/library/python:3[.]12[.]16-bookworm@sha256:[0-9a-f]{64}$') {
+            throw 'Expected the original official Python base reference and exact digest.'
+        }
+        $pythonBase = $CachedPythonBase
+        $platform = & $docker @dockerOptions image inspect --format '{{.Os}}/{{.Architecture}}' $pythonBase
+        if ($LASTEXITCODE -or $platform -cne "linux/$arch") {
+            throw 'The pinned Python base is unavailable locally for the selected architecture.'
+        }
+        $baseEnv = & $docker @dockerOptions image inspect --format '{{json .Config.Env}}' $pythonBase
+        if ($LASTEXITCODE -or 'PYTHON_VERSION=3.12.16' -cnotin ($baseEnv | ConvertFrom-Json)) {
+            throw 'The cached Python base does not match the pinned Python release.'
+        }
+        $cached = Get-ChildItem -LiteralPath $state -Directory -Filter 'download-*' | Sort-Object LastWriteTime -Descending |
+            Where-Object {
+                $candidate = Join-Path $_.FullName $asset
+                (Test-Path -LiteralPath $candidate -PathType Leaf) -and
+                    (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $expected
+            } | Select-Object -First 1
+        if (-not $cached) { throw 'Verified OpenCode archive not found in the prior desktop download cache.' }
+        $work = $cached.FullName
+        $archive = Join-Path $work $asset
+    } else {
+        $manifest = & $docker @dockerOptions buildx imagetools inspect $base --raw | Out-String
+        if ($LASTEXITCODE) { throw 'Python image registry metadata unavailable.' }
+        $matching = @(($manifest | ConvertFrom-Json).manifests | Where-Object {
+            $_.platform.os -ceq 'linux' -and $_.platform.architecture -ceq $arch
+        })
+        if ($matching.Count -ne 1 -or $matching[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            throw 'Expected one immutable Python manifest for the Docker engine architecture.'
+        }
+        $pythonBase = "$base@$($matching[0].digest)"
+        $url = "https://github.com/anomalyco/opencode/releases/download/v$version/$asset"
+        $work = Join-Path $state ('download-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $work -Force
+        $archive = Join-Path $work $asset
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+    }
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+        throw 'Archive does not match the SHA256 published in GitHub release metadata.'
+    }
+    $members = @(& $tar -tzf $archive)
+    if ($LASTEXITCODE) { throw 'Could not list the verified OpenCode archive.' }
+    $binaryMembers = @($members | Where-Object { $_ -cmatch '^(?:[.]/)?(?:opencode-linux-(?:x64|arm64)/)?opencode$' })
+    if ($binaryMembers.Count -ne 1) { throw 'Expected one standalone OpenCode executable.' }
+    $binary = Join-Path $work $binaryMembers[0]
+    if ($RebuildFromCache) {
+        $verified = Join-Path $state ('verify-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $verified
+        & $tar -xzf $archive -C $verified -- $binaryMembers[0]
+        if ($LASTEXITCODE) { throw 'Could not extract a checksum reference from the verified archive.' }
+        $binarySha = (Get-FileHash -LiteralPath (Join-Path $verified $binaryMembers[0]) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $binarySha) {
+            throw 'Cached executable differs from the verified archive member.'
+        }
+    } else {
+        & $tar -xzf $archive -C $work -- $binaryMembers[0]
+        if ($LASTEXITCODE) { throw 'Could not extract the verified OpenCode executable.' }
+        $binarySha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
 
-$provision = @{
-    Action = 'Provision'; PythonBase = $pythonBase; OpenCodeBinary = $binary
-    OpenCodeSha256 = $binarySha; OpenCodeVersion = $version; ConfirmAction = $true
+    $provision = @{
+        Action = 'Provision'; PythonBase = $pythonBase; OpenCodeBinary = $binary
+        OpenCodeSha256 = $binarySha; OpenCodeVersion = $version; ConfirmAction = $true; CachedBaseOnly = $RebuildFromCache
+    }
+    $output = @(& (Join-Path $PSScriptRoot 'af03-local-smoke.ps1') @provision)
+    if ($LASTEXITCODE -ne 0 -or $output[-1] -cnotmatch '^sha256:[0-9a-f]{64}$') {
+        throw 'Pinned AF03 image provisioning failed.'
+    }
+    $image = $output[-1]
 }
-$output = @(& (Join-Path $PSScriptRoot 'af03-local-smoke.ps1') @provision)
-if ($LASTEXITCODE -ne 0 -or $output[-1] -cnotmatch '^sha256:[0-9a-f]{64}$') {
-    throw 'Pinned AF03 image provisioning failed.'
-}
-$image = $output[-1]
 
 $check = @'
 import json
 import os
 import pathlib
 import runpy
+import stat
 import subprocess
+
+helpers = pathlib.Path("/opt/agentforge")
+assert (os.geteuid(), os.getegid()) == (65532, 65532)
+assert helpers.is_dir() and os.access(helpers, os.R_OK | os.X_OK)
+for name in ("container_bridge.py", "export_workspace.py", "probe_workspace.py", "run_opencode.py"):
+    path = helpers / name
+    metadata = path.lstat()
+    assert stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode) == 0o444, name
+    with path.open("rb") as stream:
+        assert stream.read(1), name
+print("AF03_HELPERS_READABLE", flush=True)
 
 home = pathlib.Path("/tmp/af03-config")
 directory = home / ".config" / "opencode"

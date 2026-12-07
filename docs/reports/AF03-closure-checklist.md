@@ -85,3 +85,30 @@ $afImage
 ```
 
 Final locked Windows CPython 3.12.13 gates for the correction passed with cleared PYTHONPATH. Dev+core had 233 passing tests in 179.97 seconds. Dev-only had 35 passing tests and 19 skips in 9.90 seconds. Ruff, doctor, plan validation, the fake smoke, PowerShell syntax, Docker RUN shell syntax, and protected-path comparison passed. The regression pattern also matched the original Git blob. No provider binaries or images were downloaded for this correction and no inference ran.
+
+## Filesystem permissions correction
+
+The operator verified the pinned download and image build at `8f66556b`. Its offline configuration check failed when reading `/opt/agentforge/run_opencode.py` as UID/GID 65532. The corrected image explicitly creates the helper directory as root, then sets it to `0555` and the helper files to `0444` after copying them. The offline check verifies the effective identity, directory traversal, exact helper modes and successful file reads before it loads the provider configuration. The image retains UID/GID 65532. The check still uses a read-only root, dropped capabilities, and Docker network mode `none`.
+
+The Dockerfile's `scratch` default makes the FROM reference valid for static checks. A build without the approved Python base still fails because scratch has no shell or build tools. Both provisioning paths require a digest-pinned base. Cache-only rebuilds resolve the local digest to its image ID and give that ID a temporary localhost-only tag for the default Docker builder. The tag is removed after the build. The rebuild checks the cached archive against the published digest and checks the existing extracted binary against a freshly extracted reference from that verified archive.
+
+From desktop PowerShell at the corrected checkpoint:
+
+```powershell
+& .\scripts\af03-local-smoke.ps1 -Action Preflight
+if ($LASTEXITCODE -ne 0) { throw 'AF03 preflight failed' }
+$afRebuild = @(& .\scripts\provision-af03-pinned.ps1 -RebuildFromCache -ConfirmAction)
+$afRebuild
+$afImage = $afRebuild[-1]
+if ($LASTEXITCODE -ne 0 -or $afImage -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'AF03 rebuild or offline verification failed' }
+```
+
+The rebuild runs offline verification automatically. Expect `AF03_HELPERS_READABLE` before the new image ID. If there are multiple locally cached Python digests, add `-CachedPythonBase $afBase` to the rebuild command, where `$afBase` is the exact `docker.io/library/python:3.12.16-bookworm@sha256:…` reference printed by the original provision run. The script refuses missing or ambiguous artifacts instead of fetching them.
+
+To repeat offline verification only:
+
+```powershell
+& .\scripts\provision-af03-pinned.ps1 -VerifyImageId $afImage
+```
+
+Final locked Windows CPython 3.12.13 gates for this permissions fix passed. Dev+core had 234 passing tests in 176.79 seconds. Dev-only had 36 passing tests and 19 skips in 9.49 seconds. Ruff, doctor, plan validation, the fake smoke, PowerShell syntax, Git whitespace and protected-path comparison passed. The corrected image was not rebuilt in the managed session. No inference ran.
