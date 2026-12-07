@@ -18,10 +18,14 @@ from .agents import (
     Provider,
     Role,
 )
-from .codex_adapter import AuthObservation
+from .codex_adapter import (
+    CODEX_EXEC_FLAGS,
+    CODEX_FORBIDDEN_CAPABILITIES,
+    AuthObservation,
+)
 from .gate_spec import TrustedModel
 from .portable import Identifier, Text
-from .providers import CliProbe, OllamaProbe, loopback
+from .providers import CliProbe, OllamaProbe, local_network_allowed, loopback
 
 Eligibility = Literal[
     "available", "unavailable", "unsupported", "missing_capability", "missing_consent",
@@ -114,7 +118,7 @@ def preflight(
     if cli is None or cli.problem or not cli.executable or not cli.version:
         return Preflight(status="unavailable", detail="CLI could not be discovered")
     if profile.provider == "codex":
-        if not {"--json", "--sandbox", "--ephemeral", "--ignore-user-config"}.issubset(cli.flags):
+        if not CODEX_EXEC_FLAGS.issubset(cli.flags):
             return Preflight(status="unsupported", detail="Codex lacks the required noninteractive interface")
         if not consent:
             return Preflight(status="missing_consent", detail="The exact cloud-transfer manifest is unapproved")
@@ -122,6 +126,9 @@ def preflight(
             return Preflight(status="authentication_failure", detail="ChatGPT login or subscription-only billing unverified")
         if not profile.model:
             return Preflight(status="unsupported", detail="An explicit Codex model is required")
+        capabilities = {name for name, _ in requested}
+        if "cloud" not in capabilities or capabilities & CODEX_FORBIDDEN_CAPABILITIES:
+            return Preflight(status="missing_capability", detail="Codex requires cloud approval and restricted shell access")
     else:
         if not cli.version.startswith("opencode v2.") or not {"--standalone", "--format", "--model"}.issubset(cli.flags):
             return Preflight(status="unsupported", detail="OpenCode lacks the supported standalone JSON interface")
@@ -132,8 +139,8 @@ def preflight(
             return Preflight(status="unavailable", detail="The selected local model or context metadata is unavailable")
         if profile.role == "worker" and "tools" not in model.capabilities:
             return Preflight(status="unsupported", detail="The local worker model does not advertise tool use")
-        if ("shell_network", ollama.endpoint.rstrip("/")) not in requested:
-            return Preflight(status="missing_capability", detail="The exact loopback endpoint lacks a scoped approval")
+        if not local_network_allowed(requested, ollama.endpoint.rstrip("/")):
+            return Preflight(status="missing_capability", detail="OpenCode requires exact loopback-only network approval")
     granted = {(item.grant.capability, item.grant.scope) for item in effective
                if item.effective == "allowed" and item.probe_ref}
     if not effective or requested - granted:
@@ -144,7 +151,8 @@ def preflight(
               if item.effective == "denied" and item.probe_ref and item.grant.scope == "*"}
     if set(CAPABILITIES) - {capability for capability, _ in requested} - denied:
         return Preflight(status="unknown_effective_capabilities", detail="Unrequested operations lack verified denial")
-    return Preflight(status="available", detail="Effective scopes observed. Launch still requires exact boundary proof")
+    return Preflight(status="unknown_effective_capabilities",
+                     detail="Observed grants require a containment proof bound to the exact invocation")
 
 
 class AttemptObservation(TrustedModel):

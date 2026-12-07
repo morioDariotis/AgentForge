@@ -36,12 +36,25 @@ def test_invalid_chain_and_hard_budget_fail_closed():
 def test_codex_preflight_consent_and_billing_are_separate():
     profile = profiles.ProfileEntry(provider="codex", auth="chatgpt", model="selected").profile("fixture")
     cli = providers.CliProbe(executable="fixture", version="fixture-v2", flags=(
-        "--json", "--sandbox", "--ephemeral", "--ignore-user-config",
+        "--json", "--sandbox", "--ephemeral", "--ignore-user-config", "--model", "--cd", "--config",
     ))
     assert profiles.preflight(profile, cli=cli).status == "missing_consent"
     assert profiles.preflight(profile, cli=cli, consent=True).status == "authentication_failure"
     auth = profiles.AuthObservation(mode="chatgpt", billing="subscription", billing_evidence="fixture")
-    assert profiles.preflight(profile, cli=cli, consent=True, auth=auth).status == "unknown_effective_capabilities"
+    assert profiles.preflight(profile, cli=cli, consent=True, auth=auth).status == "missing_capability"
+    grant = profiles.CapabilityGrant(capability="cloud", scope="fixture")
+    approval = profiles.CapabilityApproval(grant=grant, decision_ref="fixture")
+    scoped = profile.model_copy(update={"requested": (grant,), "approvals": (approval,)})
+    assert profiles.preflight(scoped, cli=cli, consent=True, auth=auth).status == "unknown_effective_capabilities"
+    observations = (profiles.CapabilityEvidence(grant=grant, effective="allowed", probe_ref="fixture"), *(
+        profiles.CapabilityEvidence(
+            grant=profiles.CapabilityGrant(capability=name, scope="*"), effective="denied", probe_ref="fixture",
+        )
+        for name in profiles.CAPABILITIES if name != "cloud"
+    ))
+    result = profiles.preflight(scoped, cli=cli, consent=True, auth=auth, effective=observations)
+    assert result.status == "unknown_effective_capabilities"
+    assert "exact invocation" in result.detail
 
 
 def test_cli_lists_without_loading_runtime_and_refuses_unconfirmed_smoke(capsys):

@@ -137,6 +137,13 @@ class ContainedLauncher(Protocol):
     ) -> ProcessResult: ...
 
 
+def local_network_allowed(grants: set[tuple[str, str]], endpoint: str) -> bool:
+    forbidden = {"cloud", "package_downloads", "web_search", "web_fetch", "external_filesystem"}
+    return ("shell_network", endpoint) in grants and all(
+        name not in forbidden and (name != "shell_network" or scope == endpoint) for name, scope in grants
+    )
+
+
 def blocked(reason: str, kind="external") -> AgentResult:
     return AgentResult(
         outcome="PERMISSION_REQUIRED" if kind == "permission" else "BLOCKED_EXTERNAL",
@@ -281,10 +288,7 @@ class OpenCodeAdapter:
         if len(prompt) + 1024 > details.context_length:
             return blocked("Context exceeds the conservative local model budget")
         desired = {(item.capability, item.scope) for item in request.profile.requested}
-        if ("shell_network", endpoint) not in desired or any(
-            name in ("cloud", "package_downloads", "web_search", "web_fetch", "external_filesystem")
-            or (name == "shell_network" and scope != endpoint) for name, scope in desired
-        ):
+        if not local_network_allowed(desired, endpoint):
             return blocked("Local execution requires an exact loopback-only network request", "permission")
         permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
         if any(name == "repository_read" for name, _ in desired):

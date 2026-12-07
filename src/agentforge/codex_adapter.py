@@ -15,6 +15,13 @@ from .portable import Text
 from .providers import CliProbe, ContainedLauncher, LaunchSpec, blocked, run_contained
 from .runtime import Digest
 
+CODEX_EXEC_FLAGS = frozenset({
+    "--json", "--sandbox", "--ephemeral", "--ignore-user-config", "--model", "--cd", "--config",
+})
+CODEX_FORBIDDEN_CAPABILITIES = frozenset({
+    "shell_network", "package_downloads", "paid_api", "git_remote_write", "external_filesystem",
+})
+
 
 class AuthObservation(TrustedModel):
     mode: Literal["chatgpt", "api", "signed_out", "unknown"]
@@ -78,16 +85,14 @@ class CodexAdapter:
             return blocked("Provider-managed ChatGPT authentication is unverified", "authentication")
         if self.auth.billing != "subscription" or self.auth.billing_evidence is None:
             return blocked("Subscription allowance and credit/API exclusions are unverified", "authentication")
-        if self.cli.problem or not self.cli.executable or not self.cli.version or not {
-            "--json", "--sandbox", "--ephemeral", "--ignore-user-config", "--model", "--cd", "--config",
-        }.issubset(self.cli.flags):
+        if self.cli.problem or not self.cli.executable or not self.cli.version or not CODEX_EXEC_FLAGS.issubset(
+            self.cli.flags
+        ):
             return blocked("Installed Codex lacks the required documented noninteractive interface")
         if request.profile.model is None:
             return blocked("The consented profile must select an explicit Codex model")
         capabilities = {item.capability for item in request.profile.requested}
-        if "cloud" not in capabilities or capabilities.intersection({
-            "shell_network", "package_downloads", "paid_api", "git_remote_write", "external_filesystem",
-        }):
+        if "cloud" not in capabilities or capabilities & CODEX_FORBIDDEN_CAPABILITIES:
             return blocked("Codex requires separately approved cloud transfer and restricted shell access", "permission")
         sandbox = "read-only" if request.profile.role == "architect" else "workspace-write"
         launch = LaunchSpec(
