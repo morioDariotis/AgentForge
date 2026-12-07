@@ -1,6 +1,7 @@
 """Disposable integration demonstration using only deterministic fake edits."""
 
 import hashlib
+import secrets
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +10,8 @@ from threading import Event
 from . import runtime
 from .acceptance import AcceptanceService, GateApproval
 from .agents import AgentProfile, AgentRequest, FakeAdapter, Limits
-from .gate_engine import EvidenceStore, GateEngine, LocalExecutor
+from .docker_workspace import fixture_export
+from .gate_engine import EvidenceStore, GateEngine, LocalExecutor, ProcessResult
 from .gate_spec import ExecutionPolicy, FileGate, GateError
 from .portable import GateSpec, PortablePlan, Task
 from .prompt_builder import PromptBinding, build_prompt
@@ -31,13 +33,67 @@ def fake_smoke() -> dict:
         return _demonstrate(root, source, registry, logs, baseline)
 
 
-def _demonstrate(root: Path, source: Path, registry: Path, logs: Path, baseline: str) -> dict:
+def verify_stopped_export(
+    root: Path, source: Path, baseline: str, attempt_id: str, observation: ProcessResult, archive: bytes,
+) -> dict:
+    """Verify a trusted backend's finished fixture export with the existing AF02 gate service."""
+    if observation.process_state != "COMPLETED" or observation.status != "EXITED" or observation.exit_code != 0:
+        raise GateError("The fixture export requires successful reconciled execution")
+    value = fixture_export(archive)
+    (root / "trees").mkdir()
+    (root / "logs").mkdir()
+    worktrees = Worktrees(root / "trees")
+    owned = worktrees.create(source, baseline)
+    store = runtime.RuntimeStore(root / "state.sqlite")
+    task, plan = _fixture_plan()
+    store.initialize("fixture", source, baseline, plan)
+    reviewer = runtime.Review(reviewer="Synthetic smoke operator", reference="fixture:scope")
+    store.approve("T", reviewer, expected=store.view().version)
+    store.ready("T", expected=store.view().version)
+    store.start("T", attempt_id, expected=store.view().version)
+    version = store.view().version
+    with (Path(owned.root) / "result.txt").open("xb") as target:
+        target.write(value)
+    candidate = runtime.Candidate(
+        sha=worktrees.checkpoint(owned, ("result.txt",), "Verified export"),
+        baseline_sha=baseline, plan_revision=1,
+    )
+    store.finish("T", runtime.Attempt(id=attempt_id, outcome="EXITED", exit_code=0),
+                 expected=version, attempt_version=version, candidate=candidate)
+    with (root / "evidence.key").open("xb") as key:
+        signing_key = secrets.token_bytes(32)
+        key.write(signing_key)
+    evidence = EvidenceStore(root / "logs", signing_key)
+    service = AcceptanceService(store, worktrees, owned, GateEngine(evidence, LocalExecutor()))
+    receipt = service.verify(_fixture_approval(task, baseline, reviewer), "bytes")
+    return {"candidate": candidate.sha, "gate": evidence.read(receipt).outcome, "receipt": receipt.digest}
+
+
+def _fixture_plan() -> tuple[Task, PortablePlan]:
     task = Task(id="T", milestone="M", title="Fixture", objective="Write the verified fixture",
                 spec="fixture", depends_on=[], scope=["result.txt"], acceptance=["Independent file verification"],
                 gates=[GateSpec(id="bytes", type="file")])
     plan = PortablePlan.model_validate({
         "schema_version": 1, "revision": 1, "milestones": [{"id": "M"}], "tasks": [task.model_dump()],
     })
+    return task, plan
+
+
+def _fixture_approval(task: Task, baseline: str, reviewer: runtime.Review) -> GateApproval:
+    gate = FileGate(
+        id="bytes", declaration_digest=runtime.gate_digest(task.gates[0]), required=True, timeout=2,
+        max_output=1024, max_bytes=1024, path="result.txt", predicate="sha256",
+        sha256=hashlib.sha256(b"verified").hexdigest(),
+    )
+    return GateApproval(
+        project_id="fixture", subject="task", identifier="T", revision=1, baseline_sha=baseline,
+        gates=(gate,), scope=("result.txt",), decision=reviewer,
+        policy=ExecutionPolicy(max_timeout=2, max_output=1024),
+    )
+
+
+def _demonstrate(root: Path, source: Path, registry: Path, logs: Path, baseline: str) -> dict:
+    task, plan = _fixture_plan()
     worktrees = Worktrees(registry)
     owned = worktrees.create(source, baseline)
     store = runtime.RuntimeStore(root / "state.sqlite")
@@ -46,16 +102,7 @@ def _demonstrate(root: Path, source: Path, registry: Path, logs: Path, baseline:
     store.approve("T", reviewer, expected=store.view().version)
     evidence = EvidenceStore(logs, hashlib.sha256(b"synthetic fixture only").digest())
     service = AcceptanceService(store, worktrees, owned, GateEngine(evidence, LocalExecutor()))
-    gate = FileGate(
-        id="bytes", declaration_digest=runtime.gate_digest(task.gates[0]), required=True, timeout=2,
-        max_output=1024, max_bytes=1024, path="result.txt", predicate="sha256",
-        sha256=hashlib.sha256(b"verified").hexdigest(),
-    )
-    approval = GateApproval(
-        project_id="fixture", subject="task", identifier="T", revision=1, baseline_sha=baseline,
-        gates=(gate,), scope=("result.txt",), decision=reviewer,
-        policy=ExecutionPolicy(max_timeout=2, max_output=1024),
-    )
+    approval = _fixture_approval(task, baseline, reviewer)
     candidate = runtime.Candidate(sha=baseline, baseline_sha=baseline, plan_revision=1)
     outcomes = []
     events = []
