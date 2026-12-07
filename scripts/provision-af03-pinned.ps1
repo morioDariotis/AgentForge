@@ -128,6 +128,42 @@ import runpy
 import stat
 import subprocess
 
+
+def verify_config(raw, expected_path, model, expected_permissions):
+    entries = json.loads(raw)
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("type"), str)
+        or not isinstance(entry.get("path"), str)
+        for entry in entries
+    ):
+        raise ValueError("Malformed OpenCode configuration entries")
+    documents = [entry for entry in entries if entry["type"] == "document" and entry["path"] == expected_path]
+    if len(documents) != 1 or not isinstance(documents[0].get("info"), dict):
+        raise ValueError("Expected exactly one OpenCode configuration document with object info")
+    info = documents[0]["info"]
+    try:
+        provider = info["providers"]["af-local"]
+        selected = provider["models"][model]
+        capabilities = selected["capabilities"]
+        limits = selected["limit"]
+        valid = (
+            info["model"] == {"providerID": "af-local", "model": model}
+            and provider["package"] == "@opencode/ai/providers/openai-compatible"
+            and provider["settings"]["baseURL"] == "http://127.0.0.1:12345/v1"
+            and selected["modelID"] == model
+            and capabilities["tools"] is True
+            and capabilities["input"] == ["text"] and capabilities["output"] == ["text"]
+            and limits["context"] == 8192 and limits["output"] == 1024
+            and info["permissions"] == expected_permissions
+            and expected_permissions[0] == {"action": "*", "resource": "*", "effect": "deny"}
+        )
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("Malformed OpenCode configuration document") from exc
+    if not valid:
+        raise ValueError("OpenCode configuration differs from the approved offline settings")
+
+
 helpers = pathlib.Path("/opt/agentforge")
 assert (os.geteuid(), os.getegid()) == (65532, 65532)
 assert helpers.is_dir() and os.access(helpers, os.R_OK | os.X_OK)
@@ -151,10 +187,7 @@ env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(directory.parent)
 raw = subprocess.check_output(
     ["/usr/local/bin/opencode", "debug", "config", "--standalone"], env=env, timeout=30
 )
-provider = json.loads(raw)["providers"]["af-local"]
-assert provider["package"] == "@opencode/ai/providers/openai-compatible"
-assert provider["settings"]["baseURL"] == "http://127.0.0.1:12345/v1"
-assert provider["models"][model]["modelID"] == model
+verify_config(raw, str(directory / "opencode.json"), model, config["permissions"])
 '@
 $checkOptions = @(
     'run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',

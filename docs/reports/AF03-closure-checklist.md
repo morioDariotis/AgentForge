@@ -112,3 +112,15 @@ To repeat offline verification only:
 ```
 
 Final locked Windows CPython 3.12.13 gates for this permissions fix passed. Dev+core had 234 passing tests in 176.79 seconds. Dev-only had 36 passing tests and 19 skips in 9.49 seconds. Ruff, doctor, plan validation, the fake smoke, PowerShell syntax, Git whitespace and protected-path comparison passed. The corrected image was not rebuilt in the managed session. No inference ran.
+
+## OpenCode configuration output parser
+
+The desktop operator confirmed a successful rebuild, helper access and actual OpenCode v2.4.3 configuration loading with image `sha256:be63ab0597781f9c15451ec4fd659e372d8fb14992b56d5fa7603a69a31c744a`. The output is an array containing a document for `/tmp/af03-config/.config/opencode/opencode.json` and a directory record. The selected model, local provider and loopback endpoint appear under the document's `info` field. The old verifier expected a root object and failed to read that output.
+
+The host verifier now requires one matching document with object `info`. It validates the provider package, selected model, text and tool capabilities, context and output limits, exact permissions starting with default deny, and the expected loopback endpoint. Behavioral tests run the same embedded parser on representative output and negative cases. Reuse the operator's image:
+
+```powershell
+& .\scripts\provision-af03-pinned.ps1 -VerifyImageId 'sha256:be63ab0597781f9c15451ec4fd659e372d8fb14992b56d5fa7603a69a31c744a'
+```
+
+Locked Windows regression passed with 244 dev+core tests and 46 dev-only tests with 19 skipped. Ruff and PowerShell syntax passed. The corrected verifier was exercised with behavioral fixtures. Docker verification remains a desktop step. No downloads or inference were needed.
