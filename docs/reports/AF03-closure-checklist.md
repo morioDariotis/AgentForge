@@ -124,3 +124,47 @@ The host verifier now requires one matching document with object `info`. It vali
 ```
 
 Locked Windows regression passed with 244 dev+core tests and 46 dev-only tests with 19 skipped. Ruff and PowerShell syntax passed. The corrected verifier was exercised with behavioral fixtures. Docker verification remains a desktop step. No downloads or inference were needed.
+
+## Live attempt diagnostics
+
+The desktop operator reported PASS for provisioning, offline configuration, Prepare, exact approval, and live workspace containment on candidate `b021be1` with image `sha256:be63ab0597781f9c15451ec4fd659e372d8fb14992b56d5fa7603a69a31c744a`. Attempt `24234a81f4f44c8fa98f6f019b82ce23` exited 3. Its workspace record shows `WORKSPACE_FAILED`, a passing probe, and removed resources. The writer was removed with uncertain transport, the probe was removed without transport uncertainty, and no exporter started. Desktop inspection found no remaining AgentForge containers or volumes. Inference remains unknown. The missing log at the checked path establishes no cause.
+
+Writer `execution.json` now records the bounded redacted attachment stderr, provider error names, bridge startup marker, frontend and provider exit statuses when reported, time, reason, transport state and separate cleanup state. Request counters distinguish frames received, policy-authorized requests, forwarding attempted, and completed framed responses. An upstream HTTP status is recorded when received. The record is written before cleanup where a result is available, and recovery updates cleanup without clearing transport uncertainty. The runner drains bridge stderr separately from framed stdout. Provider error names and output are untrusted observations.
+
+Run this attachment-only probe against the existing image. It uses Docker's actual interactive stdin/stdout attachment and a host loopback synthetic HTTP server. The container has networking disabled. No Ollama request or inference is made.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.venv-operator'
+$afState = Join-Path $env:LOCALAPPDATA 'AgentForge/AF03LocalSmoke'
+$afDocker = (Get-Command docker.exe -CommandType Application).Source
+$afOldImage = 'sha256:be63ab0597781f9c15451ec4fd659e372d8fb14992b56d5fa7603a69a31c744a'
+uv run --locked --no-sync python -I -m agentforge.docker_transport_probe $afDocker $afState $afOldImage
+```
+
+Expect `attachment_probe: true` and one received, authorized, forwarded, and completed **synthetic** request. Rebuild offline because the image helper changed. Review the new preview and enter its digest explicitly.
+
+```powershell
+$afBuild = @(& .\scripts\provision-af03-pinned.ps1 -RebuildFromCache -ConfirmAction)
+if ($LASTEXITCODE -ne 0) { throw 'AF03 offline rebuild or verification failed' }
+$afBuild
+$afImage = $afBuild[-1]
+$afPreview = (& .\scripts\af03-local-smoke.ps1 -Action Prepare -ImageId $afImage | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'AF03 Prepare failed' }
+$afPreview
+$afRunId = ($afPreview | ConvertFrom-Json).request.run_id
+$afApproval = Read-Host 'Enter the approval digest after reviewing this exact new request'
+& .\scripts\af03-local-smoke.ps1 -Action Execute -RunId $afRunId -Approval $afApproval -ConfirmAction
+```
+
+For either run ID, inspect the workspace and writer records:
+
+```powershell
+$afWorkspace = Get-Content -Raw -LiteralPath (Join-Path $afState "$afRunId/workspace.json") | ConvertFrom-Json
+$afWorkspace
+Get-Content -Raw -LiteralPath (Join-Path $afState "$($afWorkspace.writer)/lifecycle.json")
+Get-Content -Raw -LiteralPath (Join-Path $afState "$($afWorkspace.writer)/execution.json")
+```
+
+The old run predates `execution.json`. If resources remain, use `Recover -RunId $afRunId -ConfirmAction` after the original frontend has stopped. If a forwarding attempt lacks completion, correlate the attempt time with the actual Ollama service or supervisor logs and verify whether the request is still active using evidence from that service. Docker removal establishes container cleanup only. If Ollama cannot establish request completion or cancellation, retain UNKNOWN and escalate to the desktop operator before any explicit service-level reconciliation. Never reuse the previous approval.
+
+Locked Windows regression passed with 247 dev+core tests and 46 dev-only tests with 19 skipped. The focused run passed 32 tests. Ruff and scope checks passed. The Docker attachment probe and rebuilt provider helper remain unverified on the desktop.

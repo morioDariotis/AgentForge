@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from threading import Thread
 
 BRIDGE = Path(__file__).with_name("container_bridge.py")
 
@@ -46,8 +47,22 @@ def run(model: str, prompt: str, context: str) -> int:
         "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_TELEMETRY": "1",
     }
     bridge = subprocess.Popen([sys.executable, str(BRIDGE), "0"], stderr=subprocess.PIPE, env=env)
+    drain = None
     try:
-        port = int(bridge.stderr.readline(16).strip())
+        startup = bridge.stderr.readline(16).strip()
+        if not startup.isdigit() or not 1 <= int(startup) <= 65535:
+            print("AF03_BRIDGE failed", file=sys.stderr, flush=True)
+            return 3
+        port = int(startup)
+        print("AF03_BRIDGE ready", file=sys.stderr, flush=True)
+
+        def drain_bridge() -> None:
+            while chunk := bridge.stderr.read1(4096):
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+
+        drain = Thread(target=drain_bridge, daemon=True)
+        drain.start()
         (config_dir / "opencode.json").write_text(json.dumps(config(model, port, int(context))), encoding="utf-8")
         with subprocess.Popen(
             ["/usr/local/bin/opencode", "run", "--standalone", "--format", "json",
@@ -61,11 +76,15 @@ def run(model: str, prompt: str, context: str) -> int:
                     return 3
                 sys.stderr.buffer.write(b"AF03_EVENT " + base64.b64encode(line) + b"\n")
                 sys.stderr.buffer.flush()
-            return worker.wait()
+            status = worker.wait()
+            print(f"AF03_PROVIDER_EXIT {status}", file=sys.stderr, flush=True)
+            return status
     finally:
         if bridge.poll() is None:
             bridge.terminate()
         bridge.wait(timeout=3)
+        if drain is not None:
+            drain.join(timeout=1)
         bridge.stderr.close()
 
 

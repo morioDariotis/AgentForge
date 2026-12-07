@@ -22,6 +22,7 @@ def test_supervisor_interrupts_blocked_protocol_read(tmp_path):
     )
     assert result.status == "TIMEOUT"
     assert result.process_state == "COMPLETED"
+    assert result.duration_seconds >= 0.25 and "deadline" in result.detail
 
 
 def test_supervisor_rejects_malformed_frontend(tmp_path):
@@ -31,6 +32,34 @@ def test_supervisor_rejects_malformed_frontend(tmp_path):
     )
     assert result.status == "ERROR"
     assert result.process_state == "COMPLETED"
+    assert result.detail.startswith("Invalid inference frame header")
+
+
+@pytest.mark.parametrize(("code", "detail"), [
+    ("pass", "No inference requests received"),
+    ("import sys; sys.stderr.write('provider startup failed'); sys.exit(7)", "frontend exit 7"),
+])
+def test_supervisor_reports_no_inference_and_nonzero_startup(tmp_path, code, detail):
+    result = transport.supervise(
+        (sys.executable, "-c", code), tmp_path, "http://127.0.0.1:11434", "fixture",
+        timeout=5, limit=1024, cancel=Event(), require_inference=True,
+    )
+    assert detail in result.detail
+    assert result.inference == {"received": 0, "authorized": 0, "forwarded": 0, "completed": 0, "http_status": []}
+    if "sys.exit" in code:
+        assert result.exit_code == 7 and b"provider startup failed" in result.stderr
+
+
+def test_policy_rejection_preserves_reason_and_counters():
+    raw = io.BytesIO()
+    bridge.send(raw, b"Q", 1, b'{"model":"unapproved"}')
+    raw.seek(0)
+    counters = []
+    with pytest.raises(bridge.ProtocolError, match="unauthorized parameter or model"):
+        transport.dispatch(raw, io.BytesIO(), "http://127.0.0.1:11434", "fixture",
+                           deadline=time.monotonic() + 5, cancel=Event(),
+                           observe=lambda key, value: counters.append((key, value)))
+    assert counters == [("received", 1)]
 
 
 def test_framing_rejects_truncation_and_oversize():

@@ -82,10 +82,13 @@ def validate_request(method: str, path: str, body: bytes, model: str) -> bytes:
 def relay_chat(
     endpoint: str, model: str, method: str, path: str, body: bytes, *,
     timeout: float, cancel: Event, start: Callable[[str], None], write: Callable[[bytes], None],
+    observe: Callable[[str, int], None] | None = None,
 ) -> int:
     """Stream Ollama bytes to a trusted sink. Errors contain no upstream response body."""
     host, port = loopback(endpoint)
     approved = validate_request(method, path, body, model)
+    if observe:
+        observe("authorized", 1)
     if not 0 < timeout <= 300:
         raise RelayError("Invalid inference timeout")
     deadline = time.monotonic() + timeout
@@ -117,9 +120,13 @@ def relay_chat(
         watcher = Thread(target=interrupt, daemon=True)
         watcher.start()
         transport.settimeout(remaining())
+        if observe:
+            observe("forwarded", 1)
         connection.request("POST", CHAT_PATH, body=approved, headers={"Content-Type": "application/json"})
         transport.settimeout(remaining())
         with connection.getresponse() as response:
+            if observe:
+                observe("http_status", response.status)
             if response.status != 200:
                 raise RelayError(f"Ollama returned HTTP {response.status}")
             kind = response.headers.get_content_type()

@@ -1,5 +1,6 @@
 """Restricted Docker lifecycle primitives for disposable fixture execution."""
 
+import base64
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from .gate_engine import LocalExecutor, ProcessResult
 from .local_model_identity import LocalIdentity, observe_identity
 from .local_transport import supervise
 from .ollama_relay import RelayError
+from .providers import redact
 
 ENGINE = "npipe:////./pipe/docker_engine"
 OWNER = "org.agentforge.fixture"
@@ -131,6 +133,10 @@ class DockerBackend:
         if not self._remove(run_id, container):
             return False
         self._store(record, {**payload, "container": container, "state": "REMOVED"})
+        diagnostics = record.with_name("execution.json")
+        if diagnostics.is_file():
+            saved = json.loads(diagnostics.read_text(encoding="utf-8"))
+            self._store(diagnostics, {**saved, "cleanup": "removed_by_recovery"})
         return not payload.get("transport_uncertain", False)
 
     def recover_workspace(self, run_id: str) -> bool:
@@ -258,7 +264,9 @@ class DockerBackend:
             transition("WRITING")
             observation = self._run(image, argv, timeout, limit, cancel, relay=identity, owner=writer, volume=name)
             if observation.status != "EXITED" or observation.exit_code != 0 or observation.process_state != "COMPLETED":
-                raise DockerBoundaryError(f"Writer did not finish cleanly ({run_id}); inspect lifecycle evidence")
+                raise DockerBoundaryError(
+                    f"Writer did not finish cleanly ({run_id}); see {self.state / writer / 'execution.json'}",
+                )
             if cancel.is_set() or not self._volume_ready(run_id):
                 raise DockerBoundaryError("Workspace export prerequisites unavailable")
             live = self._docker(("container", "inspect", "--format", "{{.State.Running}}", holder))
@@ -274,7 +282,8 @@ class DockerBackend:
             evidence = persist(observation, exported.stdout)
             payload["evidence"] = evidence
             transition("EVIDENCE_PERSISTED")
-        except Exception:
+        except Exception as exc:
+            payload["failure"] = redact(str(exc))[:1024]
             transition("WORKSPACE_FAILED")
             raise
         finally:
@@ -288,6 +297,37 @@ class DockerBackend:
             return False
         inspected = self._docker(("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
         return inspected.status == "EXITED" and inspected.exit_code == 0 and inspected.stdout.strip() in (b"null", b"{}")
+
+    def _write_diagnostics(self, folder: Path, result: ProcessResult | None, cleanup: str) -> None:
+        result = result or ProcessResult("ERROR", detail="Attached execution interrupted before result",
+                                         process_state="UNCERTAIN")
+        stderr, errors = [], []
+        bridge = "unknown"
+        provider_exit = None
+        for line in result.stderr[:65_536].splitlines():
+            if line.startswith(b"AF03_EVENT "):
+                try:
+                    event = json.loads(base64.b64decode(line[11:], validate=True))
+                    if isinstance(event, dict) and event.get("type") == "error" and len(errors) < 16:
+                        error = event.get("error")
+                        name = error.get("name") if isinstance(error, dict) else None
+                        errors.append({"type": "error", "name": redact(name)[:160] if isinstance(name, str) else None})
+                except (ValueError, RecursionError):
+                    stderr.append("Malformed provider event")
+            elif line in (b"AF03_BRIDGE ready", b"AF03_BRIDGE failed"):
+                bridge = line.decode().split()[-1]
+            elif re.fullmatch(rb"AF03_PROVIDER_EXIT -?\d{1,4}", line):
+                provider_exit = int(line.split()[-1])
+            else:
+                stderr.append(line.decode("utf-8", "replace"))
+        self._store(folder / "execution.json", {
+            "status": result.status, "frontend_exit": result.exit_code, "provider_exit": provider_exit,
+            "duration_seconds": getattr(result, "duration_seconds", None),
+            "failure_stage": "attached_execution" if result.status != "EXITED" or result.exit_code else None,
+            "reason": redact(result.detail)[:1024], "stderr": redact("\n".join(stderr))[:16_384],
+            "bridge": bridge, "provider_errors": errors, "inference": getattr(result, "inference", None),
+            "transport_state": result.process_state, "cleanup": cleanup,
+        })
 
     def _workspace_container(self, container: str, volume: str, readonly: bool) -> bool:
         format_ = "{{json .HostConfig}}\n{{json .Mounts}}\n{{json .Config.User}}"
@@ -312,7 +352,8 @@ class DockerBackend:
         except (ValueError, KeyError, TypeError, AttributeError):
             return False
 
-    def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False):
+    def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False,
+             synthetic_probe=False):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         run_id = owner if owner is not None else uuid.uuid4().hex
@@ -329,6 +370,8 @@ class DockerBackend:
         created = self._docker(creation, cancel=cancel)
         container = created.stdout.decode("ascii", "replace").strip()
         if created.status != "EXITED" or created.exit_code != 0 or not CONTAINER_ID.fullmatch(container):
+            if relay is not None:
+                self._write_diagnostics(directory, replace(created, detail="Docker create failed"), "unresolved")
             return ProcessResult("ERROR", detail=f"Container creation requires reconciliation ({run_id})",
                                  process_state="UNCERTAIN")
         self._store(record, {
@@ -336,8 +379,11 @@ class DockerBackend:
             "transport_uncertain": relay is not None,
         })
         if not self._owned(run_id, container):
-            return ProcessResult("ERROR", detail=f"Container ownership unverified ({run_id})",
-                                 process_state="UNCERTAIN")
+            failure = ProcessResult("ERROR", detail=f"Container ownership unverified ({run_id})",
+                                    process_state="UNCERTAIN")
+            if relay is not None:
+                self._write_diagnostics(directory, failure, "unresolved")
+            return failure
         result = None
         try:
             if volume is not None and not self._workspace_container(container, volume, readonly):
@@ -354,18 +400,28 @@ class DockerBackend:
                 result = supervise(
                     self._command(("container", "start", "--attach", "--interactive", container)),
                     self.state, relay.endpoint, relay.model, timeout=timeout, limit=limit, cancel=cancel,
-                    revalidate=revalidate, require_inference=volume is not None,
+                    revalidate=None if synthetic_probe else revalidate,
+                    require_inference=volume is not None or synthetic_probe,
                 )
         finally:
-            removed = self._remove(run_id, container)
+            try:
+                if relay is not None:
+                    self._write_diagnostics(directory, result, "pending")
+            finally:
+                removed = self._remove(run_id, container)
+            inference = getattr(result, "inference", {})
             transport_uncertain = relay is not None and (
                 result is None or result.status != "EXITED" or result.process_state == "UNCERTAIN"
+                or inference.get("forwarded", 0) > inference.get("completed", 0)
             )
             if removed:
                 self._store(record, {
                     "run_id": run_id, "image": image, "container": container, "state": "REMOVED",
                     "transport_uncertain": transport_uncertain,
                 })
+            if relay is not None:
+                self._write_diagnostics(directory, result, "removed" if removed else "unresolved")
         settled = removed and not transport_uncertain
         return replace(result, process_state="COMPLETED" if settled else "UNCERTAIN",
-                       detail=result.detail if settled else f"Attached execution requires reconciliation ({run_id})")
+                       detail=result.detail if settled else
+                       f"{result.detail or 'Attached execution requires reconciliation'} ({run_id})")
