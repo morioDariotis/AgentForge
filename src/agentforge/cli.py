@@ -59,6 +59,21 @@ def main(argv=None):
     apply.add_argument("--digest", required=True)
     apply.add_argument("--reviewer", required=True)
     apply.add_argument("--evidence", required=True)
+    agents = sub.add_parser("agents", help="inspect and smoke-test agent adapters")
+    agent_commands = agents.add_subparsers(dest="agent_command", required=True)
+    agent_doctor = agent_commands.add_parser("doctor")
+    agent_list = agent_commands.add_parser("list")
+    agent_list.add_argument("--config", type=Path)
+    agent_preflight = agent_commands.add_parser("preflight")
+    agent_preflight.add_argument("--config", type=Path)
+    agent_preflight.add_argument("--profile", required=True)
+    for agent_probe in (agent_doctor, agent_preflight):
+        agent_probe.add_argument("--ollama-endpoint", default="http://127.0.0.1:11434")
+        agent_probe.add_argument("--allow-ollama", action="store_true")
+        agent_probe.add_argument("--codex-home", type=Path)
+    agent_smoke = agent_commands.add_parser("smoke")
+    agent_smoke.add_argument("--provider", choices=("fake", "opencode", "codex"), required=True)
+    agent_smoke.add_argument("--confirm", action="store_true")
     repo = sub.add_parser("repo", help="inspect or initialize a Git worktree")
     repo_sub = repo.add_subparsers(dest="repo_command", required=True)
     repo_sub.add_parser("inspect")
@@ -66,6 +81,14 @@ def main(argv=None):
     repo_init.add_argument("--confirm", action="store_true")
     try:
         args = parser.parse_args(argv)
+        if args.command == "agents":
+            try:
+                from .agent_cli import run_agents
+            except ModuleNotFoundError as exc:
+                if exc.name not in ("pydantic", "pydantic_core"):
+                    raise
+                raise ValueError("Agent commands require the core extra. Install with uv sync --locked --extra core") from exc
+            return run_agents(args)
         if args.command == "doctor":
             python_supported = sys.version_info >= (3, 12)
             executables = {

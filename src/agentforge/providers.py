@@ -24,7 +24,7 @@ from .agents import (
     Usage,
 )
 from .gate_engine import LocalExecutor, ProcessResult, redact
-from .gate_spec import GateError, TrustedModel, fingerprint, path_matches
+from .gate_spec import GateError, TrustedModel, fingerprint, path_matches, relative_path
 from .portable import Text
 from .runtime import Digest
 
@@ -152,13 +152,17 @@ def run_contained(
         return AgentResult(outcome="CANCELLED", process="not_started")
     if launcher is None:
         return blocked("Verified OS/provider containment is unavailable")
+    if request.profile.hard_budget_microunits is not None:
+        return blocked("Hard cost enforcement or reliable usage bounds are unavailable", "quota")
     grants = {(item.capability, item.scope) for item in request.profile.requested}
     approvals = {(item.grant.capability, item.grant.scope) for item in request.profile.approvals}
     if grants != approvals:
         return blocked("Some requested capabilities lack an exact approval", "permission")
-    if any(name == "repository_write" and not any(path_matches(scope, root) for root in request.scope)
-           for name, scope in grants):
-        return blocked("Repository write approval exceeds the task scope", "permission")
+    for name, scope in grants:
+        if name == "repository_write":
+            relative_path(scope)
+            if not any(path_matches(scope, root) for root in request.scope):
+                return blocked("Repository write approval exceeds the task scope", "permission")
     proof = launcher.probe(request, launch)
     if proof.request_digest != fingerprint(request) or proof.launch_digest != fingerprint(launch):
         return blocked("Containment probe does not match the exact request and invocation")
