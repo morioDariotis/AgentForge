@@ -4,6 +4,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -15,6 +16,7 @@ from .ollama_relay import RelayError
 
 ENGINE = "npipe:////./pipe/docker_engine"
 OWNER = "org.agentforge.fixture"
+VOLUME_OPTIONS = "size=8388608,uid=65532,gid=65532,mode=0700,noexec,nosuid,nodev"
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -47,13 +49,30 @@ class DockerBackend:
         result = self._docker(("info", "--format", "{{.OSType}}"))
         return result.status == "EXITED" and result.exit_code == 0 and result.stdout.strip() == b"linux"
 
+    def toolchain(self, image: str) -> tuple[str, str]:
+        if not self._image_allowed(image):
+            raise DockerBoundaryError("The approved local image is unavailable")
+        result = self._docker(("image", "inspect", "--format", "{{json .Config.Labels}}", image))
+        if result.status != "EXITED" or result.exit_code != 0:
+            raise DockerBoundaryError("Image provenance is unavailable")
+        labels = json.loads(result.stdout)
+        if not isinstance(labels, dict):
+            raise DockerBoundaryError("Image provenance labels are unavailable")
+        version, digest = (labels.get(f"org.agentforge.opencode.{key}", "") for key in ("version", "sha256"))
+        if not re.fullmatch(r"2\.\d+\.\d+", version) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise DockerBoundaryError("Pinned OpenCode image provenance is unavailable")
+        return version, digest
+
     @staticmethod
     def _name(run_id: str) -> str:
         if not RUN_ID.fullmatch(run_id):
             raise DockerBoundaryError("Invalid owned run identifier")
         return "agentforge-" + run_id
 
-    def _creation(self, run_id: str, image: str, argv: tuple[str, ...], *, interactive=False) -> tuple[str, ...]:
+    def _creation(
+        self, run_id: str, image: str, argv: tuple[str, ...], *, interactive=False,
+        volume: str | None = None, readonly=False,
+    ) -> tuple[str, ...]:
         if not IMAGE_ID.fullmatch(image):
             raise DockerBoundaryError("Use an explicitly provisioned local image ID")
         if not argv or not argv[0].startswith("/"):
@@ -66,6 +85,8 @@ class DockerBackend:
             "--cpus", "2", "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "64",
             "--log-driver", "none", "--init",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
+            *(("--mount", f"type=volume,source={volume},target=/workspace,volume-nocopy"
+               + (",readonly" if readonly else "")) if volume is not None else ()),
             "--workdir", "/tmp", "--entrypoint", argv[0], image, *argv[1:],
         )
 
@@ -112,6 +133,41 @@ class DockerBackend:
         self._store(record, {**payload, "container": container, "state": "REMOVED"})
         return not payload.get("transport_uncertain", False)
 
+    def recover_workspace(self, run_id: str) -> bool:
+        """Recover abandoned workspace resources while preserving unresolved inference."""
+        self._name(run_id)
+        record = self.state / run_id / "workspace.json"
+        payload = json.loads(record.read_text(encoding="utf-8"))
+        if payload["run_id"] != run_id:
+            raise DockerBoundaryError("Workspace record does not match the owned run")
+        # A caller must first ensure the original owner is no longer executing.
+        if payload.get("resources_removed"):
+            return payload["state"] == "EVIDENCE_PERSISTED"
+        for role in ("writer", "exporter", "probe"):
+            owner = payload.get(role)
+            if owner is None:
+                continue
+            self._name(owner)
+            lifecycle = self.state / owner / "lifecycle.json"
+            if lifecycle is not None and lifecycle.is_file():
+                self.recover(owner)
+                state = json.loads(lifecycle.read_text(encoding="utf-8"))
+                if state["state"] != "REMOVED":
+                    return False
+        holder = payload.get("holder")
+        if holder is None:
+            found = self._docker(("container", "inspect", "--format", "{{.Id}}", self._name(payload["keeper"])))
+            if found.status == "EXITED" and found.exit_code == 0:
+                holder = found.stdout.decode("ascii", "replace").strip()
+            elif payload["state"] != "CREATING":
+                return False
+        if holder is not None and not self._remove(payload["keeper"], holder):
+            return False
+        if not self._drop_volume(run_id):
+            return False
+        self._store(record, {**payload, "resources_removed": True})
+        return payload["state"] == "EVIDENCE_PERSISTED"
+
     def run_offline(self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event) -> ProcessResult:
         return self._run(image, argv, timeout, limit, cancel)
 
@@ -121,15 +177,149 @@ class DockerBackend:
     ) -> ProcessResult:
         return self._run(image, argv, timeout, limit, cancel, relay=identity)
 
-    def _run(self, image, argv, timeout, limit, cancel, *, relay=None) -> ProcessResult:
+    def _volume_owned(self, run_id: str) -> bool:
+        name = self._name(run_id)
+        result = self._docker(("volume", "inspect", "--format", f'{{{{index .Labels "{OWNER}"}}}}', name))
+        return result.status == "EXITED" and result.exit_code == 0 and result.stdout.strip() == run_id.encode()
+
+    def _volume_ready(self, run_id: str) -> bool:
+        if not self._volume_owned(run_id):
+            return False
+        result = self._docker(("volume", "inspect", "--format", "{{json .Options}}", self._name(run_id)))
+        return result.status == "EXITED" and result.exit_code == 0 and json.loads(result.stdout) == {
+            "type": "tmpfs", "device": "tmpfs", "o": VOLUME_OPTIONS,
+        }
+
+    def _drop_volume(self, run_id: str) -> bool:
+        if not self._volume_owned(run_id):
+            return False
+        name = self._name(run_id)
+        result = self._docker(("volume", "rm", name))
+        return result.status == "EXITED" and result.exit_code == 0 and result.stdout.strip() == name.encode()
+
+    def run_workspace(
+        self, run_id: str, image: str, argv: tuple[str, ...], *, identity: LocalIdentity,
+        timeout: float, limit: int, cancel: Event, persist: Callable[[ProcessResult, bytes], dict],
+    ) -> dict:
+        """Retain a quota-bounded volume until stopped-writer export and evidence persistence."""
+        name = self._name(run_id)
+        if cancel.is_set() or not self.discover() or not self._image_allowed(image):
+            raise DockerBoundaryError("Workspace execution prerequisites unavailable")
+        folder = self.state / run_id
+        folder.mkdir()
+        record = folder / "workspace.json"
+        keeper, writer, exporter = (uuid.uuid4().hex for _ in range(3))
+        payload = {"run_id": run_id, "keeper": keeper, "writer": writer, "exporter": exporter, "state": "CREATING"}
+        self._store(record, payload)
+
+        def transition(state: str) -> None:
+            payload["state"] = state
+            self._store(record, payload)
+
+        created = self._docker((
+            "volume", "create", "--driver", "local", "--label", f"{OWNER}={run_id}",
+            "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+            "--opt", f"o={VOLUME_OPTIONS}", name,
+        ), cancel=cancel)
+        if created.status != "EXITED" or created.exit_code != 0 or created.stdout.strip() != name.encode():
+            raise DockerBoundaryError(f"Volume creation requires recovery ({run_id})")
+        if not self._volume_ready(run_id):
+            raise DockerBoundaryError("Workspace volume ownership or quota options unverified")
+
+        # A separate trusted holder keeps the tmpfs mounted across writer removal.
+        transition("KEEPER_CREATING")
+        keeper_args = self._creation(keeper, image, ("/usr/local/bin/python", "-c", "import time; time.sleep(900)"),
+                                     volume=name)
+        keeper_result = self._docker(keeper_args, cancel=cancel)
+        holder = keeper_result.stdout.decode("ascii", "replace").strip()
+        if keeper_result.status != "EXITED" or keeper_result.exit_code != 0 or not CONTAINER_ID.fullmatch(holder):
+            raise DockerBoundaryError(f"Workspace holder creation requires recovery ({run_id})")
+        if not self._owned(keeper, holder) or not self._workspace_container(holder, name, False):
+            raise DockerBoundaryError("Workspace holder settings or ownership unverified")
+        self._store(record, {**payload, "holder": holder})
+        payload["holder"] = holder
+        started = self._docker(("container", "start", holder), cancel=cancel)
+        if started.status != "EXITED" or started.exit_code != 0:
+            raise DockerBoundaryError(f"Workspace holder start requires recovery ({run_id})")
+
+        try:
+            probe = uuid.uuid4().hex
+            payload["probe"] = probe
+            transition("PROBING")
+            checked = self._run(
+                image, ("/usr/local/bin/python", "/opt/agentforge/probe_workspace.py"), 10, 1024, cancel,
+                owner=probe, volume=name,
+            )
+            if (checked.status, checked.exit_code, checked.process_state, checked.stdout.strip()) != (
+                "EXITED", 0, "COMPLETED", b"WORKSPACE_PROBE_OK",
+            ):
+                raise DockerBoundaryError("Workspace containment probe failed")
+            payload["workspace_probe"] = True
+            transition("WRITING")
+            observation = self._run(image, argv, timeout, limit, cancel, relay=identity, owner=writer, volume=name)
+            if observation.status != "EXITED" or observation.exit_code != 0 or observation.process_state != "COMPLETED":
+                raise DockerBoundaryError(f"Writer did not finish cleanly ({run_id}); inspect lifecycle evidence")
+            if cancel.is_set() or not self._volume_ready(run_id):
+                raise DockerBoundaryError("Workspace export prerequisites unavailable")
+            live = self._docker(("container", "inspect", "--format", "{{.State.Running}}", holder))
+            if live.status != "EXITED" or live.exit_code != 0 or live.stdout.strip() != b"true":
+                raise DockerBoundaryError("Workspace holder stopped before export")
+            transition("EXPORTING")
+            exported = self._run(
+                image, ("/usr/local/bin/python", "/opt/agentforge/export_workspace.py"), 10, 32_768, cancel,
+                owner=exporter, volume=name, readonly=True,
+            )
+            if exported.status != "EXITED" or exported.exit_code != 0 or exported.process_state != "COMPLETED":
+                raise DockerBoundaryError(f"Workspace export failed ({run_id}); inspect lifecycle evidence")
+            evidence = persist(observation, exported.stdout)
+            payload["evidence"] = evidence
+            transition("EVIDENCE_PERSISTED")
+        except Exception:
+            transition("WORKSPACE_FAILED")
+            raise
+        finally:
+            if self._remove(keeper, holder) and self._drop_volume(run_id):
+                payload["resources_removed"] = True
+                self._store(record, payload)
+        return {"evidence": evidence, "resources_removed": payload.get("resources_removed", False)}
+
+    def _image_allowed(self, image: str) -> bool:
+        if not IMAGE_ID.fullmatch(image):
+            return False
+        inspected = self._docker(("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
+        return inspected.status == "EXITED" and inspected.exit_code == 0 and inspected.stdout.strip() in (b"null", b"{}")
+
+    def _workspace_container(self, container: str, volume: str, readonly: bool) -> bool:
+        format_ = "{{json .HostConfig}}\n{{json .Mounts}}\n{{json .Config.User}}"
+        result = self._docker(("container", "inspect", "--format", format_, container), limit=24_576)
+        if result.status != "EXITED" or result.exit_code != 0:
+            return False
+        try:
+            host, mounts, user = map(json.loads, result.stdout.splitlines())
+            expected = {
+                "NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False, "PidMode": "",
+                "Memory": 1_073_741_824, "NanoCpus": 2_000_000_000, "PidsLimit": 64,
+            }
+            workspace = [mount for mount in mounts if mount.get("Destination") == "/workspace"]
+            others = [mount for mount in mounts if mount.get("Destination") != "/workspace"]
+            return (
+                user == "65532:65532" and all(host.get(key) == value for key, value in expected.items())
+                and len(workspace) == 1 and workspace[0]["Type"] == "volume" and workspace[0]["Name"] == volume
+                and workspace[0]["RW"] is (not readonly)
+                and (not others or len(others) == 1 and others[0]["Type"] == "tmpfs"
+                     and others[0]["Destination"] == "/tmp")
+            )
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
-        run_id = uuid.uuid4().hex
-        creation = self._creation(run_id, image, argv, interactive=relay is not None)
+        run_id = owner if owner is not None else uuid.uuid4().hex
+        creation = self._creation(run_id, image, argv, interactive=relay is not None, volume=volume, readonly=readonly)
         if not self.discover():
             return ProcessResult("ERROR", detail="Docker Linux engine unavailable", process_state="NOT_STARTED")
-        inspected = self._docker(("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
-        if inspected.status != "EXITED" or inspected.exit_code != 0 or inspected.stdout.strip() not in (b"null", b"{}"):
+        if not self._image_allowed(image):
             return ProcessResult("ERROR", detail="Provisioned local image missing or declares volumes",
                                  process_state="NOT_STARTED")
         directory = self.state / run_id
@@ -150,7 +340,10 @@ class DockerBackend:
                                  process_state="UNCERTAIN")
         result = None
         try:
-            if relay is None:
+            if volume is not None and not self._workspace_container(container, volume, readonly):
+                result = ProcessResult("ERROR", detail="Effective container settings differ from approval",
+                                       process_state="NOT_STARTED")
+            elif relay is None:
                 result = self._docker(("container", "start", "--attach", container),
                                       timeout=timeout, limit=limit, cancel=cancel)
             else:
@@ -161,7 +354,7 @@ class DockerBackend:
                 result = supervise(
                     self._command(("container", "start", "--attach", "--interactive", container)),
                     self.state, relay.endpoint, relay.model, timeout=timeout, limit=limit, cancel=cancel,
-                    revalidate=revalidate,
+                    revalidate=revalidate, require_inference=volume is not None,
                 )
         finally:
             removed = self._remove(run_id, container)

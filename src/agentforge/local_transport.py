@@ -19,6 +19,7 @@ TRANSFER_LIMIT = 8 * 1024 * 1024
 def supervise(
     argv: tuple[str, ...], cwd: Path, endpoint: str, model: str, *,
     timeout: float, limit: int, cancel: Event, revalidate: Callable[[], None] | None = None,
+    require_inference: bool = False,
 ) -> ProcessResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
@@ -39,8 +40,10 @@ def supervise(
 
     def exchange() -> None:
         try:
-            dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop,
-                     revalidate=revalidate)
+            count, _ = dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop,
+                                revalidate=revalidate)
+            if require_inference and not count:
+                protocol_failed.set()
         except (OSError, ValueError):
             protocol_failed.set()
 
@@ -132,6 +135,7 @@ def dispatch(
             )
         except RelayError:
             send(writer, b"E", sequence, b"Inference denied or upstream failed")
+            raise ProtocolError("Inference was not completed")
         else:
             send(writer, b"Z", sequence)
     raise ProtocolError("Inference attempt cancelled or expired")

@@ -27,6 +27,7 @@ class LocalPreparation(TrustedModel):
     model: LocalIdentity
     prompt: Annotated[str, Field(min_length=1, max_length=4096)]
     context_digest: Digest
+    policy_digest: Digest = "0" * 64
     scope: Literal["result.txt"] = "result.txt"
     timeout: Annotated[int, Field(gt=0, le=300)]
     output_bytes: Annotated[int, Field(gt=0, le=65_536)]

@@ -51,12 +51,18 @@ def validate_request(method: str, path: str, body: bytes, model: str) -> bytes:
         raise RelayError("Inference requires a nonempty message array")
     # Text and tool-call messages suffice for the fixture. The relay never fetches media.
     for message in messages:
-        if not isinstance(message, dict) or message.keys() - {"role", "content", "tool_calls", "tool_call_id", "name"}:
+        if not isinstance(message, dict) or message.keys() - {
+            "role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content",
+        }:
             raise RelayError("Unsupported message structure")
         if message.get("role") not in ("system", "developer", "user", "assistant", "tool"):
             raise RelayError("Unsupported chat role")
         if message.get("content") is not None and not isinstance(message["content"], str):
             raise RelayError("Only text chat content is authorized")
+        if "reasoning_content" in message and (
+            message["role"] != "assistant" or not isinstance(message["reasoning_content"], str)
+        ):
+            raise RelayError("Only assistant text reasoning is authorized")
     if "stream" in payload and type(payload["stream"]) is not bool:
         raise RelayError("Invalid streaming flag")
     for key in ("max_tokens", "max_completion_tokens"):

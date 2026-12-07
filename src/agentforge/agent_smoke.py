@@ -17,6 +17,8 @@ from .portable import GateSpec, PortablePlan, Task
 from .prompt_builder import PromptBinding, build_prompt
 from .worktree import Worktrees
 
+SMOKE_BYTES = b"def answer():\n    return 42\n"
+
 
 def fake_smoke() -> dict:
     with TemporaryDirectory(prefix="af-agent-smoke-") as directory:
@@ -34,7 +36,8 @@ def fake_smoke() -> dict:
 
 
 def verify_stopped_export(
-    root: Path, source: Path, baseline: str, attempt_id: str, observation: ProcessResult, archive: bytes,
+    root: Path, source: Path, baseline: str, attempt_id: str, observation: ProcessResult, archive: bytes, *,
+    expected: bytes = b"verified",
 ) -> dict:
     """Verify a trusted backend's finished fixture export with the existing AF02 gate service."""
     if observation.process_state != "COMPLETED" or observation.status != "EXITED" or observation.exit_code != 0:
@@ -65,7 +68,7 @@ def verify_stopped_export(
         key.write(signing_key)
     evidence = EvidenceStore(root / "logs", signing_key)
     service = AcceptanceService(store, worktrees, owned, GateEngine(evidence, LocalExecutor()))
-    receipt = service.verify(_fixture_approval(task, baseline, reviewer), "bytes")
+    receipt = service.verify(_fixture_approval(task, baseline, reviewer, expected=expected), "bytes")
     return {"candidate": candidate.sha, "gate": evidence.read(receipt).outcome, "receipt": receipt.digest}
 
 
@@ -79,11 +82,13 @@ def _fixture_plan() -> tuple[Task, PortablePlan]:
     return task, plan
 
 
-def _fixture_approval(task: Task, baseline: str, reviewer: runtime.Review) -> GateApproval:
+def _fixture_approval(
+    task: Task, baseline: str, reviewer: runtime.Review, *, expected: bytes = b"verified",
+) -> GateApproval:
     gate = FileGate(
         id="bytes", declaration_digest=runtime.gate_digest(task.gates[0]), required=True, timeout=2,
         max_output=1024, max_bytes=1024, path="result.txt", predicate="sha256",
-        sha256=hashlib.sha256(b"verified").hexdigest(),
+        sha256=hashlib.sha256(expected).hexdigest(),
     )
     return GateApproval(
         project_id="fixture", subject="task", identifier="T", revision=1, baseline_sha=baseline,

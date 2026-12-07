@@ -40,7 +40,8 @@ def test_framing_rejects_truncation_and_oversize():
             bridge.receive(io.BytesIO(frame))
 
 
-def test_actual_subprocess_bridge_streams_real_loopback_response():
+@pytest.mark.parametrize("truncate", [False, True])
+def test_actual_subprocess_bridge_streams_real_loopback_response(truncate):
     request = b'{"model":"fixture","messages":[{"role":"user","content":"test"}],"stream":true}'
     response = b"data: [DONE]\n\n"
     arrived = Event()
@@ -53,7 +54,7 @@ def test_actual_subprocess_bridge_streams_real_loopback_response():
             arrived.set()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(response)))
+            self.send_header("Content-Length", str(len(response) + int(truncate)))
             self.end_headers()
             self.wfile.write(response)
 
@@ -80,14 +81,23 @@ def test_actual_subprocess_bridge_streams_real_loopback_response():
                         assert not arrived.is_set()
                         client.request("POST", bridge.CHAT_PATH, request)
                         with client.getresponse() as result:
-                            assert result.status == 200 and result.read() == response
+                            assert result.status == 200
+                            if truncate:
+                                with pytest.raises(http.client.IncompleteRead):
+                                    result.read()
+                            else:
+                                assert result.read() == response
                         assert arrived.is_set()
                     finally:
                         client.close()
                 finally:
                     process.terminate()
                     process.wait(timeout=5)
-                assert dispatch.result(timeout=5)[0] == 1
+                if truncate:
+                    with pytest.raises(bridge.ProtocolError, match="not completed"):
+                        dispatch.result(timeout=5)
+                else:
+                    assert dispatch.result(timeout=5)[0] == 1
         finally:
             upstream.shutdown()
             server.join(timeout=5)

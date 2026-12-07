@@ -1,0 +1,73 @@
+"""Run the pinned Linux provider and keep its events off the duplex protocol."""
+
+import base64
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+BRIDGE = Path(__file__).with_name("container_bridge.py")
+
+
+def config(model: str, port: int, context: int) -> dict:
+    return {
+        "model": f"af-local/{model}",
+        "plugins": ["-opencode.provider.ollama", "-opencode.provider.lmstudio", "-opencode.provider.vllm"],
+        "providers": {"af-local": {
+            "name": "AgentForge local relay",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "loopback-only", "encoding": "none"},
+            "models": {model: {
+                "name": model, "modelID": model,
+                "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                "limit": {"context": context, "output": 1024},
+                "compatibility": {"maxTokensField": "max_tokens", "supportsPromptCacheKey": False},
+            }},
+        }},
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "/workspace/result.txt", "effect": "allow"},
+            {"action": "read", "resource": "result.txt", "effect": "allow"},
+            {"action": "edit", "resource": "/workspace/result.txt", "effect": "allow"},
+            {"action": "edit", "resource": "result.txt", "effect": "allow"},
+        ],
+    }
+
+
+def run(model: str, prompt: str, context: str) -> int:
+    home = Path("/tmp/agentforge")
+    home.mkdir(mode=0o700)
+    config_dir = home / ".config" / "opencode"
+    config_dir.mkdir(parents=True)
+    env = {
+        "HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_CONFIG_HOME": str(config_dir.parent), "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state"),
+        "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_TELEMETRY": "1",
+    }
+    bridge = subprocess.Popen([sys.executable, str(BRIDGE), "0"], stderr=subprocess.PIPE, env=env)
+    try:
+        port = int(bridge.stderr.readline(16).strip())
+        (config_dir / "opencode.json").write_text(json.dumps(config(model, port, int(context))), encoding="utf-8")
+        with subprocess.Popen(
+            ["/usr/local/bin/opencode", "run", "--standalone", "--format", "json",
+             "--model", f"af-local/{model}", "--", prompt],
+            cwd="/workspace", env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        ) as worker:
+            while line := worker.stdout.readline(8193):
+                if len(line) > 8192:
+                    worker.kill()
+                    return 3
+                sys.stderr.buffer.write(b"AF03_EVENT " + base64.b64encode(line) + b"\n")
+                sys.stderr.buffer.flush()
+            return worker.wait()
+    finally:
+        if bridge.poll() is None:
+            bridge.terminate()
+        bridge.wait(timeout=3)
+        bridge.stderr.close()
+
+
+if __name__ == "__main__":
+    sys.exit(run(*sys.argv[1:]))
