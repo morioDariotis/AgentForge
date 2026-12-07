@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import re
 import socket
 import time
 from collections.abc import Callable
@@ -16,10 +17,24 @@ ALLOWED_FIELDS = frozenset({
     "model", "messages", "stream", "stream_options", "tools", "tool_choice",
     "temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed",
 })
+ROLES = ("system", "developer", "user", "assistant", "tool")
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
+MESSAGE_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "name", *REASONING_FIELDS}
+JSON_TYPES = {dict: "object", list: "array", str: "string", bool: "boolean",
+              int: "number", float: "number", type(None): "null"}
 
 
 class RelayError(ValueError):
     """Inference was denied or could not be completed within the approved bounds."""
+
+
+def _message_error(index: int, role: str, rule: str, fields: list[tuple[str, object]]) -> RelayError:
+    labels = [
+        f"{key if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,31}', key) else '<invalid-field>'}:"
+        f"{JSON_TYPES[type(value)]}"
+        for key, value in fields[:8]
+    ]
+    return RelayError(f"Message {index} role={role} rule={rule} fields={','.join(labels)}")
 
 
 def _unique_object(pairs):
@@ -50,19 +65,37 @@ def validate_request(method: str, path: str, body: bytes, model: str) -> bytes:
     if not isinstance(messages, list) or not messages:
         raise RelayError("Inference requires a nonempty message array")
     # Text and tool-call messages suffice for the fixture. The relay never fetches media.
-    for message in messages:
-        if not isinstance(message, dict) or message.keys() - {
-            "role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content",
-        }:
-            raise RelayError("Unsupported message structure")
-        if message.get("role") not in ("system", "developer", "user", "assistant", "tool"):
-            raise RelayError("Unsupported chat role")
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise _message_error(index, "invalid", "message_object", [("message", message)])
+        role = message.get("role")
+        if role not in ROLES:
+            raise _message_error(index, "invalid", "message_role", [("role", role)])
+        unknown = message.keys() - MESSAGE_FIELDS
+        if unknown:
+            raise _message_error(index, role, "message_fields", [(key, message[key]) for key in sorted(unknown)])
         if message.get("content") is not None and not isinstance(message["content"], str):
-            raise RelayError("Only text chat content is authorized")
-        if "reasoning_content" in message and (
-            message["role"] != "assistant" or not isinstance(message["reasoning_content"], str)
+            raise _message_error(index, role, "text_content", [("content", message["content"])])
+        reasoning = [(key, message[key]) for key in REASONING_FIELDS if key in message]
+        if reasoning:
+            if role != "assistant" or len(reasoning) != 1 or not isinstance(reasoning[0][1], str):
+                raise _message_error(index, role, "assistant_text_reasoning", reasoning)
+            key, value = reasoning[0]
+            del message[key]
+            message["reasoning_content"] = value
+        if "tool_calls" in message:
+            calls = message["tool_calls"]
+            if role != "assistant" or not isinstance(calls, list) or not all(
+                isinstance(call, dict) and call.keys() == {"id", "type", "function"}
+                and isinstance(call["id"], str) and call["type"] == "function"
+                and isinstance(call["function"], dict) and call["function"].keys() == {"name", "arguments"}
+                and all(isinstance(part, str) for part in call["function"].values()) for call in calls
+            ):
+                raise _message_error(index, role, "function_tool_calls", [("tool_calls", calls)])
+        if (role == "tool" or "tool_call_id" in message) and (
+            role != "tool" or not isinstance(message.get("tool_call_id"), str)
         ):
-            raise RelayError("Only assistant text reasoning is authorized")
+            raise _message_error(index, role, "tool_result_id", [("tool_call_id", message.get("tool_call_id"))])
     if "stream" in payload and type(payload["stream"]) is not bool:
         raise RelayError("Invalid streaming flag")
     for key in ("max_tokens", "max_completion_tokens"):
