@@ -15,6 +15,24 @@ bridge = import_module("agentforge.container_bridge")
 transport = import_module("agentforge.local_transport")
 
 
+def test_supervisor_interrupts_blocked_protocol_read(tmp_path):
+    result = transport.supervise(
+        (sys.executable, "-c", "import time; time.sleep(60)"), tmp_path, "http://127.0.0.1:11434", "fixture",
+        timeout=0.25, limit=1024, cancel=Event(),
+    )
+    assert result.status == "TIMEOUT"
+    assert result.process_state == "COMPLETED"
+
+
+def test_supervisor_rejects_malformed_frontend(tmp_path):
+    result = transport.supervise(
+        (sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'X'*9)"),
+        tmp_path, "http://127.0.0.1:11434", "fixture", timeout=5, limit=1024, cancel=Event(),
+    )
+    assert result.status == "ERROR"
+    assert result.process_state == "COMPLETED"
+
+
 def test_framing_rejects_truncation_and_oversize():
     for frame in (b"Q", bridge.HEADER.pack(b"Q", 1, 4) + b"x",
                   bridge.HEADER.pack(b"Q", 1, bridge.FRAME_LIMITS[b"Q"] + 1)):

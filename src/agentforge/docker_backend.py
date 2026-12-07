@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event
 
 from .gate_engine import LocalExecutor, ProcessResult
+from .local_transport import supervise
 
 ENGINE = "npipe:////./pipe/docker_engine"
 OWNER = "org.agentforge.fixture"
@@ -33,9 +34,12 @@ class DockerBackend:
 
     def _docker(self, argv, *, timeout=10, limit=8192, cancel=None):
         return self.executor.run(
-            (str(self.executable), "--config", str(self.state), "--host", ENGINE, *argv),
+            self._command(argv),
             self.state, timeout, limit, cancel if cancel is not None else Event(),
         )
+
+    def _command(self, argv: tuple[str, ...]) -> tuple[str, ...]:
+        return (str(self.executable), "--config", str(self.state), "--host", ENGINE, *argv)
 
     def discover(self) -> bool:
         result = self._docker(("info", "--format", "{{.OSType}}"))
@@ -47,13 +51,14 @@ class DockerBackend:
             raise DockerBoundaryError("Invalid owned run identifier")
         return "agentforge-" + run_id
 
-    def _creation(self, run_id: str, image: str, argv: tuple[str, ...]) -> tuple[str, ...]:
+    def _creation(self, run_id: str, image: str, argv: tuple[str, ...], *, interactive=False) -> tuple[str, ...]:
         if not IMAGE_ID.fullmatch(image):
             raise DockerBoundaryError("Use an explicitly provisioned local image ID")
         if not argv or not argv[0].startswith("/"):
             raise DockerBoundaryError("Use an absolute container tool path")
         return (
             "create", "--name", self._name(run_id), "--label", f"{OWNER}={run_id}",
+            *(("--interactive",) if interactive else ()),
             "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", "65532:65532",
             "--cpus", "2", "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "64",
@@ -92,7 +97,7 @@ class DockerBackend:
         if payload["run_id"] != run_id:
             raise DockerBoundaryError("Lifecycle record does not match the owned run")
         if payload["state"] == "REMOVED":
-            return True
+            return not payload.get("transport_uncertain", False)
         container = payload.get("container")
         if container is None:
             found = self._docker(("container", "inspect", "--format", "{{.Id}}", self._name(run_id)))
@@ -106,10 +111,19 @@ class DockerBackend:
         return True
 
     def run_offline(self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event) -> ProcessResult:
+        return self._run(image, argv, timeout, limit, cancel)
+
+    def run_attached(
+        self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event, *,
+        endpoint: str, model: str,
+    ) -> ProcessResult:
+        return self._run(image, argv, timeout, limit, cancel, relay=(endpoint, model))
+
+    def _run(self, image, argv, timeout, limit, cancel, *, relay=None) -> ProcessResult:
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         run_id = uuid.uuid4().hex
-        creation = self._creation(run_id, image, argv)
+        creation = self._creation(run_id, image, argv, interactive=relay is not None)
         if not self.discover():
             return ProcessResult("ERROR", detail="Docker Linux engine unavailable", process_state="NOT_STARTED")
         inspected = self._docker(("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
@@ -129,10 +143,26 @@ class DockerBackend:
         if not self._owned(run_id, container):
             return ProcessResult("ERROR", detail=f"Container ownership unverified ({run_id})",
                                  process_state="UNCERTAIN")
-        result = self._docker(("container", "start", "--attach", container),
-                              timeout=timeout, limit=limit, cancel=cancel)
-        removed = self._remove(run_id, container)
-        if removed:
-            self._store(record, {"run_id": run_id, "image": image, "container": container, "state": "REMOVED"})
-        return replace(result, process_state="COMPLETED" if removed else "UNCERTAIN",
-                       detail=result.detail if removed else f"Container cleanup requires reconciliation ({run_id})")
+        result = None
+        try:
+            if relay is None:
+                result = self._docker(("container", "start", "--attach", container),
+                                      timeout=timeout, limit=limit, cancel=cancel)
+            else:
+                result = supervise(
+                    self._command(("container", "start", "--attach", "--interactive", container)),
+                    self.state, *relay, timeout=timeout, limit=limit, cancel=cancel,
+                )
+        finally:
+            removed = self._remove(run_id, container)
+            transport_uncertain = relay is not None and (
+                result is None or result.status != "EXITED" or result.process_state == "UNCERTAIN"
+            )
+            if removed:
+                self._store(record, {
+                    "run_id": run_id, "image": image, "container": container, "state": "REMOVED",
+                    "transport_uncertain": transport_uncertain,
+                })
+        settled = removed and not transport_uncertain
+        return replace(result, process_state="COMPLETED" if settled else "UNCERTAIN",
+                       detail=result.detail if settled else f"Attached execution requires reconciliation ({run_id})")
