@@ -3,6 +3,7 @@
 import os
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from threading import Event, Thread
 from typing import BinaryIO
@@ -17,7 +18,7 @@ TRANSFER_LIMIT = 8 * 1024 * 1024
 
 def supervise(
     argv: tuple[str, ...], cwd: Path, endpoint: str, model: str, *,
-    timeout: float, limit: int, cancel: Event,
+    timeout: float, limit: int, cancel: Event, revalidate: Callable[[], None] | None = None,
 ) -> ProcessResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
@@ -38,7 +39,8 @@ def supervise(
 
     def exchange() -> None:
         try:
-            dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop)
+            dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop,
+                     revalidate=revalidate)
         except (OSError, ValueError):
             protocol_failed.set()
 
@@ -96,6 +98,7 @@ def supervise(
 
 def dispatch(
     reader: BinaryIO, writer: BinaryIO, endpoint: str, model: str, *, deadline: float, cancel: Event,
+    revalidate: Callable[[], None] | None = None,
 ) -> tuple[int, int]:
     """Dispatch one attempt. The caller must supervise the pipes and close them on timeout."""
     identifier = total = 0
@@ -120,6 +123,8 @@ def dispatch(
 
         try:
             reserve(len(body))
+            if revalidate is not None:
+                revalidate()
             relay_chat(
                 endpoint, model, "POST", CHAT_PATH, body, timeout=min(300, deadline - time.monotonic()),
                 cancel=cancel, start=lambda kind, request_id=sequence: send(writer, b"H", request_id,

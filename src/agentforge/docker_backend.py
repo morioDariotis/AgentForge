@@ -9,7 +9,9 @@ from pathlib import Path
 from threading import Event
 
 from .gate_engine import LocalExecutor, ProcessResult
+from .local_model_identity import LocalIdentity, observe_identity
 from .local_transport import supervise
+from .ollama_relay import RelayError
 
 ENGINE = "npipe:////./pipe/docker_engine"
 OWNER = "org.agentforge.fixture"
@@ -115,9 +117,9 @@ class DockerBackend:
 
     def run_attached(
         self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event, *,
-        endpoint: str, model: str,
+        identity: LocalIdentity,
     ) -> ProcessResult:
-        return self._run(image, argv, timeout, limit, cancel, relay=(endpoint, model))
+        return self._run(image, argv, timeout, limit, cancel, relay=identity)
 
     def _run(self, image, argv, timeout, limit, cancel, *, relay=None) -> ProcessResult:
         if cancel.is_set():
@@ -149,9 +151,14 @@ class DockerBackend:
                 result = self._docker(("container", "start", "--attach", container),
                                       timeout=timeout, limit=limit, cancel=cancel)
             else:
+                def revalidate() -> None:
+                    if observe_identity(relay.endpoint, relay.model) != relay:
+                        raise RelayError("The approved local model identity changed")
+
                 result = supervise(
                     self._command(("container", "start", "--attach", "--interactive", container)),
-                    self.state, *relay, timeout=timeout, limit=limit, cancel=cancel,
+                    self.state, relay.endpoint, relay.model, timeout=timeout, limit=limit, cancel=cancel,
+                    revalidate=revalidate,
                 )
         finally:
             removed = self._remove(run_id, container)
