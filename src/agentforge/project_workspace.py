@@ -83,17 +83,24 @@ def gate_declarations(style):
     raise GateError("Only a file digest or pinned isolated pytest/Ruff gates are supported")
 
 
-def disposable(parent: Path) -> Path:
-    folder = _directory(parent) / ("AgentForge-lab-" + uuid4().hex[:8])
+def disposable(parent: Path, *, name=None, starting_path="note.txt", starting_bytes=b"before\n", registry=None) -> Path:
+    folder = _directory(parent) / (name or ("AgentForge-lab-" + uuid4().hex[:8]))
+    if folder.parent != parent or not folder.name.startswith("AgentForge-lab-"):
+        raise GateError("Invalid disposable repository identity")
+    relative_path(starting_path)
+    Worktrees._scope((Change("A", starting_path),), (starting_path,), ("tests", ".gitignore"))
     folder.mkdir()
-    registry = parent / (folder.name + "-setup")
+    registry = registry or parent / (folder.name + "-setup")
     registry.mkdir()
     manager = Worktrees(registry)
     manager._git(folder, "init", "-b", "lab")
     (folder / "AGENTS.md").write_bytes(b"# Disposable laboratory\n")
-    (folder / "note.txt").write_bytes(b"before\n")
+    starting = folder / starting_path
+    starting.parent.mkdir(parents=True, exist_ok=True)
+    with starting.open("xb") as file:
+        file.write(starting_bytes)
     (folder / ".gitignore").write_bytes(b".agentforge/runtime/\n")
-    manager._git(folder, "add", "--", "AGENTS.md", "note.txt", ".gitignore")
+    manager._git(folder, "add", "--", "AGENTS.md", starting_path, ".gitignore")
     manager._git(folder, "commit", "-m", "Start disposable laboratory")
     initialize_repository(folder, confirmed=True)
     manager._git(folder, "add", "--", ".agentforge", ".gitignore")
@@ -102,7 +109,7 @@ def disposable(parent: Path) -> Path:
     return folder
 
 
-def configure(project, task_id, values, decision, destination: Path, *, expected=None):
+def configure(project, task_id, values, decision, destination: Path, *, expected=None, capability_decision=None):
     """Write a separate, approved scheduler config without authorizing a task launch."""
     from .acceptance import GateApproval
 
@@ -178,7 +185,8 @@ def configure(project, task_id, values, decision, destination: Path, *, expected
     profiles = {
         f"local-{index}": ProfileEntry(
             provider="opencode", model="ollama/" + model, max_attempts=2 if index == 1 else 1,
-            requested=requested, approvals=tuple(CapabilityApproval(grant=grant, decision_ref=decision.reference)
+            requested=requested, approvals=tuple(CapabilityApproval(grant=grant,
+                decision_ref=(capability_decision or decision).reference)
                                                  for grant in requested),
         ) for index, model in enumerate(chain, 1)
     }

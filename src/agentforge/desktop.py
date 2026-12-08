@@ -1,6 +1,7 @@
 """A responsive desktop frontend for the same trusted scheduler as the CLI."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -8,8 +9,10 @@ from time import monotonic
 from .agent_profiles import Profiles
 from .application import ProjectRuntime
 from .docker_backend import DockerBackend
+from .experiment_dialog import ExperimentDialog
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
+from .guided_experiment import TASK, ExperimentDecisions, setup_experiment
 from .laboratory import Laboratory, desktop_state, model_connection
 from .local_model_identity import observe_identity
 from .portable import Milestone, Task
@@ -114,6 +117,9 @@ class Desktop(QMainWindow):
         self.lab_cancel = None
         self.lab_report = None
         self.provider_report = None
+        self.guided_origin = None
+        self.guided_settings = None
+        self.experiment_dialog = None
 
         pages = QTabWidget()
         self.pages = pages
@@ -180,6 +186,7 @@ class Desktop(QMainWindow):
         project_layout.addWidget(self.saved_projects)
         project_layout.addLayout(self._buttons(
             ("Save project", self.remember_project), ("Open saved project", self.open_project),
+            ("Open repository", self.open_repository),
             ("Create disposable lab", self.create_disposable),
         ))
         self.repository = QLineEdit(str(repository))
@@ -239,6 +246,11 @@ class Desktop(QMainWindow):
         execution_layout.addLayout(form)
         self.activity = QLabel()
         execution_layout.addWidget(self.activity)
+        self.guided_launch = QPushButton("Approve and start this attempt")
+        self.guided_launch.setProperty("primary", True)
+        self.guided_launch.clicked.connect(self.approve_and_start)
+        self.guided_launch.hide()
+        execution_layout.addWidget(self.guided_launch)
         execution_layout.addLayout(self._buttons(
             ("Preview", self.prepare), ("Approve preview", self.approve),
             ("Start", self.execute), ("Pause", self.pause), ("Cancel", self.cancel),
@@ -338,7 +350,7 @@ class Desktop(QMainWindow):
 
     def _home_action(self):
         if self.settings:
-            self.create_disposable()
+            self.new_experiment()
         else:
             self.navigation.setCurrentRow(4)
 
@@ -529,6 +541,9 @@ class Desktop(QMainWindow):
         self.provider_report = None
         self.provider_details.clear()
         self.gate_details.clear()
+        self.guided_origin = None
+        self.guided_settings = None
+        self.guided_launch.hide()
         self.result_summary.setText("No candidate selected. Run a task or select a saved attempt.")
 
     def _service_job(self, operation, done, failed=None):
@@ -557,7 +572,7 @@ class Desktop(QMainWindow):
         if job in self.jobs:
             self.jobs.remove(job)
         if job.failed is not None:
-            job.failed()
+            job.failed(reason)
         self.events.appendPlainText(reason)
         self.statusBar().showMessage(reason)
 
@@ -635,6 +650,75 @@ class Desktop(QMainWindow):
             self.inspect()
             if row.get("config"):
                 self.refresh()
+
+    def open_repository(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Open existing project repository")
+        if not folder or not self._available(origin):
+            return
+        root = Path(folder)
+
+        def find(_):
+            report = inspect_repository(root)
+            if not report.valid or report.error or Path(report.git_root) != root:
+                raise GateError(report.error or "Select the top-level directory of a supported repository.")
+            known = next((item["config"] for item in self.library.entries() if Path(item["repo"]) == root), None)
+            return root, known
+
+        def display(found):
+            if self._available(origin):
+                repo, config = found
+                self.repository.setText(str(repo))
+                self.configuration.setText(config or "")
+                self.inspect()
+                if config:
+                    self.refresh()
+
+        self._job(find, display)
+
+    def new_experiment(self):
+        origin = self._paths()
+        if not self.settings or not self._available(origin) or self.experiment_dialog is not None:
+            return
+        dialog = ExperimentDialog(self, self.settings, lambda ui, spec: self._submit_experiment(origin, ui, spec))
+        self.experiment_dialog = dialog
+        dialog.finished.connect(lambda _: setattr(self, "experiment_dialog", None))
+        dialog.open()
+
+    def _submit_experiment(self, origin, dialog, spec):
+        if not self._available(origin) or spec is None or dialog.record != self.settings:
+            dialog.failed("Project or environment changed. Open the experiment review again.")
+            return
+        approved = self.settings
+        digest = fingerprint(spec)
+        decisions = ExperimentDecisions.for_environment(approved.settings)
+        dialog.setEnabled(False)
+
+        def create(_):
+            if self.settings_store.load() != approved:
+                raise GateError("Saved environment changed. Review the current settings before setup.")
+            return setup_experiment(spec, approved.settings, digest, decisions)
+
+        self._job(create, lambda result: self._experiment_ready(origin, dialog, spec.name, result), dialog.failed)
+
+    def _experiment_ready(self, origin, dialog, title, result):
+        dialog.accept()
+        if not self._available(origin):
+            return
+        root, config = result
+        self.repository.setText(str(root))
+        self.configuration.setText(str(config))
+        self.guided_origin = self._paths()
+        self.guided_settings = dialog.record
+        self.home_latest.setText(f"Latest experiment: {title} · setup approved")
+        self.mode.setCurrentIndex(self.mode.findData("step"))
+        self.remember_project()
+        self._navigate("Execution")
+        self.execution_decision.setText("Setup approved. Preparing an exact launch preview.")
+        self._service_job(lambda service, _: service.prepare("step", task=TASK), self._show_preview,
+                          lambda reason: self.execution_decision.setText(f"Setup saved. Preview blocked: {reason}"))
 
     def create_disposable(self):
         origin = self._paths()
@@ -723,23 +807,30 @@ class Desktop(QMainWindow):
         if not self._available(origin):
             return
         root, _ = origin
+        settings = self.settings.settings if self.settings else None
+        verifier = settings.verifier if settings else None
         values = self._fields("Create approved scheduler configuration", (
             ("task", "Task ID (current runtime plan)", ""),
-            ("docker", "External Docker executable path", ""),
-            ("coding", "Approved coding image ID", ""),
-            ("models", "Installed model names in chain order", self.lab_models.currentText()),
+            ("docker", "External Docker executable path", settings.docker.path if settings else ""),
+            ("coding", "Approved coding image ID", settings.coding.id if settings else ""),
+            ("models", "Installed model names in chain order", ", ".join(settings.chain) if settings else
+             self.lab_models.currentText()),
             ("reads", "Additional exact approved read paths", ""),
             ("file", "File gate target", "note.txt"), ("hash", "Expected SHA-256 for file gate", ""),
-            ("verifier", "Approved verifier image ID for command gates", ""),
-            ("python", "Verifier Python version", "3.12.16"),
-            ("pytest", "Verifier pytest version", "9.2.0"), ("ruff", "Verifier Ruff version", "0.17.6"),
+            ("verifier", "Approved verifier image ID for command gates", verifier.id if verifier else ""),
+            ("python", "Verifier Python version", verifier.python if verifier else "3.12.16"),
+            ("pytest", "Verifier pytest version", verifier.pytest if verifier else "9.2.0"),
+            ("ruff", "Verifier Ruff version", verifier.ruff if verifier else "0.17.6"),
             ("inputs", "Exact command input files, comma separated", ""),
             ("tests", "Trusted subprocess pytest node IDs, comma separated", ""),
         ))
         if not values or not self._available(origin):
             return
         name = self.configuration.text()
-        if not name:
+        if not name and settings:
+            identity = sha256(str(root).casefold().encode()).hexdigest()[:20]
+            name = str(Path(settings.controls) / ("project-" + identity) / "scheduler.json")
+        elif not name:
             name, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
         if name and self._available(origin):
             def preview(_):
@@ -760,8 +851,11 @@ class Desktop(QMainWindow):
             return
         decision = self._decision("Independent gate and scoped capability approval") if self._available(origin) else None
         if decision and self._available(origin):
-            self._job(lambda _: configure(ProjectRuntime(root), values["task"], values, decision, name,
-                                          expected=revision),
+            def save(_):
+                if self.settings and name.parent.parent == Path(self.settings.settings.controls):
+                    name.parent.mkdir(mode=0o700, exist_ok=True)
+                return configure(ProjectRuntime(root), values["task"], values, decision, name, expected=revision)
+            self._job(save,
                       lambda path: self._configured_project(path) if self._available(origin) else None)
 
     def _configured_project(self, path):
@@ -1001,6 +1095,7 @@ class Desktop(QMainWindow):
         self.preview_origin = self._paths()
         self.execution_panels.setCurrentIndex(0)
         request = record.request
+        self.guided_launch.setVisible(self.guided_origin == self._paths() and record.stage == "prepared")
         if request and record.stage == "prepared":
             manifest = json.loads(record.prompt)
             details = (f"Task {request.task_id}\nProfile {request.profile.id} · {request.profile.model or 'Controlled'}\n"
@@ -1036,15 +1131,29 @@ class Desktop(QMainWindow):
             self.approved = digest
             self.execution_decision.setText("Exact preview approved. Start will consume it once.")
 
+    def approve_and_start(self):
+        self.approved = None
+        self.approve()
+        if self.approved:
+            self.execute()
+
     def execute(self):
         origin = self.preview_origin
         if not self.approved or self.preview is None or not self._available(origin):
             return
         record, digest = self.preview, self.approved
         self.approved = None
-        self._run_owned(origin, record.id, lambda service, emit, cancel: service.run(
-            record.id, digest=digest, cancel=cancel, emit=emit,
-        ))
+        self.guided_launch.hide()
+        approved_settings = self.guided_settings if origin == self.guided_origin else None
+
+        def run(service, emit, cancel):
+            if approved_settings:
+                if self.settings_store.load() != approved_settings:
+                    raise GateError("Settings changed after experiment setup. Reopen the exact reviewed configuration.")
+                approved_settings.settings.check_tools()
+            return service.run(record.id, digest=digest, cancel=cancel, emit=emit)
+
+        self._run_owned(origin, record.id, run)
 
     def _run_owned(self, origin, identifier, operation):
         self.execution_fields = self.repository.text(), self.configuration.text()
@@ -1062,13 +1171,15 @@ class Desktop(QMainWindow):
         self.repository.setEnabled(True)
         self.configuration.setEnabled(True)
 
-    def _execution_failed(self):
+    def _execution_failed(self, reason):
         self._release_execution()
         self.refresh()
 
     def _execution_done(self, result):
         self._release_execution()
         self._show_preview(result)
+        if self.guided_origin == self._paths() and result.classification == "verification_passed":
+            self._navigate("Results")
         self.refresh()
 
     def update_elapsed(self):
@@ -1242,7 +1353,7 @@ class Desktop(QMainWindow):
         if response:
             self.lab_result.appendPlainText("\n" + response)
 
-    def _lab_finished(self):
+    def _lab_finished(self, reason=None):
         self.lab_cancel = None
 
     def lab_stop(self):

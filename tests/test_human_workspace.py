@@ -1,4 +1,5 @@
 import time
+from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 
@@ -87,4 +88,44 @@ def test_setup_changed_digest_and_unsupported_image(application, tmp_path, monke
     window.save_environment()
     assert "changed while reviewing" in window.environment_status.toPlainText()
     assert not window.settings_store.path.exists()
+    window.close()
+
+
+def test_experiment_wizard_preserves_input_and_approves_exact_setup(application, tmp_path, monkeypatch, environment):
+    state = tmp_path / "desktop"
+    state.mkdir()
+    window = desktop.Desktop(tmp_path, None, local_state=state, environment_discovery=lambda _: environment)
+    window.operator.setText("Fixture operator")
+    window._show_environment(environment)
+    monkeypatch.setattr(window, "_confirm", lambda *_: True)
+    window.save_environment()
+    wait(application, lambda: window.settings is not None)
+    monkeypatch.setattr(window, "_service_job", lambda *args: None)
+    button(window, "New experiment").click()
+    dialog = window.experiment_dialog
+    dialog.path.setText("../outside.txt")
+    dialog.expected.setPlainText("reviewed")
+    button(dialog, "Review agents").click()
+    assert "project-relative" in dialog.message.text()
+    assert dialog.expected.toPlainText() == "reviewed"
+    dialog.path.setText("work/note.txt")
+    dialog.newline.setCurrentText("CRLF")
+    button(dialog, "Review agents").click()
+    button(dialog, "Review setup").click()
+    assert sha256(b"reviewed\r\n").hexdigest() in dialog.summary.toPlainText()
+    button(dialog, "Approve experiment setup").click()
+    wait(application, lambda: not window.jobs)
+    assert window.experiment_dialog is None, window.events.toPlainText()
+    root, config = window._paths()
+    cli = import_module("agentforge.scheduler_cli")
+    service = cli.load_scheduler(root, config)
+    view = service.runtime.view()
+    item = view.tasks["LAB.01"]
+    approved = service._approval(view, "LAB.01")
+    assert item.state == "READY" and (root / "work/note.txt").read_bytes() == b"before\r\n"
+    assert approved.gates[0].sha256 == sha256(b"reviewed\r\n").hexdigest()
+    grant, = {grant.decision_ref for profile in service.schedule.task_profiles["LAB.01"].profiles.values()
+              for grant in profile.approvals}
+    plan = next(data.decision.reference for _, _, data in service.runtime.events() if data.revision == 2)
+    assert len({grant, plan, approved.decision.reference, item.approval.reference}) == 4
     window.close()
