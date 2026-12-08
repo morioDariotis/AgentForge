@@ -221,16 +221,61 @@ class Scheduler:
             "history": tuple({
                 "run": item.id, "profile": item.request.profile.id if item.request else None,
                 "classification": item.classification, "candidate": item.candidate, "receipts": item.receipts,
+                "usage": item.result.usage if item.result else None,
             } for item in history),
         }
 
-    def diagnostics(self, run_id: str) -> dict:
+    def attempt_record(self, run_id: str) -> RunRecord:
         if not RUN_ID.fullmatch(run_id):
             raise GateError("Invalid run identity")
         root = self._root(self.runtime.view())
         record = self._read(_directory(root / ".git" / "agentforge-scheduler") / (run_id + ".json"))
         if record is None or record.id != run_id:
             raise GateError("Unknown attempt")
+        return record
+
+    def repair_hint(self, mode: Mode) -> str | None:
+        view = self.runtime.view()
+        root = self._root(view)
+        journal = root / ".git" / "agentforge-scheduler"
+        if _entry(journal, directory=True, missing=True) is None:
+            return None
+        states = ("READY", "PLANNED") if mode == "supervised" else ("READY",)
+        ready = [task.id for task in view.plan.tasks
+                 if view.tasks[task.id].state in states and task_eligibility(view, task).eligible]
+        if not ready:
+            return None
+        task = min(ready, key=lambda identifier: (self.schedule.priorities.get(identifier, 0), identifier))
+        return next((row.candidate.sha for row in reversed(self._history(journal, task, view.plan.revision))
+                     if row.candidate and row.classification in ("candidate_failure", "implementation_failure")), None)
+
+    def candidate_diff(self, run_id: str) -> str:
+        record = self.attempt_record(run_id)
+        if record.candidate is None or record.request is None or not record.paths:
+            raise GateError("There is no independently observed candidate diff for this attempt")
+        approval = self._approval(self.runtime.view(), record.task)
+        request = record.request
+        observed = self.worktrees.observe(
+            request.owned, record.candidate, request.scope, protected=approval.protected,
+            prerequisites=tuple(dep.candidate.sha for _, dep in request.dependencies),
+        )
+        root = observed.worktree
+        names = tuple(observed.changed_paths)
+        budget = 262_144
+        for sha in (request.candidate.sha, record.candidate.sha):
+            entries = self.worktrees._tree_entries(root, sha)
+            for name in names:
+                if name in entries:
+                    object_id = entries[name][1].decode("ascii")
+                    budget -= int(self.worktrees._git(root, "cat-file", "-s", object_id).stdout)
+                    if budget < 0:
+                        raise GateError("Candidate diff exceeds the desktop inspection limit")
+        data = self.worktrees._git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=2",
+                                   request.candidate.sha, record.candidate.sha, "--", *names).stdout
+        return redact(data.decode("utf-8", "replace"))[:65_536]
+
+    def diagnostics(self, run_id: str) -> dict:
+        record = self.attempt_record(run_id)
         category = {"implementation_failure": "implementation", "candidate_failure": "implementation",
                     "cancelled": "cancelled", "timeout": "timeout"}.get(record.classification, "infrastructure")
         result = {"run": record.id, "task": record.task, "classification": record.classification,

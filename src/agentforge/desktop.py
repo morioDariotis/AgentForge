@@ -88,6 +88,7 @@ class Desktop(QMainWindow):
         self.task_milestones = {}
         self.editor_source = None
         self.editor_files = None
+        self.inspection_run = None
         self.local_state = local_state if local_state is not None else desktop_state()
         self.laboratory = Laboratory(self.local_state / "laboratory")
         self.library = ProjectLibrary(self.local_state / "projects")
@@ -96,6 +97,10 @@ class Desktop(QMainWindow):
 
         pages = QTabWidget()
         self.setCentralWidget(pages)
+        overview = self._tab(pages, "Overview")
+        self.overview = self._text(overview)
+        self.overview.setPlainText("Open or create a project to see its plan, readiness and execution blockers.")
+        overview.addLayout(self._buttons(("Refresh project status", self.refresh),))
         project_layout = self._tab(pages, "Projects")
         self.saved_projects = QComboBox()
         project_layout.addWidget(self.saved_projects)
@@ -121,20 +126,28 @@ class Desktop(QMainWindow):
         task_layout.addWidget(self.milestones)
         self.progress = QLabel()
         task_layout.addWidget(self.progress)
-        self.tasks = QTableWidget(0, 5)
-        self.tasks.setHorizontalHeaderLabels(["Task", "Dependencies", "State", "Gates", "Blockers"])
+        self.tasks = QTableWidget(0, 6)
+        self.tasks.setHorizontalHeaderLabels(["Task", "Title", "Dependencies", "State", "Gates", "Blockers"])
         self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tasks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tasks.itemSelectionChanged.connect(self._task_details)
+        self.repository.textChanged.connect(self._project_changed)
+        self.configuration.textChanged.connect(self._project_changed)
         task_layout.addWidget(self.tasks)
+        self.task_details = QLabel()
+        self.task_details.setWordWrap(True)
+        task_layout.addWidget(self.task_details)
         task_layout.addLayout(self._buttons(("Refresh", self.refresh), ("Approve selected task", self.ready),
                                             ("Draft milestone", self.draft_milestone), ("Draft task", self.draft_task)))
 
-        profile_layout = self._tab(pages, "Profiles")
+        profile_layout = self._tab(pages, "Agents")
         profile_layout.addLayout(self._buttons(
             ("Load configuration", self.load_profiles), ("Save configuration", self.save_profiles),
+            ("Edit chain and profile", self.edit_profile), ("Advanced JSON", self.toggle_profiles),
             ("Discover approved local models", self.discover), ("Preflight selected task", self.preflight),
         ))
         self.profile_editor = self._text(profile_layout, editable=True)
+        self.profile_editor.hide()
         self.profile_status = self._text(profile_layout)
         self.profile_status.setMaximumHeight(145)
 
@@ -156,12 +169,21 @@ class Desktop(QMainWindow):
             ("Resume", self.resume), ("Recover", self.recover),
         ))
         self.execution_page = pages.widget(pages.count() - 1)
-        self.execution_details = self._text(execution_layout)
+        self.execution_panels = QTabWidget()
+        execution_layout.addWidget(self.execution_panels)
+        self.execution_details = self._text(self._tab(self.execution_panels, "Preview and result"))
+        self.gate_details = self._text(self._tab(self.execution_panels, "Verified gates"))
+        self.provider_details = self._text(self._tab(self.execution_panels, "Provider diagnostics"))
+        self.execution_decision = QLabel("Preview an approved task to enable Start.")
+        execution_layout.addWidget(self.execution_decision)
+        self.preview_origin = None
         self.events = self._text(execution_layout)
         self.events.document().setMaximumBlockCount(200)
         execution_layout.addLayout(self._buttons(
             ("Read evidence", self.show_evidence), ("Attempt history", self.show_history),
             ("Provider diagnostics", self.show_diagnostics),
+            ("Candidate diff", self.show_diff), ("Copy attempt ID", self.copy_attempt),
+            ("Advanced preview", self.advanced_preview),
             ("Resume verification", self.reverify),
             ("Record independent acceptance", self.accept),
         ))
@@ -183,6 +205,9 @@ class Desktop(QMainWindow):
             ("Experiment history", self.lab_history), ("Copy report", self.lab_copy), ("Export report", self.lab_export),
         ))
         self.lab_result = self._text(lab_layout)
+        analytics = self._tab(pages, "Analytics")
+        analytics.addLayout(self._buttons(("Compare latest task attempts", self.show_comparison),))
+        self.comparison = self._text(analytics)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_elapsed)
         self.timer.start(250)
@@ -225,6 +250,8 @@ class Desktop(QMainWindow):
         return row
 
     def _browse(self, field, folder):
+        if self.started is not None:
+            return
         choice = (QFileDialog.getExistingDirectory(self) if folder
                   else QFileDialog.getOpenFileName(self, filter="JSON (*.json)")[0])
         if choice:
@@ -233,9 +260,20 @@ class Desktop(QMainWindow):
     def _paths(self):
         return Path(self.repository.text()).absolute(), Path(self.configuration.text()).absolute()
 
+    def _invalidate_preview(self):
+        self.preview = self.approved = self.preview_origin = None
+        self.inspection_run = None
+
+    def _project_changed(self):
+        self._invalidate_preview()
+        self.snapshot = None
+        self.task_milestones = {}
+        self.tasks.setRowCount(0)
+
     def _service_job(self, operation, done, failed=None):
         root, cfg = self._paths()
-        self._job(lambda send: operation(self.loader(root, cfg), send), done, failed)
+        self._job(lambda send: operation(self.loader(root, cfg), send),
+                  lambda result: done(result) if (root, cfg) == self._paths() else None, failed)
 
     def _job(self, operation, done, failed=None):
         job = Job(operation, done, failed)
@@ -454,7 +492,7 @@ class Desktop(QMainWindow):
         def collect(service, _):
             view = service.runtime.view()
             states = {key: state.model_dump(mode="json") for key, state in view.tasks.items()}
-            graph = {task.id: (task.milestone, task.depends_on) for task in view.plan.tasks}
+            graph = {task.id: (task.milestone, task.depends_on, task.title, task.objective) for task in view.plan.tasks}
             return service.dry_run(), graph, states
 
         def render(result):
@@ -465,6 +503,7 @@ class Desktop(QMainWindow):
             if selected:
                 self.milestones.setCurrentText(selected)
             self.render_tasks()
+            self.overview.setPlainText(self._summary(self.snapshot))
 
         self._service_job(collect, render)
 
@@ -481,6 +520,7 @@ class Desktop(QMainWindow):
                 ", ".join(f"{key} {gate['outcome']}" for key, gate in sorted(gates.items())),
                 ", ".join(item.reasons),
             )
+            values = (values[0], self.task_milestones[item.task_id][2], *values[1:])
             for column, value in enumerate(values):
                 self.tasks.setItem(row, column, QTableWidgetItem(value))
         self.tasks.resizeColumnsToContents()
@@ -490,6 +530,20 @@ class Desktop(QMainWindow):
                 f"Decomposition {selected.decomposition.completed}/{selected.decomposition.total} approved   "
                 f"Execution {selected.required_execution.completed}/{selected.required_execution.total} accepted"
             )
+
+    def _task_details(self):
+        item = self.tasks.item(self.tasks.currentRow(), 0)
+        detail = self.task_milestones.get(item.text()) if item else None
+        self.task_details.setText(detail[3] if detail else "")
+
+    @staticmethod
+    def _summary(snapshot):
+        return (f"Project {snapshot['project']} · Revision {snapshot['revision']}\n"
+                f"Baseline {snapshot['baseline']}\n"
+                f"Next ready task: {snapshot['next'] or 'None'}\n"
+                + "\n".join(f"{row.task_id} · {row.state}"
+                            + (" · " + ", ".join(row.reasons) if row.reasons else "")
+                            for row in snapshot["tasks"]))
 
     def ready(self):
         item = self.tasks.item(self.tasks.currentRow(), 0)
@@ -507,6 +561,41 @@ class Desktop(QMainWindow):
         self.editor_source, self.editor_files = path, files
         self.profile_editor.setPlainText(files.schedule.profiles.model_dump_json(indent=2))
 
+    def toggle_profiles(self):
+        self.profile_editor.setVisible(self.profile_editor.isHidden())
+
+    def edit_profile(self):
+        if not self.editor_files:
+            self.statusBar().showMessage("Load a scheduler configuration first.")
+            return
+        current = self.editor_files.schedule.profiles
+        chain = self.editor_files.schedule.chain
+        name, ok = QInputDialog.getItem(self, "Edit profile", "Profile", list(current.profiles), editable=False)
+        if not ok:
+            return
+        profile = current.profiles[name]
+        values = self._fields("Profile and chain", (
+            ("model", "Approved installed model", profile.model or ""),
+            ("max_attempts", "Maximum attributable attempts", str(profile.max_attempts)),
+            ("timeout_seconds", "Timeout seconds", str(profile.timeout_seconds)),
+            ("context_bytes", "Prompt byte limit", str(profile.context_bytes)),
+            ("output_bytes", "Output byte limit", str(profile.output_bytes)),
+            ("chain", "Ordered profile IDs, comma separated", ", ".join(current.chains[chain].profiles)),
+        ))
+        if values:
+            try:
+                document = current.model_dump(mode="json")
+                document["chains"][chain]["profiles"] = [part.strip() for part in values.pop("chain").split(",")]
+                document["profiles"][name].update({
+                    key: (value if key == "model" else float(value) if key == "timeout_seconds" else int(value))
+                    for key, value in values.items()
+                })
+                edited = Profiles.model_validate_json(json.dumps(document))
+                self.profile_editor.setPlainText(edited.model_dump_json(indent=2))
+                self.save_profiles()
+            except ValueError as exc:
+                self.statusBar().showMessage(redact(str(exc))[:512])
+
     def save_profiles(self):
         root, configuration = self._paths()
         if (self.editor_source != configuration or configuration.is_relative_to(root)
@@ -516,6 +605,12 @@ class Desktop(QMainWindow):
         original = self.editor_files
 
         def save(_):
+            service = self.loader(root, configuration)
+            snapshot = service.dry_run()
+            active = snapshot["current"]
+            if active and (active.stage != "stopped" or service.runtime.view().tasks[active.task].state
+                           in ("VERIFYING", "REVIEW_REQUIRED")):
+                raise ValueError("Reconcile or review the current attempt before changing profile settings.")
             current = SchedulerFiles.model_validate_json(configuration.read_bytes())
             if current != original:
                 raise ValueError("The local configuration changed. Reload before saving.")
@@ -528,7 +623,7 @@ class Desktop(QMainWindow):
             saved = current.model_copy(update={"schedule": schedule})
             DockerBackend._store(configuration, saved.model_dump(mode="json"))
             return saved
-
+        self._invalidate_preview()
         self._job(save, lambda files: self._load_editor(configuration, files))
 
     def discover(self):
@@ -561,9 +656,18 @@ class Desktop(QMainWindow):
     def prepare(self):
         mode = self.mode.currentData()
         if mode == "dry":
-            self.refresh()
+            self._service_job(lambda service, _: service.dry_run(),
+                              lambda output: self._show_text_result(self._summary(output)))
             return
         start = self.checkpoint.text().strip() or None
+        self._service_job(lambda service, _: service.repair_hint(mode),
+                          lambda sha: self._prepare_snapshot(mode, sha or start))
+
+    def _prepare_snapshot(self, mode, start):
+        if start:
+            self.checkpoint.setText(start)
+            if not self._confirm("Confirm exact repair checkpoint", start):
+                return
         decision = self._decision("Approve repair or composition snapshot") if start else None
         if start and decision is None:
             return
@@ -571,31 +675,67 @@ class Desktop(QMainWindow):
 
     def _show_preview(self, record):
         self.preview, self.approved = record, None
-        self._show(self.execution_details, record)
+        self.inspection_run = None
+        self.preview_origin = self._paths()
+        self.execution_panels.setCurrentIndex(0)
+        request = record.request
+        if request and record.stage == "prepared":
+            manifest = json.loads(record.prompt)
+            details = (f"Task {request.task_id}\nProfile {request.profile.id} · {request.profile.model or 'Controlled'}\n"
+                       f"Plan revision {request.candidate.plan_revision}\nBaseline {request.candidate.baseline_sha}\n"
+                       f"Snapshot {request.candidate.sha}\nWrite scope: {', '.join(request.scope)}\n"
+                       f"Context digest {request.context_digest}\n"
+                       f"Dependencies: {', '.join(name for name, _ in request.dependencies) or 'None'}\n"
+                       f"Time limit {request.profile.limits.timeout:g}s · "
+                       f"Output limit {request.profile.limits.output_bytes} bytes\n"
+                       f"Objective: {manifest.get('objective', '')}\n")
+            if record.approval:
+                details += (f"\nCoding image {record.approval.image}\nToolchain {record.approval.toolchain_digest}\n"
+                            f"Model digest {record.approval.identity.digest}\nExpires {record.approval.expires.isoformat()}\n"
+                            f"Gate approval digest {record.approval.gate_approval_digest}\n"
+                            f"Approval digest {fingerprint(record.approval)}")
+            self.execution_details.setPlainText(details)
+            self.execution_decision.setText("Review the exact preview and approve it before Start.")
+        else:
+            self._show(self.execution_details, record)
+            self.execution_decision.setText(f"{record.stage} · {record.classification or 'Awaiting authorization'}")
+
+    def advanced_preview(self):
+        if self.preview:
+            self._show(self.execution_details, self.preview)
 
     def approve(self):
-        if self.preview is None or self.preview.approval is None or self.preview.stage != "prepared":
+        if (self.preview is None or self.preview.approval is None or self.preview.stage != "prepared"
+                or self.preview_origin != self._paths()):
             return
         digest = fingerprint(self.preview.approval)
         if self._confirm("Approve exact local execution", f"Authorize this task, model and snapshot?\n{digest}"):
             self.approved = digest
+            self.execution_decision.setText("Exact preview approved. Start will consume it once.")
 
     def execute(self):
-        if self.started is not None or not self.approved or self.preview is None:
+        if (self.started is not None or not self.approved or self.preview is None
+                or self.preview_origin != self._paths()):
             return
         record, digest = self.preview, self.approved
         self.approved = None
         self.started, self.cancel_event = monotonic(), Event()
+        self.repository.setEnabled(False)
+        self.configuration.setEnabled(False)
         cancellation = self.cancel_event
         self._service_job(lambda service, emit: service.run(record.id, digest=digest, cancel=cancellation, emit=emit),
                           self._execution_done, self._execution_failed)
 
     def _execution_failed(self):
         self.started, self.cancel_event = None, None
+        self.repository.setEnabled(True)
+        self.configuration.setEnabled(True)
         self.refresh()
 
     def _execution_done(self, result):
         self.started, self.cancel_event = None, None
+        self.repository.setEnabled(True)
+        self.configuration.setEnabled(True)
         self._show_preview(result)
         self.refresh()
 
@@ -651,20 +791,68 @@ class Desktop(QMainWindow):
                               lambda _: self.refresh())
 
     def show_evidence(self):
-        record = self.preview or (self.snapshot or {}).get("current")
-        if record:
-            self._service_job(lambda service, _: [service.evidence.read(receipt) for receipt in record.receipts],
-                              lambda results: self._show(self.execution_details, results))
+        identifier = self._display_run()
+        if identifier:
+            self._service_job(lambda service, _: [
+                service.evidence.read(receipt) for receipt in service.attempt_record(identifier).receipts
+            ],
+                              self._show_gates)
+
+    def _show_gates(self, results):
+        self._show(self.gate_details, results)
+        self.execution_panels.setCurrentIndex(1)
 
     def show_history(self):
-        self._service_job(lambda service, _: service.dry_run()["history"],
-                          lambda result: self._show(self.execution_details, result))
+        def display(rows):
+            self._show(self.execution_details, rows)
+            if rows:
+                options = [f"{row['run']} · {row['classification'] or 'pending'}" for row in rows]
+                chosen, ok = QInputDialog.getItem(self, "Inspect a saved attempt", "Attempt", options, editable=False)
+                if ok:
+                    self.inspection_run = chosen.split()[0]
+                    self.execution_decision.setText(f"Inspecting attempt {self.inspection_run}.")
+
+        self._service_job(lambda service, _: service.dry_run()["history"], display)
+
+    def _display_run(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        return self.inspection_run or (record.id if record else None)
 
     def show_diagnostics(self):
-        record = self.preview or (self.snapshot or {}).get("current")
-        if record:
-            self._service_job(lambda service, _: service.diagnostics(record.id),
-                              lambda result: self._show(self.execution_details, result))
+        identifier = self._display_run()
+        if identifier:
+            self._service_job(lambda service, _: service.diagnostics(identifier),
+                              self._show_provider)
+
+    def _show_provider(self, result):
+        self._show(self.provider_details, result)
+        self.execution_panels.setCurrentIndex(2)
+
+    def show_diff(self):
+        identifier = self._display_run()
+        if identifier:
+            self._service_job(lambda service, _: service.candidate_diff(identifier), self._show_text_result)
+
+    def _show_text_result(self, value):
+        self.execution_details.setPlainText(value)
+        self.execution_panels.setCurrentIndex(0)
+
+    def copy_attempt(self):
+        if identifier := self._display_run():
+            QApplication.clipboard().setText(identifier)
+
+    def show_comparison(self):
+        def compare(service, _):
+            rows = []
+            for entry in service.dry_run()["history"]:
+                diagnostic = service.diagnostics(entry["run"])
+                usage = entry["usage"]
+                rows.append({**entry, "duration_seconds": diagnostic.get("duration_seconds"),
+                             "category": diagnostic["category"],
+                             "usage": usage.model_dump() if usage else "Unknown"})
+            return rows
+
+        self._service_job(compare, lambda rows: self._show(self.comparison, rows))
 
     def lab_discover(self):
         if self._confirm("Check local model inventory", "Query the approved Ollama loopback inventory?"):

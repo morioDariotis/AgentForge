@@ -66,3 +66,14 @@ def test_controls_do_not_execute_without_exact_preview(application, tmp_path):
     assert calls == []
     assert window.mode.currentData() == "dry"
     window.close()
+
+
+def test_switching_project_invalidates_preview_and_approval(application, tmp_path):
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "state")
+    window.preview, window.approved, window.preview_origin = object(), "old", window._paths()
+    window._projects_list([{"repo": str(tmp_path / "other"), "config": None}])
+    window.inspect = lambda: None
+    window.open_project()
+    assert window.repository.text() == str(tmp_path / "other")
+    assert window.preview is None and window.approved is None
+    window.close()

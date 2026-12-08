@@ -117,6 +117,7 @@ def test_three_task_chain_requires_authenticated_evidence_and_explicit_acceptanc
     assert service.evidence.read(failed.receipts[0]).outcome == "FAIL"
     service = replace(service, runtime=runtime.RuntimeStore(service.runtime.path))
     service.authorize_task("A", OPERATOR)
+    assert service.repair_hint("supervised") == failed.candidate.sha
     payloads["A"] = ("success", "correct")
     escalated = service.prepare("supervised", start=failed.candidate.sha, repair=OPERATOR)
     assert escalated.request.profile.id == "local_strong"
@@ -314,3 +315,4 @@ def test_generic_docker_scheduler_handoff_uses_one_af02_completion(scheduler, mo
     assert not service.runtime.view().is_accepted("A")
     kinds = [kind for _, kind, _ in service.runtime.events()]
     assert kinds.count("finish") == kinds.count("record_gate") == 1
+    assert "correct" in service.candidate_diff(result.id)
