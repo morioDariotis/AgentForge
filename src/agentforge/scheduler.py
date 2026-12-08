@@ -15,7 +15,7 @@ from pydantic import Field
 from .acceptance import AcceptanceService, GateApproval, ReviewTicket, _receipt
 from .agent_profiles import AttemptObservation, Profiles, preflight, select_profile
 from .agents import AgentEvent, AgentProfile, AgentRequest, AgentResult, FakeAdapter
-from .docker_adapter import DockerAdapter, HandoffApproval
+from .docker_adapter import DockerAdapter, HandoffApproval, UnsupportedOperation
 from .docker_backend import RUN_ID, DockerBackend, DockerBoundaryError
 from .gate_engine import EvidenceStore, GateEngine, Receipt, redact
 from .gate_spec import (
@@ -334,7 +334,7 @@ class Scheduler:
                         request, manifest.prompt, self.schedule.coding_image, datetime.now(UTC) + timedelta(minutes=10),
                     )
                 except (DockerBoundaryError, RelayError, OSError, GateError) as exc:
-                    reason = "unsupported" if "deletion" in str(exc) else (
+                    reason = "unsupported" if isinstance(exc, UnsupportedOperation) else (
                         "permission" if isinstance(exc, GateError) else "external"
                     )
                     self._finish_failed(record, reason, redact(str(exc)))

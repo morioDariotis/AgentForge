@@ -63,6 +63,10 @@ class ExportRejected(GateError):
     """Stopped-writer export failed validation before host mutation."""
 
 
+class UnsupportedOperation(DockerBoundaryError):
+    """The pinned local runner has no verified operation for this request."""
+
+
 def _host_policy_digest() -> str:
     directory = Path(__file__).parent
     digest = hashlib.sha256()
@@ -211,9 +215,11 @@ class DockerAdapter:
             and (root / gate.path).is_file()
         }
         if required_deletions - set(deletions):
-            raise GateError("An existing file must be removed to pass the gate. Explicit deletion approval is required")
+            raise UnsupportedOperation(
+                "An existing file must be removed to pass the gate. Explicit deletion approval is required",
+            )
         if deletions and not self.backend.supports_workspace_deletion(image, request.profile.model):
-            raise DockerBoundaryError("Scoped file deletion has not been verified for this provider")
+            raise UnsupportedOperation("Scoped file deletion has not been verified for this provider")
         if not self.backend.discover() or not self.backend.supports_workspace_bundle(image):
             raise DockerBoundaryError("Provisioned generic Docker image or Linux engine is unavailable")
         version, toolchain = self.backend.toolchain(image)
@@ -360,6 +366,9 @@ class DockerAdapter:
             if exc.result.status in ("TIMEOUT", "INTERRUPTED"):
                 return AgentResult(outcome="TIMEOUT" if exc.result.status == "TIMEOUT" else "CANCELLED",
                                    process="completed")
+            if hasattr(exc.result, "inference"):
+                return AgentResult(outcome="BLOCKED_EXTERNAL" if not exc.result.inference.get("completed")
+                                   else "INFRA_ERROR", process="completed", exit_code=exc.result.exit_code)
             return AgentResult(outcome="IMPLEMENTATION_FAILURE" if exc.result.status == "EXITED"
                                else "INFRA_ERROR", process="completed", exit_code=exc.result.exit_code)
         except ExportRejected as exc:

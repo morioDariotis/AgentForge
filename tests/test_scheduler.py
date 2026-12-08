@@ -160,3 +160,25 @@ def test_snapshot_mismatch_prevents_launch(scheduler):
     with pytest.raises(spec.GateError, match="clean at the exact candidate"):
         service.run(prepared.id)
     assert service.dry_run()["current"].stage == "prepared"
+
+
+def test_exhaustion_blocks_task_without_releasing_dependency(scheduler):
+    service, payloads, _ = scheduler
+    payloads["A"] = ("failure", "")
+    service.authorize_task("A", OPERATOR)
+    last = None
+    for profile in ("local_fast", "local_fast", "local_strong"):
+        proposal = service.prepare("step", start=last.candidate.sha if last else None,
+                                   repair=OPERATOR if last else None)
+        assert proposal.request.profile.id == profile
+        last = service.run(proposal.id)
+        if profile == "local_fast":
+            service.authorize_task("A", OPERATOR)
+    view = service.runtime.view()
+    assert view.tasks["A"].state == "BLOCKED" and view.tasks["A"].repairs == 3
+    assert not view.is_accepted("A")
+    with pytest.raises(spec.GateError, match="exhausted"):
+        service.authorize_task("A", OPERATOR)
+    with pytest.raises(spec.GateError, match="dependencies"):
+        service.authorize_task("B", OPERATOR)
+    assert service.dry_run()["next"] is None
