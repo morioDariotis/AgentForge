@@ -70,11 +70,14 @@ def _safe_paths(paths: list[str] | tuple[str, ...]) -> None:
 class Worktrees:
     """Manage a dedicated directory writable only by the trusted orchestrator."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, prepare: bool = True):
         self.directory = _directory(directory)
         self.hooks = self.directory / "disabled-hooks"
-        self.hooks.mkdir(exist_ok=True)
-        _directory(self.hooks)
+        if prepare:
+            self.hooks.mkdir(exist_ok=True)
+            _directory(self.hooks)
+        elif _entry(self.hooks, directory=True, missing=True) is not None:
+            _directory(self.hooks)
         executable = shutil.which("git")
         if executable is None:
             raise GateError("Git is unavailable")
@@ -141,6 +144,8 @@ class Worktrees:
     def create(
         self, repository: Path, baseline: str, *, branch: str | None = None, start: str | None = None,
     ) -> OwnedWorktree:
+        self.hooks.mkdir(exist_ok=True)
+        _directory(self.hooks)
         report = inspect_repository(repository)
         if report.error or not report.valid:
             raise GateError(report.error or "Invalid source repository")

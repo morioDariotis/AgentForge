@@ -26,6 +26,7 @@ def project_plan(repo: Path) -> Path:
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="af", description="AgentForge bootstrap and repository onboarding")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
@@ -80,7 +81,15 @@ def main(argv=None):
     repo_init = repo_sub.add_parser("init")
     repo_init.add_argument("--confirm", action="store_true")
     try:
+        if "scheduler" in argv:
+            from .scheduler_cli import configure_parser, run_scheduler
+
+            configure_parser(sub)
+        else:
+            sub.add_parser("scheduler", help="schedule authorized local tasks (requires core extra)")
         args = parser.parse_args(argv)
+        if args.command == "scheduler":
+            return run_scheduler(args)
         if args.command == "agents":
             try:
                 from .agent_cli import run_agents
@@ -134,4 +143,9 @@ def main(argv=None):
         return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("pydantic", "pydantic_core"):
+            raise
+        print("ERROR: Scheduler commands require uv sync --locked --extra core", file=sys.stderr)
         return 2
