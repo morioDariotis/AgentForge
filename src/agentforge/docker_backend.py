@@ -106,7 +106,7 @@ class DockerBackend:
             "--security-opt", "no-new-privileges", "--user", "65532:65532",
             *(("--ipc", "private") if inputs is not None else ()),
             "--cpus", "2", "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "64",
-            "--log-driver", "none", "--init",
+            "--log-driver", "none", *(("--init",) if inputs is None else ("--init=false",)),
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
             *(("--tmpfs", "/workspace:rw,noexec,nosuid,nodev,size=8m,uid=65532,gid=65532,mode=0700")
               if probe_workspace else ()),
@@ -400,7 +400,7 @@ class DockerBackend:
             host, mounts, config, actual_image = map(json.loads, result.stdout.splitlines())
             expected = {
                 "NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False, "PidMode": "",
-                "IpcMode": "private", "Memory": 1_073_741_824, "MemorySwap": 1_073_741_824,
+                "IpcMode": "private", "Init": False, "Memory": 1_073_741_824, "MemorySwap": 1_073_741_824,
                 "NanoCpus": 2_000_000_000, "PidsLimit": 64, "CapDrop": ["ALL"],
                 "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=64m,mode=1777"},
             }

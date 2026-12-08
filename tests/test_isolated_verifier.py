@@ -1,7 +1,10 @@
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import subprocess
+import sys
 from importlib import import_module
 from pathlib import Path
 from threading import Event
@@ -20,7 +23,19 @@ verifier = import_module("agentforge.isolated_verifier")
 worktree = import_module("agentforge.worktree")
 
 
-def build(root, docker_executable, image, python, version, *, tool="pytest", value="1", protected=True):
+NODE = "tests/test_value.py::test_value"
+READY = b"AF04_VERIFIER_READY\n"
+
+
+def summary(*outcomes):
+    rows = [[NODE, phase, outcome, False]
+            for phase, outcome in zip(("setup", "call", "teardown"), outcomes, strict=True)]
+    return READY + b"AF04_PYTEST_SUMMARY " + json.dumps(
+        {"collected": [NODE], "reports": rows}, separators=(",", ":"),
+    ).encode() + b"\n"
+
+
+def build(root, docker_executable, image, python, version, *, tool="pytest", value="1", protected=True, skip=False):
     source, trees, state, logs = (root / name for name in ("source", "trees", "control", "logs"))
     for folder in (source, trees, state, logs):
         folder.mkdir(parents=True)
@@ -28,7 +43,14 @@ def build(root, docker_executable, image, python, version, *, tool="pytest", val
     module = "src/value.py"
     (source / "tests").mkdir()
     (source / "src").mkdir()
-    (source / test).write_bytes(b"from value import VALUE\n\ndef test_value():\n    assert VALUE == 2\n")
+    (source / test).write_bytes(
+        b"import pytest\n\n@pytest.mark.skip\ndef test_value():\n    assert False\n" if skip else
+        b"import subprocess\nimport sys\n\ndef test_value():\n"
+        b"    result = subprocess.run([sys.executable, '-IB', '-c', "
+        b"\"import runpy; print(runpy.run_path('/workspace/src/value.py')['VALUE'])\"], "
+        b"capture_output=True, timeout=5)\n"
+        b"    assert (result.returncode, result.stdout, result.stderr) == (0, b'2\\n', b'')\n"
+    )
     (source / module).write_bytes(b"VALUE = 1\n")
     (source / "private.txt").write_bytes(b"never projected")
     manager = worktree.Worktrees(trees)
@@ -58,7 +80,7 @@ def build(root, docker_executable, image, python, version, *, tool="pytest", val
         image=image, docker_digest=spec.file_digest(docker_executable), python=python, tool=tool,
         tool_version=version, inputs=(module, test) if tool == "pytest" else (module,),
         targets=(test,) if tool == "pytest" else (module,),
-        trusted_tests=(test,) if tool == "pytest" else (), import_roots=("src",) if tool == "pytest" else (),
+        trusted_tests=(test,) if tool == "pytest" else (), required_tests=(NODE,) if tool == "pytest" else (),
     )
     gate = spec.CommandGate(id="verify", declaration_digest=runtime.gate_digest(declaration), required=True,
                             invocation=invocation, timeout=30, max_output=4096)
@@ -68,7 +90,12 @@ def build(root, docker_executable, image, python, version, *, tool="pytest", val
                                                                   max_output=4096),
         protected=("tests",) if protected else (), decision=review,
     )
-    evidence = engine.EvidenceStore(logs, b"fixture verifier key" * 2)
+    key = secrets.token_bytes(32)
+    key_path = root / "evidence.key"
+    with key_path.open("xb") as stream:
+        stream.write(key)
+    key_path.chmod(0o600)
+    evidence = engine.EvidenceStore(logs, key)
     return store, manager, owned, approval, evidence, state
 
 
@@ -93,15 +120,16 @@ class FixtureBackend:
 
 
 @pytest.mark.parametrize(("status", "code", "settled", "stderr", "expected"), [
-    ("EXITED", 0, "COMPLETED", b"AF04_VERIFIER_READY\nAF04_PYTEST_RETURNED\n", "PASS"),
-    ("EXITED", 1, "COMPLETED", b"AF04_VERIFIER_READY\nAF04_PYTEST_RETURNED\n", "FAIL"),
+    ("EXITED", 0, "COMPLETED", summary("passed", "passed", "passed"), "PASS"),
+    ("EXITED", 1, "COMPLETED", summary("passed", "failed", "passed"), "FAIL"),
+    ("EXITED", 0, "COMPLETED", summary("passed", "skipped", "passed"), "ERROR"),
     ("EXITED", 0, "COMPLETED", b"AF04_VERIFIER_READY\n", "ERROR"),
     ("EXITED", 1, "COMPLETED", b"Unexpected verifier networking\n", "ERROR"),
     ("EXITED", 0, "COMPLETED", b"Unexpected verifier input mount\n", "ERROR"),
     ("TIMEOUT", None, "COMPLETED", b"", "TIMEOUT"),
     ("INTERRUPTED", None, "COMPLETED", b"", "INTERRUPTED"),
     ("LIMIT", None, "COMPLETED", b"", "ERROR"),
-    ("EXITED", 0, "UNCERTAIN", b"AF04_VERIFIER_READY\nAF04_PYTEST_RETURNED\n", "ERROR"),
+    ("EXITED", 0, "UNCERTAIN", summary("passed", "passed", "passed"), "ERROR"),
 ])
 def test_authenticated_isolated_outcomes(tmp_path, status, code, settled, stderr, expected):
     exe = tmp_path / "docker.exe"
@@ -162,14 +190,15 @@ def test_rejects_before_launch(tmp_path, reason):
 
 
 @pytest.mark.skipif(not os.environ.get("AF04_VERIFIER_IMAGE"), reason="requires the approved offline verifier image")
-@pytest.mark.parametrize(("tool", "value", "expected"), [
-    ("pytest", "2", "PASS"), ("pytest", "3", "FAIL"), ("ruff", "2", "PASS"),
+@pytest.mark.parametrize(("tool", "value", "expected", "skip"), [
+    ("pytest", "2", "PASS", False), ("pytest", "3", "FAIL", False), ("ruff", "2", "PASS", False),
+    ("pytest", "2", "ERROR", True),
 ])
-def test_desktop_verifier_fixture(tmp_path, tool, value, expected):
+def test_desktop_verifier_fixture(tmp_path, tool, value, expected, skip):
     exe = Path(shutil.which("docker")).resolve(strict=True)
     store, manager, owned, approval, evidence, state = build(
         tmp_path, exe, os.environ["AF04_VERIFIER_IMAGE"], os.environ["AF04_VERIFIER_PYTHON"],
-        os.environ[f"AF04_VERIFIER_{tool.upper()}"], tool=tool, value=value,
+        os.environ[f"AF04_VERIFIER_{tool.upper()}"], tool=tool, value=value, skip=skip,
     )
     backend = docker.DockerBackend(exe, state)
     service = acceptance.AcceptanceService(
@@ -179,6 +208,11 @@ def test_desktop_verifier_fixture(tmp_path, tool, value, expected):
     signed = evidence.read(receipt)
     assert signed.outcome == expected, signed
     assert signed.process_state == "COMPLETED"
+    if tool == "pytest":
+        saved = (evidence.directory / receipt.id / "stderr").read_bytes()
+        assert b"AF04_PYTEST_SUMMARY " in saved
+    if skip:
+        assert signed.exit_code == 0 and "Mandatory pytest execution" in signed.diagnostic
     assert json.loads((state / signed.execution_id / "lifecycle.json").read_text())["state"] == "REMOVED"
 
 
@@ -199,8 +233,35 @@ def test_offline_toolchain_preflight_uses_observed_versions(status, code, state,
     invocation = spec.IsolatedInvocation(
         image="sha256:" + "1" * 64, docker_digest="2" * 64, python="3.12.16", tool="pytest", tool_version="9.2.0",
         inputs=("tests/test_value.py",), targets=("tests/test_value.py",), trusted_tests=("tests/test_value.py",),
+        required_tests=(NODE,),
     )
     assert verifier.DockerVerifier.tools_available(Probe(), invocation) is available
+
+
+@pytest.mark.parametrize(("body", "code", "passes"), [
+    ("assert True", 0, True), ("pytest.skip('skipped')", 0, False),
+    ("pytest.xfail('expected')", 0, False), ("assert False", 1, True),
+])
+def test_actual_pytest_inventory(tmp_path, body, code, passes):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_value.py").write_text(f"import pytest\n\ndef test_value():\n    {body}\n")
+    launcher = verifier._PLUGIN + """
+import json, pytest, sys
+inventory = Inventory()
+exit_code = pytest.main(['--rootdir=.', *sys.argv[1:]], plugins=[inventory])
+print('AF04_PYTEST_SUMMARY ' + json.dumps(inventory.summary(), separators=(',', ':')), file=sys.stderr)
+sys.exit(exit_code)
+"""
+    result = subprocess.run(
+        [sys.executable, "-IB", "-c", launcher, NODE], cwd=tmp_path, capture_output=True,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, timeout=15, check=False,
+    )
+    assert result.returncode == code, result
+    stderr = result.stderr.replace(b"\r\n", b"\n")
+    assert verifier._pytest_summary(stderr, (NODE,), code) is passes
+    assert not verifier._pytest_summary(stderr, (NODE + "_missing",), code)
+    assert not verifier._pytest_summary(stderr.rstrip(), (NODE,), code)
+    assert not verifier._pytest_summary(stderr + stderr, (NODE,), code)
 
 
 @pytest.mark.skipif(not os.environ.get("AF04_BOUNDARY_IMAGE"), reason="requires a trusted local Python image")

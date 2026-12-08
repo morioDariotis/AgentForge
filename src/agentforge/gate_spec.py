@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PureWindowsPath
 from typing import Annotated, Literal
 
@@ -111,6 +112,7 @@ class IsolatedInvocation(TrustedModel):
     targets: Annotated[tuple[str, ...], Field(min_length=1, max_length=32)]
     trusted_tests: tuple[str, ...] = ()
     import_roots: tuple[str, ...] = ()
+    required_tests: Annotated[tuple[str, ...], Field(max_length=64)] = ()
 
     @model_validator(mode="after")
     def check_projection(self):
@@ -128,7 +130,14 @@ class IsolatedInvocation(TrustedModel):
                 not name.endswith(".py") or name.rsplit("/", 1)[-1] == "conftest.py" for name in self.targets
             ):
                 raise GateError("Pytest requires explicitly selected, trusted test files")
-        elif self.trusted_tests or self.import_roots:
+            nodes = self.required_tests
+            if (not nodes or len(set(nodes)) != len(nodes) or self.import_roots
+                    or {node.partition("::")[0] for node in nodes} != set(self.targets)
+                    or any(len(node) > 240 or not re.fullmatch(
+                        r"(?a)[\w./-]+(?:::[\w]+)+(?:\[[\w.-]+\])?", node,
+                    ) for node in nodes)):
+                raise GateError("Pytest requires an exact node inventory and subprocess-based trusted tests")
+        elif self.trusted_tests or self.import_roots or self.required_tests:
             raise GateError("Ruff has no test or import-path options")
         return self
 

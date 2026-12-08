@@ -21,12 +21,28 @@ from .repository import _directory, _entry
 from .worktree import OwnedWorktree, Worktrees
 
 _READY = b"AF04_VERIFIER_READY\n"
-_RETURNED = b"AF04_PYTEST_RETURNED\n"
-_LAUNCHER = """\
+_SUMMARY = b"AF04_PYTEST_SUMMARY "
+_PLUGIN = """\
+class Inventory:
+    def __init__(self):
+        self.collected = []
+        self.reports = []
+
+    def pytest_collection_finish(self, session):
+        self.collected = [item.nodeid for item in session.items]
+
+    def pytest_runtest_logreport(self, report):
+        self.reports.append([report.nodeid, report.when, report.outcome, hasattr(report, "wasxfail")])
+
+    def summary(self):
+        return {"collected": self.collected, "reports": self.reports}
+
+"""
+_LAUNCHER = _PLUGIN + """\
 import hashlib, importlib.metadata, json, os, platform, socket, sys
 from pathlib import Path
 
-manifest, python, tool, version, targets, roots = json.loads(sys.argv[1])
+manifest, python, tool, version, targets, required = json.loads(sys.argv[1])
 if (os.getuid(), os.getgid()) != (65532, 65532):
     raise SystemExit("Unexpected verifier user")
 if {name for _, name in socket.if_nameindex()} != {"lo"}:
@@ -63,16 +79,55 @@ os.environ.update(
 )
 print("AF04_VERIFIER_READY", file=sys.stderr, flush=True)
 if tool == "pytest":
+    import ctypes
+
+    # Prevent same-UID candidate children from opening the verifier's procfs
+    # descriptors or attaching a debugger to the trusted pytest parent.
+    if os.getpid() != 1 or ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
+        raise SystemExit("Cannot protect trusted pytest process")
     import pytest
-    sys.path[0:0] = [str(Path("/workspace", root)) for root in roots]
+    inventory = Inventory()
     result = pytest.main([
         "-c", "/dev/null", "--noconftest", "--import-mode=importlib", "-p", "no:cacheprovider",
-        "--basetemp=/tmp/pytest", *targets,
-    ])
-    print("AF04_PYTEST_RETURNED", file=sys.stderr, flush=True)
+        "--rootdir=/workspace", "--basetemp=/tmp/pytest", *required,
+    ], plugins=[inventory])
+    print("AF04_PYTEST_SUMMARY " + json.dumps(inventory.summary(), separators=(",", ":")),
+          file=sys.stderr, flush=True)
     sys.exit(result)
 os.execv(sys.executable, (sys.executable, "-IB", "-m", "ruff", "check", "--isolated", "--no-cache", *targets))
 """
+
+
+def _pytest_summary(stderr: bytes, required: tuple[str, ...], exit_code: int) -> bool:
+    lines = [line for line in stderr.splitlines() if line.startswith(_SUMMARY)]
+    if len(lines) != 1 or not stderr.endswith(lines[0] + b"\n"):
+        return False
+    try:
+        raw = lines[0][len(_SUMMARY):]
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or set(data) != {"collected", "reports"}
+                or json.dumps(data, separators=(",", ":")).encode() != raw):
+            return False
+        collected, reports = data["collected"], data["reports"]
+        if (not isinstance(collected, list) or not all(isinstance(node, str) for node in collected)
+                or sorted(collected) != sorted(required) or not isinstance(reports, list)
+                or len(reports) > 3 * len(required)):
+            return False
+        outcomes = {}
+        for row in reports:
+            if not isinstance(row, list) or len(row) != 4:
+                return False
+            node, phase, outcome, xfail = row
+            if (node not in required or phase not in ("setup", "call", "teardown")
+                    or outcome not in ("passed", "failed", "skipped") or type(xfail) is not bool
+                    or (node, phase) in outcomes):
+                return False
+            outcomes[node, phase] = (outcome, xfail)
+    except (ValueError, RecursionError):
+        return False
+    if exit_code == 1:
+        return ("failed", False) in outcomes.values()
+    return len(outcomes) == len(required) * 3 and all(value == ("passed", False) for value in outcomes.values())
 
 
 @dataclass(frozen=True)
@@ -124,12 +179,10 @@ class DockerVerifier:
         files = self.worktrees.verifier_input(
             self.owned, context.candidate, invocation.inputs, invocation.trusted_tests,
         )
-        roots = invocation.import_roots
-        if any(not any(name.startswith(root + "/") for name in files) for root in roots):
-            raise GateError("Verifier import path must identify a projected directory")
         manifest = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
         parameters = json.dumps(
-            [manifest, invocation.python, invocation.tool, invocation.tool_version, invocation.targets, roots],
+            [manifest, invocation.python, invocation.tool, invocation.tool_version, invocation.targets,
+             invocation.required_tests],
             sort_keys=True, separators=(",", ":"), ensure_ascii=True,
         )
         if len(parameters) > 16_384 or any(redact(name) != name for name in files):
@@ -159,12 +212,14 @@ class DockerVerifier:
         result = self.backend.run_verifier(run_id, invocation.image, argv, projection, gate.timeout,
                                            gate.max_output, cancel)
         if result.status == "EXITED":
-            missing_return = invocation.tool == "pytest" and not result.stderr.endswith(_RETURNED)
-            if not result.stderr.startswith(_READY) or missing_return or result.exit_code not in (0, 1):
+            if not result.stderr.startswith(_READY) or result.exit_code not in (0, 1):
                 result = replace(result, status="ERROR", detail="Verifier startup or tool infrastructure failed")
+            elif invocation.tool == "pytest" and not _pytest_summary(
+                result.stderr, invocation.required_tests, result.exit_code,
+            ):
+                result = replace(result, status="ERROR", detail="Mandatory pytest execution missing or summary invalid")
             else:
-                stderr = result.stderr[len(_READY):]
-                result = replace(result, stderr=stderr.removesuffix(_RETURNED) if invocation.tool == "pytest" else stderr)
+                result = replace(result, stderr=result.stderr[len(_READY):])
         if result.process_state != "UNCERTAIN":
             try:
                 self._verify_and_remove_inputs(projection, files)
