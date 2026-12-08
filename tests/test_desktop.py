@@ -1,3 +1,5 @@
+import base64
+import json
 import time
 from importlib import import_module
 from threading import Event, get_ident
@@ -167,6 +169,36 @@ def test_diagnostics_and_gates_are_separate_and_cancel_sets_only_token(applicati
     window.cancel_event = Event()
     window.cancel()
     assert window.cancel_event.is_set()
+    window.close()
+
+
+def test_provider_diagnostic_round_trip_through_desktop(application, tmp_path, monkeypatch):
+    diagnostics = import_module("agentforge.diagnostics")
+    transport = import_module("agentforge.local_transport")
+    backend = desktop.DockerBackend(tmp_path / "docker.exe", tmp_path)
+    attempt = {"type": "error", "error": {"data": {
+        "statusCode": 503, "message": "Authorization: Basic private-value", "body": "request-body-value",
+    }}}
+    raw = b"AF03_EVENT " + base64.b64encode(json.dumps(attempt).encode()) + b"\n"
+    backend._write_diagnostics(tmp_path, transport.AttachedResult("EXITED", 1, stderr=raw), "removed")
+    record = tmp_path / "execution.json"
+    public = diagnostics.public_diagnostics(diagnostics.read_record(record))
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "state",
+                             scheduler_loader=lambda *_: SimpleNamespace(diagnostics=lambda _: public))
+    window.inspection_run = "saved-attempt"
+    window.show_diagnostics()
+    wait(application, lambda: window.provider_report is not None)
+    target = tmp_path / "diagnostic.json"
+    monkeypatch.setattr(widgets.QFileDialog, "getSaveFileName", lambda *_, **kw: (str(target), "JSON"))
+    window.export_provider()
+    wait(application, lambda: not window.jobs)
+    displayed = window.provider_details.toPlainText()
+    assert json.loads(target.read_bytes()) == json.loads(displayed) == public
+    assert public["provider_errors"] == [
+        {"type": "error", "message": "[withheld]", "http_status": 503, "capture": "captured"},
+    ]
+    for data in (record.read_bytes(), displayed.encode(), target.read_bytes()):
+        assert all(value not in data for value in (b"private-value", b"request-body-value", b"AF03_EVENT"))
     window.close()
 
 

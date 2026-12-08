@@ -48,9 +48,10 @@ def summarize_error(row):
         if value is not None:
             summary[key] = value
             truncated |= value != "[withheld]" and len(raw) > limit
-    status = error.get("status", data.get("statusCode"))
-    if type(status) is int and 100 <= status <= 599:
-        summary["http_status"] = status
+    for status in (error.get("http_status"), error.get("status"), error.get("statusCode"), data.get("statusCode")):
+        if type(status) is int and 100 <= status <= 599:
+            summary["http_status"] = status
+            break
     summary["capture"] = "truncated" if truncated else "captured" if len(summary) > 1 else "missing"
     return summary
 

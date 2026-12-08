@@ -34,3 +34,23 @@ def test_bounded_diagnostic_extraction_and_read_only_export():
     assert counters["malformed"] == counters["oversized"] == counters["truncated"] == 1
     report = diagnostics.public_diagnostics({"provider_errors": errors, "stderr": "raw request body"})
     assert not any(word in json.dumps(report) for word in ("hidden", "Basic private", "raw request body"))
+
+
+def test_http_status_survives_persisted_diagnostics(tmp_path):
+    docker = import_module("agentforge.docker_backend")
+    backend = docker.DockerBackend(tmp_path / "docker.exe", tmp_path)
+    raw = (event({"data": {"statusCode": 429, "message": "Provider rejected request",
+                           "headers": {"Authorization": "private-value"}}})
+           + event(None) + event({"status": True, "message": "Authorization: Basic private"})
+           + event({"message": "x" * 800}) + event({"message": "y" * 9000})
+           + b"AF03_EVENT bad\nAF03_EVENT incomplete")
+    result = transport.AttachedResult("EXITED", 1, stderr=raw, process_state="COMPLETED")
+    backend._write_diagnostics(tmp_path, result, "removed")
+    record = (tmp_path / "execution.json").read_text(encoding="utf-8")
+    assert "private-value" not in record and "AF03_EVENT" not in record
+    public = diagnostics.public_diagnostics(diagnostics.read_record(tmp_path / "execution.json"))
+    assert public["provider_errors"][0]["http_status"] == 429
+    assert "http_status" not in public["provider_errors"][2]
+    assert public["provider_errors"][1]["capture"] == "missing"
+    assert public["provider_errors"][3]["capture"] == "truncated"
+    assert all(public["capture"][key] == 1 for key in ("malformed", "oversized", "truncated"))
