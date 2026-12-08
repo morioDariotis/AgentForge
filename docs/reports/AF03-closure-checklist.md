@@ -187,7 +187,7 @@ Locked Windows regression passed with 252 dev+core tests and 46 dev-only tests w
 - [x] Authenticated all four required AF02 PASS receipts for the live generic fixture, whose separate plan remains revision 1.
 - [x] Independently checked the exact candidate changes, protected-file preservation, consumed approval and cleanup records, including absence of the writer marker.
 - [x] Recorded the live deletion limitation, retained controlled deletion evidence, verified the AF07 deferral boundary, and documented the isolated AF04 verifier prerequisite.
-- [ ] Independent milestone acceptance.
+- [x] Independent milestone acceptance by ChatGPT, independent project architect, on 2026-12-08. [Decision and exact bindings](AF03.md#independent-acceptance).
 
 The [final evidence and criterion audit](AF03-final-evidence.md) requests independent acceptance. No inference was rerun.
 
