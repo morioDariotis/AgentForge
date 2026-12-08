@@ -13,7 +13,7 @@ from .experiment_dialog import ExperimentDialog
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
 from .guided_experiment import TASK, ExperimentDecisions, setup_experiment
-from .laboratory import Laboratory, desktop_state, model_connection
+from .laboratory import TIMEOUT, TOKENS, Laboratory, desktop_state, model_connection
 from .local_model_identity import observe_identity
 from .portable import Milestone, Task
 from .project_workspace import (
@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -297,6 +298,16 @@ class Desktop(QMainWindow):
         self.lab_prompt = self._text(lab_layout, editable=True)
         self.lab_prompt.setPlaceholderText("Standalone text for the local model")
         self.lab_prompt.setMaximumHeight(120)
+        limits = QFormLayout()
+        self.lab_tokens = QSpinBox()
+        self.lab_tokens.setRange(1, 4096)
+        self.lab_tokens.setValue(TOKENS)
+        self.lab_timeout = QSpinBox()
+        self.lab_timeout.setRange(1, 300)
+        self.lab_timeout.setValue(TIMEOUT)
+        limits.addRow("Generation token budget", self.lab_tokens)
+        limits.addRow("Timeout (seconds)", self.lab_timeout)
+        lab_layout.addLayout(limits)
         lab_layout.addLayout(self._buttons(
             ("Check local inventory", self.lab_discover), ("Preview local chat", self.lab_preview),
             ("Cancel chat", self.lab_stop),
@@ -304,7 +315,7 @@ class Desktop(QMainWindow):
         lab_layout.addWidget(QLabel("Agent experiments use separate, scoped task execution"))
         lab_layout.addLayout(self._buttons(
             ("Run controlled agent fixture", self.lab_smoke),
-            ("Open task execution", lambda: pages.setCurrentWidget(self.execution_page)),
+            ("New isolated agent experiment", self._home_action),
             ("Experiment history", self.lab_history), ("Copy report", self.lab_copy), ("Export report", self.lab_export),
         ))
         self.lab_result = self._text(lab_layout)
@@ -1333,14 +1344,21 @@ class Desktop(QMainWindow):
     def lab_preview(self):
         model, prompt = self.lab_models.currentText(), self.lab_prompt.toPlainText()
         if model and prompt.strip() and self.lab_cancel is None:
-            self._job(lambda _: self.laboratory.preview(model, prompt), self._lab_approve)
+            tokens, timeout = self.lab_tokens.value(), self.lab_timeout.value()
+            self._job(lambda _: self.laboratory.preview(model, prompt, tokens=tokens, timeout=timeout), self._lab_approve)
 
     def _lab_approve(self, preview):
-        if self.lab_cancel is not None:
+        def exact():
+            return (self.lab_cancel is None and (self.lab_models.currentText(), self.lab_prompt.toPlainText(),
+                     self.lab_tokens.value(), self.lab_timeout.value())
+                    == (preview.identity.model, preview.prompt, preview.tokens, preview.timeout))
+
+        if not exact():
             return
         digest = fingerprint(preview)
         if self._confirm("Authorize exact local chat", f"Send this text to {preview.identity.model} on loopback?\n"
-                         f"\n{preview.prompt}\n\nApproval {digest}"):
+                         f"\n{preview.prompt}\n\nBudget {preview.tokens} tokens, timeout {preview.timeout} s"
+                         f"\nApproval {digest}") and exact():
             self.lab_cancel = Event()
             cancel = self.lab_cancel
             self._job(lambda _: self.laboratory.run(preview, digest, cancel), self._lab_complete,
@@ -1352,6 +1370,7 @@ class Desktop(QMainWindow):
         self._lab_show(report)
         if response:
             self.lab_result.appendPlainText("\n" + response)
+        self.home_latest.setText(f"Latest experiment: {report.get('model', 'Local playground')} · {report['outcome']}")
 
     def _lab_finished(self, reason=None):
         self.lab_cancel = None
@@ -1378,11 +1397,15 @@ class Desktop(QMainWindow):
                     str(usage[field]) if usage.get(field) is not None else "Unknown"
                     for field in ("input", "output")
                 )
+                labels = {"completed": "Completed", "empty": "Empty answer", "truncated": "Answer truncated",
+                          "cancelled": "Cancelled", "provider_failure": "Provider failure"}
+                outcome = labels.get(record["outcome"], record["outcome"].replace("_", " ").capitalize())
                 blocks.append(
-                    f"{record['kind'].replace('_', ' ').capitalize()} · {record['outcome']}\n"
+                    f"{record['kind'].replace('_', ' ').capitalize()} · {outcome}\n"
                     f"Model or provider: {record.get('model') or record.get('provider') or 'Unknown'}\n"
                     f"Duration: {record.get('duration', 'Unknown')} s\n"
                     f"Tokens in / out: {usage_text}\n"
+                    f"Finish reason: {record.get('finish_reason') or 'Unknown'}\n"
                     f"Gates: {', '.join(record.get('gate_outcomes', [])) or 'None'}\n"
                     f"Experiment: {record['id']}"
                     + (f"\n{record['detail']}" if record.get("detail") else "")

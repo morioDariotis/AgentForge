@@ -1,3 +1,4 @@
+import json
 import time
 from hashlib import sha256
 from importlib import import_module
@@ -128,4 +129,44 @@ def test_experiment_wizard_preserves_input_and_approves_exact_setup(application,
               for grant in profile.approvals}
     plan = next(data.decision.reference for _, _, data in service.runtime.events() if data.revision == 2)
     assert len({grant, plan, approved.decision.reference, item.approval.reference}) == 4
+    window.close()
+
+
+@pytest.mark.parametrize(
+    ("content", "finish", "label"),
+    [(None, "stop", "Empty answer"), ("partial result", "length", "Answer truncated"),
+     ("complete result", "stop", "Completed")],
+)
+def test_playground_displays_verified_finish_and_never_persists_content(
+    application, tmp_path, monkeypatch, content, finish, label,
+):
+    lab = import_module("agentforge.laboratory")
+    identity = lab.LocalIdentity(endpoint=lab.ENDPOINT, model="fixture", digest="a" * 64, version="fixture",
+                                 size=1, context_length=4096)
+
+    def relay(endpoint, model, method, path, body, *, timeout, cancel, start, write):
+        assert json.loads(body)["max_tokens"] == 127 and timeout == 14
+        start("application/json")
+        response = {"model": model, "choices": [{"finish_reason": finish,
+                    "message": {"role": "assistant", "content": content, "reasoning": "private reasoning"}}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": None}}
+        write(json.dumps(response).encode())
+
+    monkeypatch.setattr(lab, "relay_chat", relay)
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "desktop")
+    window.laboratory = lab.Laboratory(tmp_path / "history", identify=lambda *_: identity)
+    window.lab_models.addItem("fixture")
+    window.lab_prompt.setPlainText("question to retain only on screen")
+    window.lab_tokens.setValue(127)
+    window.lab_timeout.setValue(14)
+    monkeypatch.setattr(window, "_confirm", lambda *_: True)
+    button(window, "Preview local chat").click()
+    wait(application, lambda: not window.jobs)
+    displayed = window.lab_result.toPlainText()
+    assert label in displayed and f"Finish reason: {finish}" in displayed and "2 / Unknown" in displayed
+    records = window.laboratory.history()
+    assert len(records) == 1
+    assert "private reasoning" not in displayed + repr(records) and "question" not in repr(records)
+    if content:
+        assert content in displayed and content not in repr(records)
     window.close()

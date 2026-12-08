@@ -6,7 +6,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from time import monotonic
+from typing import Annotated
 from uuid import uuid4
+
+from pydantic import Field
 
 from .agent_smoke import fake_smoke
 from .diagnostics import read_record, safe_text
@@ -34,6 +37,8 @@ class ChatPreview(TrustedModel):
     identity: LocalIdentity
     prompt: str
     expires: datetime
+    tokens: Annotated[int, Field(ge=1, le=4096)] = TOKENS
+    timeout: Annotated[int, Field(ge=1, le=300)] = TIMEOUT
 
 
 def model_connection(approved: bool):
@@ -42,7 +47,7 @@ def model_connection(approved: bool):
 
 def _text_chat(preview, cancel):
     body = json.dumps({"model": preview.identity.model, "messages": [{"role": "user", "content": preview.prompt}],
-                       "max_tokens": TOKENS, "stream": False}).encode()
+                       "max_tokens": preview.tokens, "stream": False}).encode()
     data = bytearray()
 
     def handle(kind):
@@ -55,31 +60,39 @@ def _text_chat(preview, cancel):
         data.extend(block)
 
     relay_chat(ENDPOINT, preview.identity.model, "POST", CHAT_PATH, body,
-               timeout=TIMEOUT, cancel=cancel, start=handle, write=append)
+               timeout=preview.timeout, cancel=cancel, start=handle, write=append)
     row = json.loads(data)
     if not isinstance(row, dict) or row.get("model") != preview.identity.model:
         raise RelayError("Playground response model differs from approval")
     choice, = row["choices"]
     message = choice["message"]
-    if message.get("tool_calls") or message.get("role") != "assistant" or not isinstance(message.get("content"), str):
+    content = message.get("content")
+    if message.get("tool_calls") or message.get("role") != "assistant" or (
+        content is not None and not isinstance(content, str)
+    ):
         raise RelayError("The playground accepts assistant text only")
     usage = row.get("usage")
     usage = usage if isinstance(usage, dict) else {}
-    return message["content"], {field: value if type(value := usage.get(key)) is int and value >= 0 else None
-                                for field, key in (("input", "prompt_tokens"), ("output", "completion_tokens"))}
+    finish = choice.get("finish_reason")
+    counts = {field: _usage(usage.get(key)) for field, key in (("input", "prompt_tokens"), ("output", "completion_tokens"))}
+    return content or "", counts, finish if finish in ("stop", "length", "content_filter") else None
+
+
+def _usage(value):
+    return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
 
 
 class Laboratory:
     def __init__(self, directory: Path, *, identify=observe_identity, chat=_text_chat, smoke=fake_smoke):
         self.directory, self.identify, self.chat, self.smoke = directory, identify, chat, smoke
 
-    def preview(self, model: str, prompt: str) -> ChatPreview:
+    def preview(self, model: str, prompt: str, *, tokens=TOKENS, timeout=TIMEOUT) -> ChatPreview:
         if not prompt.strip() or len(prompt.encode()) > PROMPT_BYTES or redact(prompt) != prompt:
             raise GateError("Enter bounded standalone text without credentials")
         identity = self.identify(ENDPOINT, model)
         if (identity.endpoint, identity.model) != (ENDPOINT, model):
             raise GateError("Exact local model inventory is required")
-        return ChatPreview(id=uuid4().hex, identity=identity, prompt=prompt,
+        return ChatPreview(id=uuid4().hex, identity=identity, prompt=prompt, tokens=tokens, timeout=timeout,
                            expires=datetime.now(UTC) + timedelta(minutes=5))
 
     def _record(self, identifier, kind, execute):
@@ -113,13 +126,29 @@ class Laboratory:
             raise GateError("A fresh exact playground approval is required")
 
         def execute():
-            if cancel.is_set() or self.identify(ENDPOINT, preview.identity.model) != preview.identity:
-                raise GateError("Playground cancelled or the approved local model changed")
-            text, usage = self.chat(preview, cancel)
-            if cancel.is_set() or len(text.encode()) > OUTPUT_BYTES:
-                raise GateError("Playground cancelled or response limit exceeded")
-            return {"outcome": "completed", "model": preview.identity.model, "usage": usage,
-                    "approval": approval}, "\n".join(safe_text(line, 2048) or "" for line in text.splitlines())
+            report = {"model": preview.identity.model, "approval": approval, "token_budget": preview.tokens,
+                      "timeout_seconds": preview.timeout}
+            try:
+                if cancel.is_set():
+                    return {**report, "outcome": "cancelled"}, None
+                if self.identify(ENDPOINT, preview.identity.model) != preview.identity:
+                    return {**report, "outcome": "blocked", "detail": "The approved local model changed."}, None
+                text, usage, *finish_reason = self.chat(preview, cancel)
+                if cancel.is_set():
+                    return {**report, "outcome": "cancelled"}, None
+                if len(text.encode()) > OUTPUT_BYTES:
+                    raise RelayError("Playground response exceeds its byte limit")
+                finish = finish_reason[0] if finish_reason else None
+                finish = finish if finish in ("stop", "length", "content_filter") else None
+                outcome = "truncated" if finish == "length" else "completed" if text.strip() else "empty"
+                if finish == "content_filter":
+                    outcome, text = "provider_failure", ""
+                report.update(outcome=outcome, finish_reason=finish,
+                              usage={field: _usage(usage.get(field)) for field in ("input", "output")})
+                return report, redact(text) if text else None
+            except (ValueError, KeyError, TypeError, OSError, RecursionError, AttributeError) as exc:
+                outcome = "cancelled" if cancel.is_set() else "provider_failure"
+                return {**report, "outcome": outcome, "detail": safe_text(str(exc)) or type(exc).__name__}, None
 
         return self._record(preview.id, "playground", execute)
 
