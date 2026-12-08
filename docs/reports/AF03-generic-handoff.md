@@ -17,6 +17,8 @@ The initial supported boundary is a bounded projection of up to 128 exact files 
 
 ## Desktop workflow
 
+The deletion-bearing live fixture is on hold. The effective Qwen tool catalog has no scoped unlink tool. Use the no-inference catalog probe and review the proposed fixture split before continuing with any live execution below. [Capability evidence and scope proposal](AF03-provider-capability.md).
+
 Use the reviewed implementation and the existing locked `.venv-operator`. Rebuild from the previously verified cache to include the new helper. This stage uses offline config verification and makes no inference request.
 
 ```powershell

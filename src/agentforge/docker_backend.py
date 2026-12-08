@@ -86,7 +86,7 @@ class DockerBackend:
 
     def _creation(
         self, run_id: str, image: str, argv: tuple[str, ...], *, interactive=False,
-        volume: str | None = None, readonly=False,
+        volume: str | None = None, readonly=False, probe_workspace=False,
     ) -> tuple[str, ...]:
         if not IMAGE_ID.fullmatch(image):
             raise DockerBoundaryError("Use an explicitly provisioned local image ID")
@@ -100,6 +100,8 @@ class DockerBackend:
             "--cpus", "2", "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "64",
             "--log-driver", "none", "--init",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
+            *(("--tmpfs", "/workspace:rw,noexec,nosuid,nodev,size=8m,uid=65532,gid=65532,mode=0700")
+              if probe_workspace else ()),
             *(("--mount", f"type=volume,source={volume},target=/workspace,volume-nocopy"
                + (",readonly" if readonly else "")) if volume is not None else ()),
             "--workdir", "/tmp", "--entrypoint", argv[0], image, *argv[1:],
@@ -374,11 +376,14 @@ class DockerBackend:
             return False
 
     def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False,
-             synthetic_probe=False, seed=None):
+             synthetic_probe=False, seed=None, probe_workspace=False):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         run_id = owner if owner is not None else uuid.uuid4().hex
-        creation = self._creation(run_id, image, argv, interactive=relay is not None, volume=volume, readonly=readonly)
+        if probe_workspace and (not synthetic_probe or volume is not None):
+            raise DockerBoundaryError("Scratch probe workspace requires synthetic attachment")
+        creation = self._creation(run_id, image, argv, interactive=relay is not None, volume=volume,
+                                  readonly=readonly, probe_workspace=probe_workspace)
         if not self.discover():
             return ProcessResult("ERROR", detail="Docker Linux engine unavailable", process_state="NOT_STARTED")
         if not self._image_allowed(image):
