@@ -15,6 +15,9 @@ portable = import_module("agentforge.portable")
 profiles = import_module("agentforge.agent_profiles")
 runtime = import_module("agentforge.runtime")
 scheduling = import_module("agentforge.scheduler")
+adapter = import_module("agentforge.docker_adapter")
+container = import_module("agentforge.docker_backend")
+bundle = import_module("agentforge.workspace_bundle")
 spec = import_module("agentforge.gate_spec")
 worktree = import_module("agentforge.worktree")
 
@@ -112,6 +115,7 @@ def test_three_task_chain_requires_authenticated_evidence_and_explicit_acceptanc
     failed = service.run(repaired.id)
     assert failed.classification == "candidate_failure"
     assert service.evidence.read(failed.receipts[0]).outcome == "FAIL"
+    service = replace(service, runtime=runtime.RuntimeStore(service.runtime.path))
     service.authorize_task("A", OPERATOR)
     payloads["A"] = ("success", "correct")
     escalated = service.prepare("supervised", start=failed.candidate.sha, repair=OPERATOR)
@@ -247,3 +251,66 @@ def test_restart_reconciles_exact_crash_boundary(scheduler, phase):
     assert not restarted.runtime.view().is_accepted("A")
     restarted.review(prepared.id, ticket=restarted.review(prepared.id), decision=REVIEWER)
     assert restarted.runtime.view().is_accepted("A")
+import base64
+
+
+def test_generic_docker_scheduler_handoff_uses_one_af02_completion(scheduler, monkeypatch, tmp_path):
+    service, _, _ = scheduler
+    image = "sha256:" + "1" * 64
+    endpoint = "http://127.0.0.1:11434"
+    model = adapter.LocalIdentity(endpoint=endpoint, version="fixture", model="selected:9b", digest="a" * 64,
+                                  size=1, context_length=8192)
+    monkeypatch.setattr(adapter, "observe_identity", lambda *args: model)
+
+    class ControlledDocker(container.DockerBackend):
+        def discover(self):
+            return True
+
+        def supports_workspace_bundle(self, selected):
+            return selected == image
+
+        def toolchain(self, selected):
+            assert selected == image
+            return "2.4.3", "b" * 64
+
+        def run_workspace(self, run_id, selected, argv, *, identity, timeout, limit, cancel, persist, seed, progress):
+            assert selected == image and identity == model and not cancel.is_set()
+            assert (self.state / (run_id + ".consumed")).is_file()
+            material = json.loads(seed)
+            assert list(bundle.decode(json.dumps(material["files"]).encode())) == ["A.txt"]
+            assert material["writes"] == ["A.txt"]
+            assert "A.txt" in material["prompt"] and argv[1].endswith("generic_workspace.py")
+            progress(1, 1)
+            event = base64.b64encode(b'{"type":"step_finish","part":{}}')
+            observation = engine.ProcessResult("EXITED", 0, stderr=b"AF03_EVENT " + event, process_state="COMPLETED")
+            result = persist(observation, bundle.encode({"A.txt": b"correct"}))
+            return {"evidence": result, "resources_removed": True}
+
+    state = tmp_path / "docker"
+    state.mkdir()
+    grants = (agents.CapabilityGrant(capability="repository_read", scope="A.txt"),
+              agents.CapabilityGrant(capability="repository_write", scope="A.txt"),
+              agents.CapabilityGrant(capability="shell_network", scope=endpoint))
+    profile = profiles.ProfileEntry(
+        provider="opencode", model="ollama/selected:9b", timeout_seconds=2, context_bytes=4096,
+        requested=grants, approvals=tuple(agents.CapabilityApproval(grant=grant, decision_ref="fixture") for grant in grants),
+    )
+    schedule = service.schedule.model_copy(update={
+        "coding_image": image, "profiles": profiles.Profiles(
+            profiles={"local_fast": profile}, chains={"local": profiles.Chain(profiles=("local_fast",))},
+        ),
+    })
+    service = replace(service, schedule=schedule, coding=ControlledDocker(tmp_path / "docker.exe", state))
+    service.authorize_task("A", OPERATOR)
+    preview = service.prepare("step")
+    events = []
+    with pytest.raises(spec.GateError, match="exact Docker preview"):
+        service.run(preview.id, digest="0" * 64)
+    assert not list(state.glob("*.consumed"))
+    result = service.run(preview.id, digest=spec.fingerprint(preview.approval), emit=events.append)
+    assert result.classification == "verification_passed" and result.paths == ("A.txt",)
+    assert service.evidence.read(result.receipts[0]).context.candidate == result.candidate
+    assert any(event.kind == "progress" for event in events)
+    assert not service.runtime.view().is_accepted("A")
+    kinds = [kind for _, kind, _ in service.runtime.events()]
+    assert kinds.count("finish") == kinds.count("record_gate") == 1

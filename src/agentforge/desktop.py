@@ -107,7 +107,7 @@ class Desktop(QMainWindow):
         profile_layout = self._tab(pages, "Profiles")
         profile_layout.addLayout(self._buttons(
             ("Load configuration", self.load_profiles), ("Save configuration", self.save_profiles),
-            ("Discover approved local models", self.discover),
+            ("Discover approved local models", self.discover), ("Preflight selected task", self.preflight),
         ))
         self.profile_editor = self._text(profile_layout, editable=True)
         self.profile_status = self._text(profile_layout)
@@ -134,7 +134,8 @@ class Desktop(QMainWindow):
         self.events = self._text(execution_layout)
         self.events.document().setMaximumBlockCount(200)
         execution_layout.addLayout(self._buttons(
-            ("Read evidence", self.show_evidence), ("Resume verification", self.reverify),
+            ("Read evidence", self.show_evidence), ("Attempt history", self.show_history),
+            ("Resume verification", self.reverify),
             ("Record independent acceptance", self.accept),
         ))
         self.timer = QTimer(self)
@@ -355,6 +356,13 @@ class Desktop(QMainWindow):
 
         self._service_job(discover_local, lambda result: self._show(self.profile_status, result))
 
+    def preflight(self):
+        item = self.tasks.item(self.tasks.currentRow(), 0)
+        if item:
+            task = item.text()
+            self._service_job(lambda service, _: service.preflight(task),
+                              lambda result: self._show(self.profile_status, result))
+
     def prepare(self):
         mode = self.mode.currentData()
         if mode == "dry":
@@ -452,6 +460,10 @@ class Desktop(QMainWindow):
         if record:
             self._service_job(lambda service, _: [service.evidence.read(receipt) for receipt in record.receipts],
                               lambda results: self._show(self.execution_details, results))
+
+    def show_history(self):
+        self._service_job(lambda service, _: service.dry_run()["history"],
+                          lambda result: self._show(self.execution_details, result))
 
     def closeEvent(self, event):
         if self.started is not None:

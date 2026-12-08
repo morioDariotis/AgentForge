@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Event
 
 from .docker_backend import DockerBackend
 from .gate_engine import GateContext, Observation, ProcessResult, redact
@@ -15,6 +16,7 @@ from .gate_spec import (
     fingerprint,
     inside,
 )
+from .prompt_builder import _sensitive
 from .repository import _directory, _entry
 from .worktree import OwnedWorktree, Worktrees
 
@@ -55,7 +57,10 @@ for folder, dirs, names in os.walk(".", followlinks=False):
         actual[path.as_posix()] = hashlib.sha256(data).hexdigest()
 if actual != manifest:
     raise SystemExit("Verifier inputs differ from the approved Git projection")
-os.environ.update(HOME="/tmp", XDG_CACHE_HOME="/tmp", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+os.environ.clear()
+os.environ.update(
+    HOME="/tmp", XDG_CACHE_HOME="/tmp", PATH="/usr/local/bin:/usr/bin:/bin", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+)
 print("AF04_VERIFIER_READY", file=sys.stderr, flush=True)
 if tool == "pytest":
     import pytest
@@ -79,6 +84,20 @@ class DockerVerifier:
     def run(self, argv, cwd, timeout, limit, cancel) -> ProcessResult:
         return ProcessResult("ERROR", detail="Verifier refuses unrestricted host commands", process_state="NOT_STARTED")
 
+    @staticmethod
+    def tools_available(backend: DockerBackend, invocation: IsolatedInvocation) -> bool:
+        command = (
+            "import importlib.metadata, platform, sys; "
+            "print(platform.python_version()); print(importlib.metadata.version(sys.argv[1]))"
+        )
+        result = backend.run_offline(
+            invocation.image, ("/usr/local/bin/python", "-IB", "-c", command, invocation.tool), 10, 1024, Event(),
+        )
+        return (
+            (result.status, result.exit_code, result.process_state) == ("EXITED", 0, "COMPLETED")
+            and result.stdout.splitlines() == [invocation.python.encode(), invocation.tool_version.encode()]
+        )
+
     def check(self, invocation: IsolatedInvocation) -> Path:
         control = _directory(self.backend.state)
         if any(control.is_relative_to(Path(path)) for path in (self.owned.repository, self.owned.root)):
@@ -97,8 +116,11 @@ class DockerVerifier:
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         control = self.check(invocation)
-        if context.verification_id is None or observation.candidate != context.candidate:
+        if (context.verification_id is None or context.approval_digest is None
+                or observation.candidate != context.candidate):
             raise GateError("Verifier requires a current AF02 verification intent")
+        if any(_sensitive(path) for path in invocation.inputs):
+            raise GateError("Sensitive paths cannot enter the verifier projection")
         files = self.worktrees.verifier_input(
             self.owned, context.candidate, invocation.inputs, invocation.trusted_tests,
         )

@@ -1,0 +1,20 @@
+"""Proposed independent AF05 pilot test. Review and approve it with the baseline."""
+
+import subprocess
+import sys
+
+
+def test_status_format_from_candidate():
+    code = (
+        "import runpy; "
+        "format_status = runpy.run_path('/workspace/src/agentforge/pilot_format.py')['format_status']; "
+        "print(format_status(2, 5)); "
+        "print(format_status(0, 0)); "
+        "print(format_status(5, 5))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-IB", "-c", code], capture_output=True, timeout=5, check=False,
+    )
+    assert result.returncode == 0
+    assert result.stderr == b""
+    assert result.stdout == b"2/5 complete\n0/0 complete\n5/5 complete\n"

@@ -1,0 +1,5 @@
+"""Reserved source file for the separately approved AF05 pilot."""
+
+
+def format_status(completed: int, total: int) -> str:
+    raise NotImplementedError

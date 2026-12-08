@@ -29,6 +29,7 @@ from .gate_spec import (
     relative_path,
 )
 from .isolated_verifier import DockerVerifier
+from .local_model_identity import observe_identity
 from .ollama_relay import RelayError
 from .prompt_builder import PromptBinding, build_prompt, read_excerpt
 from .readiness import progress, task_eligibility
@@ -209,13 +210,55 @@ class Scheduler:
         entries = [task_eligibility(view, task, accepted) for task in tasks]
         ready = [entry.task_id for entry in entries if entry.eligible and entry.state == "READY"]
         paused = _entry(journal / "paused", directory=False, missing=True) is not None if active else False
+        history = self._history(journal, active.task, view.plan.revision)[-20:] if active else ()
         return {
             "project": view.project_id, "revision": view.plan.revision, "baseline": view.baseline_sha,
             "next": ready[0] if ready and not paused and (active is None or active.stage == "stopped") else None,
             "tasks": entries, "milestones": progress(view), "current": active,
             "profiles": self.schedule.profiles.chains[self.schedule.chain].profiles,
             "paused": paused,
+            "history": tuple({
+                "run": item.id, "profile": item.request.profile.id if item.request else None,
+                "classification": item.classification, "candidate": item.candidate, "receipts": item.receipts,
+            } for item in history),
         }
+
+    def preflight(self, task: str) -> dict:
+        view = self.runtime.view()
+        root = self._root(view)
+        approval = self._approval(view, task)
+        journal = root / ".git" / "agentforge-scheduler"
+        history = self._history(journal, task, view.plan.revision) if _entry(journal, directory=True, missing=True) else ()
+        profile = self._profile(history)
+        result = {"task": task, "eligibility": task_eligibility(view, view.task(task)), "profile": profile}
+        if profile is None:
+            return {**result, "status": "exhausted"}
+        if profile.provider == "fake":
+            return {**result, "status": preflight(profile).status if self.fixture_adapter else "unsupported"}
+        if (profile.provider != "opencode" or profile.role != "worker" or not profile.model
+                or not profile.model.startswith("ollama/")):
+            return {**result, "status": "unsupported"}
+        requested = {(grant.capability, grant.scope) for grant in profile.requested}
+        granted = {(approval.grant.capability, approval.grant.scope) for approval in profile.approvals}
+        endpoints = [scope for kind, scope in requested if kind == "shell_network"]
+        allowed = {"repository_read", "repository_write", "shell_network"}
+        if (requested != granted or len(endpoints) != 1 or any(kind not in allowed for kind, _ in requested)
+                or not any(kind == "repository_write" for kind, _ in requested)):
+            return {**result, "status": "missing_capability"}
+        try:
+            if (self.coding is None or self.schedule.coding_image is None or not self.coding.discover()
+                    or not self.coding.supports_workspace_bundle(self.schedule.coding_image)):
+                return {**result, "status": "unavailable", "reason": "Provision the pinned local Docker coding image."}
+            invocations = [gate.invocation for gate in approval.gates if isinstance(gate, CommandGate)]
+            if invocations and (self.verifying is None or not self.verifying.discover()
+                                or not all(DockerVerifier.tools_available(self.verifying, item) for item in invocations)):
+                return {**result, "status": "unavailable", "reason": "Provision the pinned offline verifier toolchain."}
+            version, toolchain = self.coding.toolchain(self.schedule.coding_image)
+            identity = observe_identity(endpoints[0], profile.model.removeprefix("ollama/"))
+        except (DockerBoundaryError, RelayError, OSError, GateError) as exc:
+            return {**result, "status": "unavailable", "reason": redact(str(exc))[:512]}
+        return {**result, "status": "preview_required", "opencode": version, "toolchain": toolchain,
+                "model": identity, "verifier_images": sorted({item.image for item in invocations})}
 
     def _service(self, owned: OwnedWorktree) -> AcceptanceService:
         executor = DockerVerifier(self.verifying, self.worktrees, owned) if self.verifying else FileOnlyVerifier()

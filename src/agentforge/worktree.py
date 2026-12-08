@@ -475,7 +475,9 @@ class Worktrees:
         for name in inputs:
             if name not in entries:
                 raise GateError("Approved verifier input is missing from the exact candidate")
-            _, object_id = entries[name]
+            mode, object_id = entries[name]
+            if mode != b"100644":
+                raise GateError("Verifier projection requires a non-executable Git blob")
             blob = object_id.decode("ascii")
             size = int(self._git(root, "cat-file", "-s", blob).stdout)
             total += size

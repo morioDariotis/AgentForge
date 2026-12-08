@@ -223,6 +223,10 @@ class DockerAdapter:
             raise UnsupportedOperation("Scoped file deletion has not been verified for this provider")
         if not self.backend.discover() or not self.backend.supports_workspace_bundle(image):
             raise DockerBoundaryError("Provisioned generic Docker image or Linux engine is unavailable")
+        verifier = self.service.engine.executor
+        for gate in self.gates.gates:
+            if isinstance(gate, CommandGate) and not verifier.tools_available(verifier.backend, gate.invocation):
+                raise DockerBoundaryError("Pinned offline verifier toolchain is missing or could not be verified")
         version, toolchain = self.backend.toolchain(image)
         identity = observe_identity(endpoint, request.profile.model.removeprefix("ollama/"))
         eligibility = preflight(

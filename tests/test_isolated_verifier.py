@@ -182,6 +182,27 @@ def test_desktop_verifier_fixture(tmp_path, tool, value, expected):
     assert json.loads((state / signed.execution_id / "lifecycle.json").read_text())["state"] == "REMOVED"
 
 
+@pytest.mark.parametrize(("status", "code", "state", "versions", "available"), [
+    ("EXITED", 0, "COMPLETED", b"3.12.16\n9.2.0\n", True),
+    ("EXITED", 0, "COMPLETED", b"3.12.13\n9.2.0\n", False),
+    ("EXITED", 1, "COMPLETED", b"3.12.16\n", False),
+    ("EXITED", 0, "UNCERTAIN", b"3.12.16\n9.2.0\n", False),
+])
+def test_offline_toolchain_preflight_uses_observed_versions(status, code, state, versions, available):
+    class Probe:
+        def run_offline(self, image, argv, timeout, limit, cancel):
+            assert image == "sha256:" + "1" * 64
+            assert argv[:3] == ("/usr/local/bin/python", "-IB", "-c") and argv[-1] == "pytest"
+            assert timeout == 10 and limit == 1024 and not cancel.is_set()
+            return engine.ProcessResult(status, code, versions, process_state=state)
+
+    invocation = spec.IsolatedInvocation(
+        image="sha256:" + "1" * 64, docker_digest="2" * 64, python="3.12.16", tool="pytest", tool_version="9.2.0",
+        inputs=("tests/test_value.py",), targets=("tests/test_value.py",), trusted_tests=("tests/test_value.py",),
+    )
+    assert verifier.DockerVerifier.tools_available(Probe(), invocation) is available
+
+
 @pytest.mark.skipif(not os.environ.get("AF04_BOUNDARY_IMAGE"), reason="requires a trusted local Python image")
 def test_desktop_verifier_boundary(tmp_path):
     exe = Path(shutil.which("docker")).resolve(strict=True)
