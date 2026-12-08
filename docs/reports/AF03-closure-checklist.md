@@ -181,6 +181,16 @@ The correction is host-only. Reuse image `sha256:3b7c1d4f940b9898753bc3677bc08a4
 
 Locked Windows regression passed with 252 dev+core tests and 46 dev-only tests with 19 skipped. Ruff and Git whitespace checks passed.
 
+## Final generic preservation evidence
+
+- [x] Verified the approved local-first portable plan revision 2 and preserved the original revision bindings.
+- [x] Authenticated all four required AF02 PASS receipts for the live generic fixture, whose separate plan remains revision 1.
+- [x] Independently checked the exact candidate changes, protected-file preservation, consumed approval and cleanup records, including absence of the writer marker.
+- [x] Recorded the live deletion limitation, retained controlled deletion evidence, verified the AF07 deferral boundary, and documented the isolated AF04 verifier prerequisite.
+- [ ] Independent milestone acceptance.
+
+The [final evidence and criterion audit](AF03-final-evidence.md) requests independent acceptance. No inference was rerun.
+
 ## Successful local fixture
 
 The desktop operator completed the first real end-to-end local smoke on implementation `a514de29811ae9999be07da66b54d60031f818c2`. Run `0378cac5b2b34dea84b91e4246e1cab5` produced three completed Ollama exchanges with HTTP 200, a candidate containing the exact expected bytes, an authenticated AF02 PASS receipt and removed workspace resources. No inference was rerun for the audit.
