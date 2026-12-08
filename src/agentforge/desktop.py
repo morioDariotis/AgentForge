@@ -446,6 +446,7 @@ class Desktop(QMainWindow):
             ("docker", "External Docker executable path", ""),
             ("coding", "Approved coding image ID", ""),
             ("models", "Installed model names in chain order", self.lab_models.currentText()),
+            ("reads", "Additional exact approved read paths", ""),
             ("file", "File gate target", "note.txt"), ("hash", "Expected SHA-256 for file gate", ""),
             ("verifier", "Approved verifier image ID for command gates", ""),
             ("python", "Verifier Python version", "3.12.16"),
@@ -455,7 +456,9 @@ class Desktop(QMainWindow):
         ))
         if not values:
             return
-        name, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
+        name = self.configuration.text()
+        if not name:
+            name, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
         if name:
             def preview(_):
                 view = ProjectRuntime(root).view()

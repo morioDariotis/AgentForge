@@ -112,7 +112,7 @@ def recover(scheduler, run_id: str, decision: Review, *, upstream_stopped: bool 
         if not attempt or attempt.id != run_id or attempt.stage == "stopped":
             raise GateError("No matching interrupted scheduler attempt")
         view = scheduler.runtime.view()
-        if attempt.revision != view.plan.revision or attempt.policy_digest != scheduler._binding():
+        if attempt.revision != view.plan.revision or attempt.policy_digest != scheduler._binding(attempt.task):
             raise GateError("Current plan or gate policy differs from the reconciliation binding")
         state = view.tasks[attempt.task]
         request = attempt.request
@@ -165,7 +165,7 @@ def reverify(scheduler, run_id: str, decision: Review):
     with scheduler._lease() as journal:
         attempt = scheduler._read(journal / "current.json")
         if (not attempt or attempt.id != run_id or attempt.stage != "stopped" or attempt.request is None
-                or attempt.policy_digest != scheduler._binding() or attempt.classification not in (
+                or attempt.policy_digest != scheduler._binding(attempt.task) or attempt.classification not in (
                     "verification_pending", "infrastructure", "timeout", "cancelled",
                 )):
             raise GateError("No exact stopped verification is eligible to resume")

@@ -62,6 +62,7 @@ class Schedule(TrustedModel):
     priorities: dict[str, int] = Field(default_factory=dict)
     excerpts: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     coding_image: str | None = None
+    task_profiles: dict[str, Profiles] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class RunRecord(TrustedModel):
@@ -166,15 +167,24 @@ class Scheduler:
                     records.append(record)
         return tuple(sorted(records, key=lambda record: record.request.attempt_version if record.request else 0))
 
-    def _binding(self) -> str:
+    def _binding(self, task: str | None = None) -> str:
         backends = [(str(item.executable), str(item.state)) if item else None for item in (self.coding, self.verifying)]
-        material = [fingerprint(self.schedule), str(self.runtime.path.absolute()), str(self.worktrees.directory),
+        schedule = self.schedule
+        if task in schedule.task_profiles:
+            schedule = schedule.model_copy(update={
+                "profiles": schedule.task_profiles[task], "task_profiles": {},
+                "gates": {task: schedule.gates[task]}, "priorities": {task: schedule.priorities.get(task, 0)},
+                "excerpts": {task: schedule.excerpts.get(task, ())},
+            })
+        material = [fingerprint(schedule), str(self.runtime.path.absolute()), str(self.worktrees.directory),
                     str(self.evidence.directory), backends]
         return hashlib.sha256(json.dumps(material, separators=(",", ":")).encode()).hexdigest()
 
     def _approval(self, view: View, task_id: str) -> GateApproval:
         approval = self.schedule.gates.get(task_id)
         task = view.task(task_id)
+        if self.schedule.task_profiles and task_id not in self.schedule.task_profiles:
+            raise GateError("This task requires its own approved worker profiles")
         if (approval is None or (approval.project_id, approval.revision, approval.baseline_sha, approval.subject,
                                  approval.identifier, approval.scope) !=
                 (view.project_id, view.plan.revision, view.baseline_sha, "task", task_id, tuple(task.scope))
@@ -192,14 +202,14 @@ class Scheduler:
                 raise GateError("Scheduler command gates require a separately approved isolated verifier")
         return approval
 
-    def _profile(self, history: tuple[RunRecord, ...]) -> AgentProfile | None:
+    def _profile(self, history: tuple[RunRecord, ...], task: str | None = None) -> AgentProfile | None:
         failures = tuple(
             AttemptObservation(profile_id=record.request.profile.id, outcome="IMPLEMENTATION_FAILURE")
             for record in history if record.request and record.classification in (
                 "implementation_failure", "candidate_failure",
             )
         )
-        return select_profile(self.schedule.profiles, self.schedule.chain, failures)
+        return select_profile(self.schedule.task_profiles.get(task, self.schedule.profiles), self.schedule.chain, failures)
 
     def dry_run(self) -> dict:
         view = self.runtime.view()
@@ -304,7 +314,7 @@ class Scheduler:
         approval = self._approval(view, task)
         journal = root / ".git" / "agentforge-scheduler"
         history = self._history(journal, task, view.plan.revision) if _entry(journal, directory=True, missing=True) else ()
-        profile = self._profile(history)
+        profile = self._profile(history, task)
         result = {"task": task, "eligibility": task_eligibility(view, view.task(task)), "profile": profile}
         if profile is None:
             return {**result, "status": "exhausted"}
@@ -359,7 +369,7 @@ class Scheduler:
                 self.runtime.approve(task, decision, expected=view.version)
                 view = self.runtime.view()
             if not task_eligibility(view, view.task(task)).eligible or self._profile(
-                self._history(journal, task, view.plan.revision)
+                self._history(journal, task, view.plan.revision), task
             ) is None:
                 raise GateError("Task is blocked by its state, dependencies or exhausted local profiles")
             if view.tasks[task].state != "READY":
@@ -391,7 +401,7 @@ class Scheduler:
                 raise GateError("Requested task is not first in the approved READY order")
             approval = self._approval(view, chosen.id)
             history = self._history(journal, chosen.id, view.plan.revision)
-            profile = self._profile(history)
+            profile = self._profile(history, chosen.id)
             if profile is None:
                 raise GateError("Local attempt budget exhausted; independent human review required")
             if profile.role != "worker" or profile.provider not in ("fake", "opencode"):
@@ -429,7 +439,7 @@ class Scheduler:
                 self.runtime.ready(chosen.id, expected=view.version)
                 view = self.runtime.view()
             record = self._save(journal, RunRecord(id=uuid4().hex, task=chosen.id, mode=mode,
-                                                   revision=view.plan.revision, policy_digest=self._binding(),
+                                                   revision=view.plan.revision, policy_digest=self._binding(chosen.id),
                                                    decision=repair))
             owned = self.worktrees.create(Path(view.repository), view.baseline_sha, start=start,
                                           branch="af-candidate/" + record.id)
@@ -507,7 +517,7 @@ class Scheduler:
             view = self.runtime.view()
             state = view.tasks[record.task]
             approval = self._approval(view, record.task)
-            if (request is None or record.prompt is None or record.policy_digest != self._binding()
+            if (request is None or record.prompt is None or record.policy_digest != self._binding(record.task)
                     or view.version != request.attempt_version or state.state != "RUNNING"
                     or state.attempt is None or state.attempt.id != record.id
                     or state.execution is None or state.execution.dependencies != dict(request.dependencies)
@@ -597,7 +607,7 @@ class Scheduler:
                                 receipts=receipts, failures=failure_receipts, candidate=candidate, paths=paths)
         if category in ("implementation_failure", "candidate_failure"):
             history = self._history(journal, record.task, record.revision)
-            if self._profile(history) is None:
+            if self._profile(history, record.task) is None:
                 self.runtime.pause(record.task, BlockingReason(kind="EXTERNAL", detail="Local attempts exhausted"),
                                    expected=self.runtime.view().version)
         return finished
@@ -610,7 +620,7 @@ class Scheduler:
             active = self._read(journal / "current.json")
             if (not record or record.stage != "stopped" or record.classification != "verification_passed"
                     or not active or active.stage != "stopped" or record.request is None
-                    or record.policy_digest != self._binding()):
+                    or record.policy_digest != self._binding(record.task)):
                 raise GateError("Run has no independently verifiable current review ticket")
             view = self.runtime.view()
             state = view.tasks[record.task]
@@ -676,7 +686,7 @@ class Scheduler:
             view = self.runtime.view()
             state = view.tasks[record.task]
             candidate = record.candidate or (record.request.candidate if record.request else None)
-            if (candidate is None or candidate.sha != snapshot or record.policy_digest != self._binding()
+            if (candidate is None or candidate.sha != snapshot or record.policy_digest != self._binding(record.task)
                     or record.revision != view.plan.revision or view.verification is not None
                     or state.execution is None or record.request is None
                     or state.execution.dependencies != dict(record.request.dependencies)
@@ -693,7 +703,7 @@ class Scheduler:
             self.worktrees.observe(record.request.owned, candidate, record.request.scope, protected=approval.protected,
                                    prerequisites=tuple(dep.candidate.sha for _, dep in record.request.dependencies))
             if state.state in ("BLOCKED", "CANCELLED", "INTERRUPTED"):
-                if self._profile(self._history(journal, record.task, record.revision)) is None:
+                if self._profile(self._history(journal, record.task, record.revision), record.task) is None:
                     raise GateError("Local attempts exhausted; independent human review required")
                 self.runtime.resume(record.task, decision, expected=view.version)
             marker = journal / "paused"

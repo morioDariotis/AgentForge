@@ -24,7 +24,7 @@ from .portable import GateSpec, Milestone, PortablePlan, Task
 from .repository import _directory, _entry, initialize_repository, inspect_repository
 from .runtime import gate_digest
 from .scheduler import Schedule
-from .scheduler_cli import SchedulerFiles
+from .scheduler_cli import SchedulerFiles, load_scheduler
 from .worktree import Change, Worktrees
 
 
@@ -116,8 +116,6 @@ def configure(project, task_id, values, decision, destination: Path, *, expected
     folder = _directory(destination.parent)
     if folder.is_relative_to(project.root) or project.root.is_relative_to(folder):
         raise GateError("Use a separate control directory outside the selected repository")
-    if destination.exists():
-        raise GateError("Choose a new scheduler configuration file")
     executable = Path(values["docker"]).resolve(strict=True)
     _directory(executable.parent)
     _entry(executable, directory=False)
@@ -165,6 +163,10 @@ def configure(project, task_id, values, decision, destination: Path, *, expected
         policy=ExecutionPolicy(commands=tuple(invocations), max_timeout=30, max_output=16_384),
     )
     existing = {path for path in paths if (project.root / path).is_file()}
+    existing.update(part.strip() for part in values.get("reads", "").split(",") if part.strip())
+    for path in existing:
+        relative_path(path)
+    Worktrees._scope(tuple(Change("M", path) for path in existing), None, protected)
     requested = (
         *(CapabilityGrant(capability="repository_read", scope=path) for path in sorted(existing)),
         *(CapabilityGrant(capability="repository_write", scope=path) for path in paths),
@@ -180,11 +182,39 @@ def configure(project, task_id, values, decision, destination: Path, *, expected
                                                  for grant in requested),
         ) for index, model in enumerate(chain, 1)
     }
+    if destination.exists():
+        service = load_scheduler(project.root, destination)
+        with service._lease() as journal:
+            if project.view().version != view.version:
+                raise GateError("Runtime changed during configuration review")
+            active = service._read(journal / "current.json")
+            if (view.verification is not None or any(
+                row.state in ("RUNNING", "VERIFYING", "REVIEW_REQUIRED") for row in view.tasks.values()
+            ) or active and active.stage != "stopped"):
+                raise GateError("Settle the active attempt and independent review before editing configuration")
+            current = SchedulerFiles.model_validate_json(destination.read_bytes())
+            if (Path(current.workspace) != service.evidence.directory.parent or
+                    current.docker != str(executable) or current.schedule.coding_image != values["coding"] or
+                    any(g.project_id != view.project_id or g.baseline_sha != view.baseline_sha
+                        for g in current.schedule.gates.values())):
+                raise GateError("Use the existing project workspace, Docker executable and coding image")
+            schedule = current.schedule
+            scoped = Profiles(profiles=profiles, chains={schedule.chain: Chain(profiles=tuple(profiles))})
+            previous_profiles = schedule.task_profiles
+            if not previous_profiles and len(schedule.gates) == 1:
+                previous_profiles = {next(iter(schedule.gates)): schedule.profiles}
+            saved = schedule.model_copy(update={
+                "gates": {**schedule.gates, task_id: approval},
+                "task_profiles": {**previous_profiles, task_id: scoped},
+            })
+            DockerBackend._store(destination, current.model_copy(update={"schedule": saved}).model_dump(mode="json"))
+        return destination
     workspace = folder / ("control-" + uuid4().hex[:12])
+    scoped = Profiles(profiles=profiles, chains={"local": Chain(profiles=tuple(profiles))})
     files = SchedulerFiles(
         workspace=str(workspace), docker=str(executable),
         schedule=Schedule(coding_image=values["coding"], gates={task_id: approval}, chain="local",
-                          profiles=Profiles(profiles=profiles, chains={"local": Chain(profiles=tuple(profiles))})),
+            profiles=scoped, task_profiles={task_id: scoped}),
     )
     workspace.mkdir(mode=0o700)
     for label in ("worktrees", "evidence", "coding", "verifying"):
