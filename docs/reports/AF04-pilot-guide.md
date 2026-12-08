@@ -18,6 +18,8 @@ During decomposition, review the [source stub](../../examples/af04/pilot_format_
 
 Set `$RunnerCheckout` and `$ApprovedRunnerSHA` to an independently approved runner checkout and its full SHA. Keep this checkout separate from the target and use its installed, pinned executable throughout. Supply an approved wheelhouse containing the portable wheels and the locked Linux amd64 Ruff wheel. The managed Windows cache contained the Windows Ruff wheel; it did not supply the Linux toolchain fixture. The build verifies the wheel hashes from `uv.lock` with no package index and verifies the local base before provisioning.
 
+The exact wheelhouse contents for this platform are `iniconfig-2.3.1-py3-none-any.whl`, `packaging-26.4-py3-none-any.whl`, `pluggy-1.7.0-py3-none-any.whl`, `pygments-2.21.0-py3-none-any.whl`, `pytest-9.2.0-py3-none-any.whl`, and `ruff-0.17.6-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl`. Their source URLs and SHA-256 digests are recorded in the unchanged [dependency lock](../../uv.lock).
+
 ```powershell
 Set-Location -LiteralPath $RunnerCheckout
 if ((git rev-parse HEAD).Trim() -ne $ApprovedRunnerSHA -or (git status --porcelain)) {
