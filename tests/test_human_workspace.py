@@ -1,0 +1,90 @@
+import time
+from importlib import import_module
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("pydantic")
+settings = import_module("agentforge.workspace_settings")
+pytest.importorskip("PySide6")
+desktop = import_module("agentforge.desktop")
+widgets = import_module("PySide6.QtWidgets")
+
+
+@pytest.fixture(scope="module")
+def application():
+    return widgets.QApplication.instance() or widgets.QApplication(["Workspace tests", "-platform", "offscreen"])
+
+
+def wait(application, condition):
+    deadline = time.monotonic() + 30
+    while not condition() and time.monotonic() < deadline:
+        application.processEvents()
+        time.sleep(0.01)
+    assert condition()
+
+
+@pytest.fixture
+def environment(tmp_path, monkeypatch):
+    binary = tmp_path / "docker.exe"
+    binary.write_bytes(b"fixture")
+    tool = settings.Tool.inspect(str(binary))
+    monkeypatch.setattr(settings, "_discover_tool", lambda _: tool)
+    image = settings.CodingImage(id="sha256:" + "1" * 64, description="Fixture image",
+                                 opencode="2.4.3", binary_digest="2" * 64)
+    return settings.Environment(git=tool, docker=tool, ollama_version="0.40.18", models=("fixture:9b",), coding=(image,))
+
+
+def button(window, name):
+    return next(widget for widget in window.findChildren(widgets.QPushButton) if widget.text() == name)
+
+
+def test_setup_reviews_and_restores_settings(application, tmp_path, monkeypatch, environment):
+    state = tmp_path / "desktop"
+    state.mkdir()
+    window = desktop.Desktop(tmp_path, None, local_state=state, environment_discovery=lambda _: environment)
+    window.operator.setText("Fixture operator")
+    button(window, "Review and save settings").click()
+    assert "inventory" in window.environment_status.toPlainText()
+    assert window.operator.text() == "Fixture operator"
+    button(window, "Check installed tools and local inventory").click()
+    wait(application, lambda: window.environment is environment)
+    window.projects_directory.setText("relative")
+    button(window, "Review and save settings").click()
+    assert "absolute" in window.environment_status.toPlainText()
+    assert window.projects_directory.text() == "relative"
+    window.projects_directory.setText(str(tmp_path / "Experiments"))
+    confirmations = []
+    monkeypatch.setattr(window, "_confirm", lambda title, detail: confirmations.append((title, detail)) or True)
+    button(window, "Review and save settings").click()
+    wait(application, lambda: window.settings is not None)
+    assert len(confirmations) == 1 and environment.coding[0].id in confirmations[0][1]
+    saved = window.settings
+    assert Path(saved.settings.controls).is_dir() and Path(saved.settings.projects).is_dir()
+    assert saved.settings.decision("plan") != saved.settings.decision("plan")
+    window.close()
+    reopened = desktop.Desktop(tmp_path, None, local_state=state)
+    assert reopened.settings == saved
+    assert reopened.operator.text() == "Fixture operator" and reopened.default_chain.text() == "fixture:9b"
+    reopened.close()
+
+
+def test_setup_changed_digest_and_unsupported_image(application, tmp_path, monkeypatch, environment):
+    state = tmp_path / "desktop"
+    state.mkdir()
+    window = desktop.Desktop(tmp_path, None, local_state=state, environment_discovery=lambda _: environment)
+    window.operator.setText("Fixture operator")
+    window._show_environment(environment.model_copy(update={"coding": ()}))
+    window.save_environment()
+    assert "supported coding image" in window.environment_status.toPlainText()
+    window._show_environment(environment)
+
+    def change_identity(*_):
+        window.operator.setText("Different operator")
+        return True
+
+    monkeypatch.setattr(window, "_confirm", change_identity)
+    window.save_environment()
+    assert "changed while reviewing" in window.environment_status.toPlainText()
+    assert not window.settings_store.path.exists()
+    window.close()

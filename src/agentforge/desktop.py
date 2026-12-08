@@ -9,7 +9,7 @@ from .agent_profiles import Profiles
 from .application import ProjectRuntime
 from .docker_backend import DockerBackend
 from .gate_engine import redact
-from .gate_spec import fingerprint
+from .gate_spec import GateError, fingerprint
 from .laboratory import Laboratory, desktop_state, model_connection
 from .local_model_identity import observe_identity
 from .portable import Milestone, Task
@@ -23,6 +23,7 @@ from .project_workspace import (
 from .repository import initialize_repository, inspect_repository
 from .runtime import Review
 from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
+from .workspace_settings import DesktopSettings, SettingsStore, discover_environment
 
 # Load the core models before Qt installs its import hooks.
 # isort: split
@@ -82,7 +83,7 @@ class Job(QRunnable):
 
 class Desktop(QMainWindow):
     def __init__(self, repository: Path, configuration: Path | None, scheduler_loader=load_scheduler, *,
-                 local_state=None):
+                 local_state=None, environment_discovery=discover_environment):
         super().__init__()
         self.setWindowTitle("AgentForge")
         self.resize(1100, 750)
@@ -103,6 +104,10 @@ class Desktop(QMainWindow):
         self.local_state = local_state if local_state is not None else desktop_state()
         self.laboratory = Laboratory(self.local_state / "laboratory")
         self.library = ProjectLibrary(self.local_state / "projects")
+        self.settings_store = SettingsStore(self.local_state)
+        self.settings = None
+        self.environment_discovery = environment_discovery
+        self.environment = None
         self.lab_cancel = None
         self.lab_report = None
         self.provider_report = None
@@ -223,6 +228,7 @@ class Desktop(QMainWindow):
         analytics = self._tab(pages, "Analytics")
         analytics.addLayout(self._buttons(("Compare latest task attempts", self.show_comparison),))
         self.comparison = self._text(analytics)
+        self._settings_page(self._tab(pages, "Settings"))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_elapsed)
         self.timer.start(250)
@@ -231,6 +237,113 @@ class Desktop(QMainWindow):
             self._job(lambda _: self.library.entries(), self._projects_list)
         if configuration:
             self.refresh()
+
+    def _settings_page(self, layout):
+        layout.addWidget(QLabel("Review the local environment once, then reuse it for each experiment."))
+        form = QFormLayout()
+        self.operator = QLineEdit()
+        self.projects_directory = QLineEdit(str(self.local_state.parent / "Experiments"))
+        self.control_directory = QLineEdit(str(self.local_state / "controls"))
+        self.coding_image = QComboBox()
+        self.verifier_image = QComboBox()
+        self.default_chain = QLineEdit()
+        form.addRow("Display identity", self.operator)
+        form.addRow("Experiment directory", self.projects_directory)
+        form.addRow("Separate control-state directory", self.control_directory)
+        form.addRow("Coding image", self.coding_image)
+        form.addRow("Verifier image (optional)", self.verifier_image)
+        form.addRow("Models in priority order, separated by commas", self.default_chain)
+        layout.addLayout(form)
+        layout.addLayout(self._buttons(("Check installed tools and local inventory", self.check_environment),
+                                        ("Review and save settings", self.save_environment)))
+        self.environment_status = self._text(layout)
+        try:
+            self.settings = self.settings_store.load()
+        except (ValueError, OSError) as exc:
+            self.environment_status.setPlainText(redact(str(exc))[:1024])
+        if self.settings:
+            item = self.settings.settings
+            self.operator.setText(item.operator)
+            self.projects_directory.setText(item.projects)
+            self.control_directory.setText(item.controls)
+            self.default_chain.setText(", ".join(item.chain))
+            self.lab_models.addItems(item.chain)
+            self.environment_status.setPlainText("Reviewed settings are saved. Check the inventory before editing.")
+
+    def check_environment(self):
+        if self.started is None and not self.jobs:
+            self._job(lambda _: self.environment_discovery(self.local_state), self._show_environment)
+
+    def _show_environment(self, environment):
+        self.environment = environment
+        self.coding_image.clear()
+        self.verifier_image.clear()
+        for item in environment.coding:
+            self.coding_image.addItem(f"{item.description} · OpenCode {item.opencode} · {item.id}", item)
+        self.verifier_image.addItem("File gates only", None)
+        for item in environment.verifiers:
+            self.verifier_image.addItem(f"Python {item.python} · pytest {item.pytest} · Ruff {item.ruff} · {item.id}", item)
+        if not self.default_chain.text() and environment.models:
+            self.default_chain.setText(environment.models[0])
+        if self.settings:
+            item = self.settings.settings
+            for widget, value in ((self.coding_image, item.coding), (self.verifier_image, item.verifier)):
+                index = next((i for i in range(widget.count()) if widget.itemData(i) == value), -1)
+                if index >= 0:
+                    widget.setCurrentIndex(index)
+        self.environment_status.setPlainText("\n".join((
+            *(f"{name}: {getattr(environment, name).path if getattr(environment, name) else 'Not detected'}"
+              for name in ("git", "docker", "ollama")),
+            f"Ollama loopback version: {environment.ollama_version or 'Unavailable'}",
+            "Installed models: " + (", ".join(environment.models) or "None detected"),
+            *environment.problems,
+        )))
+
+    def _environment_draft(self):
+        found = self.environment
+        if not found or not (found.git and found.docker and found.ollama_version and self.coding_image.currentData()):
+            raise GateError("Check local inventory and select a supported coding image first.")
+        return DesktopSettings(
+            operator=self.operator.text().strip(), projects=self.projects_directory.text().strip(),
+            controls=self.control_directory.text().strip(), git=found.git, docker=found.docker, ollama=found.ollama,
+            ollama_version=found.ollama_version, coding=self.coding_image.currentData(),
+            verifier=self.verifier_image.currentData(),
+            chain=tuple(item.strip() for item in self.default_chain.text().split(",") if item.strip()),
+        )
+
+    def save_environment(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
+        try:
+            settings = self._environment_draft()
+            settings.validate_paths()
+        except (ValueError, OSError) as exc:
+            self.environment_status.setPlainText(redact(str(exc))[:1024])
+            return
+        found, digest = self.environment, fingerprint(settings)
+        verifier = settings.verifier.id if settings.verifier else "File gates only"
+        detail = (f"Identity: {settings.operator}\nProjects: {settings.projects}\nControl: {settings.controls}\n"
+                  f"Git: {settings.git.path}\nDocker: {settings.docker.path}\n"
+                  f"Ollama loopback: {settings.ollama_version}\n"
+                  f"Coding image: {settings.coding.id}\nOpenCode: {settings.coding.opencode}\n"
+                  f"Verifier: {verifier}\nModel chain: {', '.join(settings.chain)}\n\nReview digest: {digest}")
+        if self._confirm("Review local environment settings", detail) and self._available(origin):
+            try:
+                if self._environment_draft() != settings or found != self.environment:
+                    raise GateError("The environment changed while reviewing. Review the current values.")
+            except ValueError as exc:
+                self.environment_status.setPlainText(redact(str(exc))[:1024])
+                return
+            def save(_):
+                return self.settings_store.save(settings, digest, settings.decision("environment"), found)
+            self._job(save, self._environment_saved)
+
+    def _environment_saved(self, record):
+        self.settings = record
+        self.lab_models.clear()
+        self.lab_models.addItems(list(self.environment.models))
+        self.environment_status.setPlainText("Environment saved. Open a project or create an experiment to continue.")
 
     @staticmethod
     def _tab(parent, name):
@@ -340,6 +453,11 @@ class Desktop(QMainWindow):
         return QMessageBox.question(self, title, explanation) == QMessageBox.StandardButton.Yes
 
     def _decision(self, purpose):
+        if self.settings:
+            name = self.settings.settings.operator
+            if self._confirm(purpose, f"Record this decision as {name}?"):
+                return self.settings.settings.decision("authorization")
+            return None
         reviewer, yes = QInputDialog.getText(self, purpose, "Reviewer or operator identity")
         if not yes or not reviewer.strip():
             return None
