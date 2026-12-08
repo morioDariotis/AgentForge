@@ -54,7 +54,8 @@ print(json.dumps(result))
 '@
     $selection = $lockReader | uv run --offline --locked --no-sync python -I -
     if ($LASTEXITCODE) { throw 'Unable to select exact lockfile wheels.' }
-    $wheels = @($selection | ConvertFrom-Json)
+    # Windows PowerShell 5.1 emits a JSON array as one pipeline object.
+    $wheels = ConvertFrom-Json -InputObject ($selection -join "`n")
     $wheels | Format-List name,version,filename,url,sha256 | Out-Host
     if ($Phase -eq 'List') { return }
     $wheelhouse = Join-Path $statePath 'wheelhouse'
@@ -111,9 +112,13 @@ print(json.dumps(result))
         throw 'Build did not resolve an exact local image ID.'
     }
     Set-Content -LiteralPath (Join-Path $run 'image-id.txt') -Encoding Ascii -Value $image
-    $baseLayers = @((& $docker image inspect --format '{{json .RootFS.Layers}}' $base) | ConvertFrom-Json)
-    $imageLayers = @((& $docker image inspect --format '{{json .RootFS.Layers}}' $image) | ConvertFrom-Json)
-    if ($LASTEXITCODE -or -not $baseLayers.Count -or $imageLayers.Count -le $baseLayers.Count) {
+    $baseLayerJson = & $docker image inspect --format '{{json .RootFS.Layers}}' $base
+    if ($LASTEXITCODE) { throw 'Unable to inspect the approved base layers.' }
+    $imageLayerJson = & $docker image inspect --format '{{json .RootFS.Layers}}' $image
+    if ($LASTEXITCODE) { throw 'Unable to inspect the verifier image layers.' }
+    $baseLayers = ConvertFrom-Json -InputObject ($baseLayerJson -join "`n")
+    $imageLayers = ConvertFrom-Json -InputObject ($imageLayerJson -join "`n")
+    if (-not $baseLayers.Count -or $imageLayers.Count -le $baseLayers.Count) {
         throw 'Unable to confirm the build derives from the approved local base.'
     }
     for ($i = 0; $i -lt $baseLayers.Count; $i++) {
