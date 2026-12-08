@@ -46,7 +46,7 @@ def test_current_project_and_plan_are_compatible():
     path = ROOT / config.plan
     typed = portable.PortablePlan.from_json(path.read_text(encoding="utf-8"))
     legacy = load_plan(path)
-    assert typed.revision == legacy["revision"] == 1
+    assert typed.revision == legacy["revision"] == 2
     assert len(typed.milestones) == 5 and len(typed.tasks) == 21
     assert typed.dependency_order() == validate_plan(legacy)
     for raw, item in zip(legacy["milestones"], typed.milestones, strict=True):

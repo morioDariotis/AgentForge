@@ -64,7 +64,7 @@ Docker recovery alone does not clear an unresolved inference or host writer mark
 
 ## Remaining acceptance blockers
 
-The generic Docker image, materialization, worker, export and AF02 receipt still need one separately approved desktop run. The existing PASS covers the original synthetic fixture only. Codex remains BLOCKED_EXTERNAL under the existing plan. Its AF07 transfer remains an unapplied proposal. Do not start AF04 or accept AF03 until these remaining requirements are resolved through the approved scope.
+The generic Docker image, materialization, worker, export and AF02 receipt still need one separately approved desktop run. The existing PASS covers the original synthetic fixture only. Production Codex remains disabled. Its verification and escalation requirements are deferred to AF07 under [approved plan revision 2](AF03-plan-revision-2.md). Do not start AF04 or accept AF03 until the remaining AF03 requirements are independently verified.
 
 ## Locked Windows verification
 

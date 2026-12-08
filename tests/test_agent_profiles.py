@@ -15,13 +15,25 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_illustrative_toml_and_chain_preserve_order():
     config = profiles.load_profiles(ROOT / ".agentforge/agents.example.toml")
-    assert config.chains["default"].profiles == ("local_fast", "local_strong", "codex")
+    assert config.chains["default"].profiles == ("local_fast", "local_strong")
     assert config.profiles["local_fast"].profile("local_fast").provider == "opencode"
     assert config.architect["local"].provider == "ollama"
     history = tuple(profiles.AttemptObservation(profile_id="local_fast", outcome=outcome)
                     for outcome in ("BLOCKED_EXTERNAL", "PERMISSION_REQUIRED", "IMPLEMENTATION_FAILURE"))
     assert profiles.select_profile(config, "default", history).id == "local_fast"
     assert profiles.select_profile(config, "default", (*history, history[-1])).id == "local_strong"
+
+
+def test_local_chain_exhaustion_hands_off_to_human_and_rejects_codex_escalation():
+    config = profiles.load_profiles(ROOT / ".agentforge/agents.example.toml")
+    failures = tuple(profiles.AttemptObservation(profile_id=key, outcome="IMPLEMENTATION_FAILURE")
+                     for key in ("local_fast", "local_fast", "local_strong"))
+    assert profiles.select_profile(config, "default", failures) is None
+    with pytest.raises(ValueError, match="Codex escalation is disabled"):
+        profiles.Profiles.model_validate_json(
+            '{"profiles":{"cloud":{"provider":"codex","auth":"chatgpt"}},'
+            '"chains":{"default":{"profiles":["cloud"]}}}',
+        )
 
 
 def test_invalid_chain_and_hard_budget_fail_closed():

@@ -4,13 +4,13 @@
 provider = "opencode"
 model = "ollama/qwen3.5:9b"
 max_attempts = 2
-timeout_seconds = 900
+timeout_seconds = 300
 
 [profiles.local_strong]
 provider = "opencode"
 model = "ollama/qwen3.6:35b"
 max_attempts = 1
-timeout_seconds = 1800
+timeout_seconds = 300
 
 [profiles.codex]
 provider = "codex"
@@ -20,7 +20,7 @@ timeout_seconds = 1800
 requires_cloud_consent = true
 
 [chains.default]
-profiles = ["local_fast", "local_strong", "codex"]
+profiles = ["local_fast", "local_strong"]
 
 [architect.local]
 provider = "ollama"

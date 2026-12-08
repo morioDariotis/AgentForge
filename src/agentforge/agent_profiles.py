@@ -88,6 +88,8 @@ class Profiles(TrustedModel):
         for chain in self.chains.values():
             if len(set(chain.profiles)) != len(chain.profiles) or not set(chain.profiles).issubset(self.profiles):
                 raise ValueError("Chain profiles must exist and be unique")
+            if any(self.profiles[name].provider == "codex" for name in chain.profiles):
+                raise ValueError("Codex escalation is disabled pending independent AF07 verification")
         for name, spec in self.profiles.items():
             spec.profile(name)
         return self
