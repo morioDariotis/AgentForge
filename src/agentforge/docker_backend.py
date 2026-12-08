@@ -235,6 +235,7 @@ class DockerBackend:
         self, run_id: str, image: str, argv: tuple[str, ...], *, identity: LocalIdentity,
         timeout: float, limit: int, cancel: Event, persist: Callable[[ProcessResult, bytes], dict],
         seed: bytes | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> dict:
         """Retain a quota-bounded volume until stopped-writer export and evidence persistence."""
         name = self._name(run_id)
@@ -293,6 +294,8 @@ class DockerBackend:
             payload["workspace_probe"] = True
             transition("WRITING")
             extra = {"seed": seed} if seed is not None else {}
+            if progress is not None:
+                extra["progress"] = progress
             observation = self._run(image, argv, timeout, limit, cancel, relay=identity, owner=writer, volume=name,
                                     **extra)
             if observation.status != "EXITED" or observation.exit_code != 0 or observation.process_state != "COMPLETED":
@@ -422,7 +425,7 @@ class DockerBackend:
             return False
 
     def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False,
-             synthetic_probe=False, seed=None, probe_workspace=False, inputs=None):
+             synthetic_probe=False, seed=None, probe_workspace=False, inputs=None, progress=None):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         run_id = owner if owner is not None else uuid.uuid4().hex
@@ -489,6 +492,7 @@ class DockerBackend:
                     revalidate=None if synthetic_probe else revalidate,
                     require_inference=volume is not None or synthetic_probe,
                     **({"seed": seed} if seed is not None else {}),
+                    **({"progress": progress} if progress is not None else {}),
                 )
         finally:
             try:

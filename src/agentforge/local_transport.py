@@ -28,6 +28,7 @@ def supervise(
     timeout: float, limit: int, cancel: Event, revalidate: Callable[[], None] | None = None,
     require_inference: bool = False,
     seed: bytes | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> ProcessResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
@@ -88,6 +89,7 @@ def supervise(
         worker.start()
     status = "ERROR"
     detail = "Attached protocol failed"
+    published = (0, 0)
     try:
         while True:
             if cancel.is_set():
@@ -101,6 +103,11 @@ def supervise(
                 break
             if protocol_failed.is_set():
                 break
+            current = journal["received"], journal["completed"]
+            if progress is not None and current != published:
+                # The relay threads never call frontend code or wait for UI rendering.
+                progress(*current)
+                published = current
             if child.poll() is not None and not any(worker.is_alive() for worker in workers):
                 if child.returncode:
                     status, detail = "EXITED", f"Attached frontend exited with status {child.returncode}"

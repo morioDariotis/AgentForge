@@ -87,6 +87,7 @@ class DockerAdapter:
     gates: GateApproval
     approved: HandoffApproval | None = None
     decision_digest: str = ""
+    report_progress: bool = False
 
     def _active(self, request: AgentRequest):
         service, approval = self.service, self.gates
@@ -351,6 +352,9 @@ class DockerAdapter:
                 identity=current.identity, timeout=request.profile.limits.timeout,
                 limit=request.profile.limits.output_bytes, cancel=cancel, seed=self._seed(files, prompt, writes),
                 persist=lambda result, archive: self._import(request, prompt, result, archive, sink, cancel),
+                **({"progress": lambda received, completed: sink.send(
+                    "progress", f"Local inference requests: {completed} completed, {received} received",
+                )} if self.report_progress else {}),
             )
         except DockerWriterFailure as exc:
             sink.send("diagnostic", exc.result.detail)

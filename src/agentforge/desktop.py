@@ -1,0 +1,468 @@
+"""A responsive desktop frontend for the same trusted scheduler as the CLI."""
+
+import json
+from pathlib import Path
+from threading import Event
+from time import monotonic
+
+from .agent_profiles import Profiles
+from .application import ProjectRuntime
+from .docker_backend import DockerBackend
+from .gate_engine import redact
+from .gate_spec import fingerprint
+from .local_model_identity import observe_identity
+from .repository import initialize_repository, inspect_repository
+from .runtime import Review
+from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
+
+# Load the core models before Qt installs its import hooks.
+# isort: split
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class JobSignals(QObject):
+    done = Signal(object, object)
+    failed = Signal(object, str)
+    event = Signal(object)
+
+
+class Job(QRunnable):
+    def __init__(self, operation, done, failed):
+        super().__init__()
+        self.operation = operation
+        self.done = done
+        self.failed = failed
+        self.signals = JobSignals()
+
+    def run(self):
+        try:
+            self.signals.done.emit(self, self.operation(self.signals.event.emit))
+        except Exception as exc:  # noqa: BLE001 - display trusted service failures without aborting Qt
+            self.signals.failed.emit(self, redact(str(exc))[:1024])
+
+
+class Desktop(QMainWindow):
+    def __init__(self, repository: Path, configuration: Path | None, scheduler_loader=load_scheduler):
+        super().__init__()
+        self.setWindowTitle("AgentForge")
+        self.resize(1100, 750)
+        self.loader = scheduler_loader
+        self.pool = QThreadPool(self)
+        self.jobs = []
+        self.preview = None
+        self.approved = None
+        self.cancel_event = None
+        self.started = None
+        self.snapshot = None
+        self.task_milestones = {}
+        self.editor_source = None
+        self.editor_files = None
+
+        pages = QTabWidget()
+        self.setCentralWidget(pages)
+        project_layout = self._tab(pages, "Project")
+        self.repository = QLineEdit(str(repository))
+        self.configuration = QLineEdit(str(configuration) if configuration else "")
+        form = QFormLayout()
+        form.addRow("Repository", self._path_row(self.repository, True))
+        form.addRow("Local scheduler configuration", self._path_row(self.configuration, False))
+        project_layout.addLayout(form)
+        project_layout.addLayout(self._buttons(
+            ("Inspect", self.inspect), ("Connect repository", self.onboard), ("Initialize runtime", self.initialize),
+        ))
+        self.project_status = self._text(project_layout)
+
+        task_layout = self._tab(pages, "Tasks")
+        self.milestones = QComboBox()
+        self.milestones.currentIndexChanged.connect(self.render_tasks)
+        task_layout.addWidget(self.milestones)
+        self.progress = QLabel()
+        task_layout.addWidget(self.progress)
+        self.tasks = QTableWidget(0, 5)
+        self.tasks.setHorizontalHeaderLabels(["Task", "Dependencies", "State", "Gates", "Blockers"])
+        self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tasks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        task_layout.addWidget(self.tasks)
+        task_layout.addLayout(self._buttons(("Refresh", self.refresh), ("Approve selected task", self.ready)))
+
+        profile_layout = self._tab(pages, "Profiles")
+        profile_layout.addLayout(self._buttons(
+            ("Load configuration", self.load_profiles), ("Save configuration", self.save_profiles),
+            ("Discover approved local models", self.discover),
+        ))
+        self.profile_editor = self._text(profile_layout, editable=True)
+        self.profile_status = self._text(profile_layout)
+        self.profile_status.setMaximumHeight(145)
+
+        execution_layout = self._tab(pages, "Execution")
+        form = QFormLayout()
+        self.mode = QComboBox()
+        self.mode.addItem("Dry Run", "dry")
+        self.mode.addItem("Step", "step")
+        self.mode.addItem("Supervised", "supervised")
+        form.addRow("Mode", self.mode)
+        self.checkpoint = QLineEdit()
+        form.addRow("Approved repair or composition SHA", self.checkpoint)
+        execution_layout.addLayout(form)
+        self.activity = QLabel()
+        execution_layout.addWidget(self.activity)
+        execution_layout.addLayout(self._buttons(
+            ("Preview", self.prepare), ("Approve preview", self.approve),
+            ("Start", self.execute), ("Pause", self.pause), ("Cancel", self.cancel),
+            ("Resume", self.resume), ("Recover", self.recover),
+        ))
+        self.execution_details = self._text(execution_layout)
+        self.events = self._text(execution_layout)
+        self.events.document().setMaximumBlockCount(200)
+        execution_layout.addLayout(self._buttons(
+            ("Read evidence", self.show_evidence), ("Resume verification", self.reverify),
+            ("Record independent acceptance", self.accept),
+        ))
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_elapsed)
+        self.timer.start(250)
+        self.statusBar().showMessage("Select a repository and load its local scheduler configuration.")
+        if configuration:
+            self.refresh()
+
+    @staticmethod
+    def _tab(parent, name):
+        page = QWidget()
+        parent.addTab(page, name)
+        return QVBoxLayout(page)
+
+    @staticmethod
+    def _buttons(*items):
+        layout = QHBoxLayout()
+        for label, action in items:
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            layout.addWidget(button)
+        return layout
+
+    @staticmethod
+    def _text(layout, editable=False):
+        widget = QPlainTextEdit()
+        widget.setReadOnly(not editable)
+        layout.addWidget(widget)
+        return widget
+
+    def _path_row(self, field, folder):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(field)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(lambda: self._browse(field, folder))
+        layout.addWidget(browse)
+        return row
+
+    def _browse(self, field, folder):
+        choice = (QFileDialog.getExistingDirectory(self) if folder
+                  else QFileDialog.getOpenFileName(self, filter="JSON (*.json)")[0])
+        if choice:
+            field.setText(choice)
+
+    def _paths(self):
+        return Path(self.repository.text()).absolute(), Path(self.configuration.text()).absolute()
+
+    def _service_job(self, operation, done, failed=None):
+        root, cfg = self._paths()
+        self._job(lambda send: operation(self.loader(root, cfg), send), done, failed)
+
+    def _job(self, operation, done, failed=None):
+        job = Job(operation, done, failed)
+        self.jobs.append(job)
+        self.statusBar().showMessage("Working…")
+        job.signals.event.connect(self._event, Qt.ConnectionType.QueuedConnection)
+        job.signals.done.connect(self._done, Qt.ConnectionType.QueuedConnection)
+        job.signals.failed.connect(self._failed, Qt.ConnectionType.QueuedConnection)
+        self.pool.start(job)
+
+    @Slot(object, object)
+    def _done(self, job, result):
+        if job in self.jobs:
+            self.jobs.remove(job)
+        self.statusBar().showMessage("Ready")
+        job.done(result)
+
+    @Slot(object, str)
+    def _failed(self, job, reason):
+        if job in self.jobs:
+            self.jobs.remove(job)
+        if job.failed is not None:
+            job.failed()
+        self.events.appendPlainText(reason)
+        self.statusBar().showMessage(reason)
+
+    @staticmethod
+    def _show(widget, value):
+        widget.setPlainText(json.dumps(value, default=json_value, indent=2))
+
+    @Slot(object)
+    def _event(self, event):
+        row = event.model_dump(mode="json")
+        self.events.appendPlainText(json.dumps(row, ensure_ascii=False))
+
+    def _confirm(self, title, explanation):
+        return QMessageBox.question(self, title, explanation) == QMessageBox.StandardButton.Yes
+
+    def _decision(self, purpose):
+        reviewer, yes = QInputDialog.getText(self, purpose, "Reviewer or operator identity")
+        if not yes or not reviewer.strip():
+            return None
+        reference, yes = QInputDialog.getText(self, purpose, "Independent authorization reference")
+        if yes and reference.strip():
+            return Review(reviewer=reviewer.strip(), reference=reference.strip())
+        return None
+
+    def inspect(self):
+        root, _ = self._paths()
+        self._job(lambda _: inspect_repository(root), lambda result: self._show(self.project_status, result))
+
+    def onboard(self):
+        root, _ = self._paths()
+        if self._confirm("Connect repository", f"Create AgentForge integration in {root}?"):
+            self._job(lambda _: initialize_repository(root, confirmed=True),
+                      lambda result: self._show(self.project_status, result))
+
+    def initialize(self):
+        root, _ = self._paths()
+        if self._confirm("Initialize runtime", f"Initialize the persisted runtime from the approved plan in {root}?"):
+            def initialize(_):
+                view = ProjectRuntime(root).initialize(confirmed=True)
+                return {"project": view.project_id, "revision": view.plan.revision, "baseline": view.baseline_sha}
+
+            self._job(initialize, lambda result: self._show(self.project_status, result))
+
+    def refresh(self):
+        def collect(service, _):
+            view = service.runtime.view()
+            states = {key: state.model_dump(mode="json") for key, state in view.tasks.items()}
+            graph = {task.id: (task.milestone, task.depends_on) for task in view.plan.tasks}
+            return service.dry_run(), graph, states
+
+        def render(result):
+            self.snapshot, self.task_milestones, self.task_states = result
+            selected = self.milestones.currentText()
+            self.milestones.clear()
+            self.milestones.addItems([item.milestone_id for item in self.snapshot["milestones"]])
+            if selected:
+                self.milestones.setCurrentText(selected)
+            self.render_tasks()
+
+        self._service_job(collect, render)
+
+    def render_tasks(self):
+        if self.snapshot is None:
+            return
+        milestone = self.milestones.currentText()
+        entries = [item for item in self.snapshot["tasks"] if self.task_milestones[item.task_id][0] == milestone]
+        self.tasks.setRowCount(len(entries))
+        for row, item in enumerate(entries):
+            gates = self.task_states[item.task_id]["gates"]
+            values = (
+                item.task_id, ", ".join(self.task_milestones[item.task_id][1]), item.state,
+                ", ".join(f"{key} {gate['outcome']}" for key, gate in sorted(gates.items())),
+                ", ".join(item.reasons),
+            )
+            for column, value in enumerate(values):
+                self.tasks.setItem(row, column, QTableWidgetItem(value))
+        self.tasks.resizeColumnsToContents()
+        selected = next((item for item in self.snapshot["milestones"] if item.milestone_id == milestone), None)
+        if selected:
+            self.progress.setText(
+                f"Decomposition {selected.decomposition.completed}/{selected.decomposition.total} approved   "
+                f"Execution {selected.required_execution.completed}/{selected.required_execution.total} accepted"
+            )
+
+    def ready(self):
+        item = self.tasks.item(self.tasks.currentRow(), 0)
+        decision = self._decision("Approve selected task") if item else None
+        if decision:
+            task = item.text()
+            self._service_job(lambda service, _: service.authorize_task(task, decision), lambda _: self.refresh())
+
+    def load_profiles(self):
+        _, path = self._paths()
+        self._job(lambda _: SchedulerFiles.model_validate_json(path.read_bytes()),
+                  lambda files: self._load_editor(path, files))
+
+    def _load_editor(self, path, files):
+        self.editor_source, self.editor_files = path, files
+        self.profile_editor.setPlainText(files.schedule.profiles.model_dump_json(indent=2))
+
+    def save_profiles(self):
+        root, configuration = self._paths()
+        if (self.editor_source != configuration or configuration.is_relative_to(root)
+                or not self._confirm("Save local configuration", f"Save the edited scheduler settings to {configuration}?")):
+            return
+        edited = self.profile_editor.toPlainText()
+        original = self.editor_files
+
+        def save(_):
+            current = SchedulerFiles.model_validate_json(configuration.read_bytes())
+            if current != original:
+                raise ValueError("The local configuration changed. Reload before saving.")
+            profiles = Profiles.model_validate_json(edited)
+            for name, profile in profiles.profiles.items():
+                previous = current.schedule.profiles.profiles.get(name)
+                if profile.approvals != (previous.approvals if previous else ()):
+                    raise ValueError("Changing capability approval requires a separately reviewed local configuration.")
+            schedule = current.schedule.model_copy(update={"profiles": profiles})
+            saved = current.model_copy(update={"schedule": schedule})
+            DockerBackend._store(configuration, saved.model_dump(mode="json"))
+            return saved
+
+        self._job(save, lambda files: self._load_editor(configuration, files))
+
+    def discover(self):
+        def discover_local(service, _):
+            result = {}
+            for name in service.schedule.profiles.chains[service.schedule.chain].profiles:
+                profile = service.schedule.profiles.profiles[name].profile(name)
+                endpoints = [entry.grant.scope for entry in profile.approvals
+                             if entry.grant.capability == "shell_network"]
+                if profile.provider != "opencode" or not profile.model or len(endpoints) != 1:
+                    result[name] = {"status": "exact local model and relay approval required"}
+                    continue
+                try:
+                    model = observe_identity(endpoints[0], profile.model.removeprefix("ollama/"))
+                    result[name] = {"inventory": model, "configured": profile,
+                                    "status": "workspace containment verified during an approved run"}
+                except (OSError, ValueError) as exc:
+                    result[name] = {"status": "unavailable", "reason": redact(str(exc))[:512]}
+            return result
+
+        self._service_job(discover_local, lambda result: self._show(self.profile_status, result))
+
+    def prepare(self):
+        mode = self.mode.currentData()
+        if mode == "dry":
+            self.refresh()
+            return
+        start = self.checkpoint.text().strip() or None
+        decision = self._decision("Approve repair or composition snapshot") if start else None
+        if start and decision is None:
+            return
+        self._service_job(lambda service, _: service.prepare(mode, start=start, repair=decision), self._show_preview)
+
+    def _show_preview(self, record):
+        self.preview, self.approved = record, None
+        self._show(self.execution_details, record)
+
+    def approve(self):
+        if self.preview is None or self.preview.approval is None or self.preview.stage != "prepared":
+            return
+        digest = fingerprint(self.preview.approval)
+        if self._confirm("Approve exact local execution", f"Authorize this task, model and snapshot?\n{digest}"):
+            self.approved = digest
+
+    def execute(self):
+        if self.started is not None or not self.approved or self.preview is None:
+            return
+        record, digest = self.preview, self.approved
+        self.approved = None
+        self.started, self.cancel_event = monotonic(), Event()
+        cancellation = self.cancel_event
+        self._service_job(lambda service, emit: service.run(record.id, digest=digest, cancel=cancellation, emit=emit),
+                          self._execution_done, self._execution_failed)
+
+    def _execution_failed(self):
+        self.started, self.cancel_event = None, None
+        self.refresh()
+
+    def _execution_done(self, result):
+        self.started, self.cancel_event = None, None
+        self._show_preview(result)
+        self.refresh()
+
+    def update_elapsed(self):
+        if self.started is not None and self.preview is not None:
+            profile = self.preview.request.profile.id
+            self.activity.setText(f"{self.preview.task}   {profile}   {self.preview.id}   "
+                                  f"{monotonic() - self.started:.1f} s")
+        else:
+            self.activity.clear()
+
+    def pause(self):
+        self._service_job(lambda service, _: service.control("pause"), lambda _: self.refresh())
+
+    def cancel(self):
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        if self.preview is not None:
+            identifier = self.preview.id
+            self._service_job(lambda service, _: service.control("cancel", identifier), lambda _: self.refresh())
+
+    def resume(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        decision = self._decision("Authorize resume") if record else None
+        if decision:
+            candidate = record.candidate or record.request.candidate
+            self._service_job(lambda service, _: service.resume(record.id, candidate.sha, decision), self._show_preview)
+
+    def recover(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        decision = self._decision("Reconcile interrupted execution") if record else None
+        if decision:
+            self._service_job(lambda service, _: service.recover(record.id, decision), self._execution_done)
+
+    def reverify(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        decision = self._decision("Authorize verification restart") if record else None
+        if decision:
+            self._service_job(lambda service, _: service.reverify(record.id, decision), self._execution_done)
+
+    def accept(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        if record:
+            self._service_job(lambda service, _: service.review(record.id), lambda ticket: self._accept(record, ticket))
+
+    def _accept(self, record, ticket):
+        self._show(self.execution_details, {"candidate": record.candidate, "review_ticket": ticket})
+        if not self._confirm("Record independent acceptance", f"Record approval for exact review {ticket.digest}?"):
+            return
+        decision = self._decision("Independent acceptance")
+        if decision:
+            self._service_job(lambda service, _: service.review(record.id, ticket=ticket, decision=decision),
+                              lambda _: self.refresh())
+
+    def show_evidence(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        if record:
+            self._service_job(lambda service, _: [service.evidence.read(receipt) for receipt in record.receipts],
+                              lambda results: self._show(self.execution_details, results))
+
+    def closeEvent(self, event):
+        if self.started is not None:
+            self.statusBar().showMessage("Wait for the active attempt or cancel it before closing.")
+            event.ignore()
+        else:
+            event.accept()
+
+
+def launch(repository: Path, configuration: Path | None) -> int:
+    application = QApplication.instance() or QApplication(["AgentForge"])
+    window = Desktop(repository, configuration)
+    window.show()
+    return application.exec()

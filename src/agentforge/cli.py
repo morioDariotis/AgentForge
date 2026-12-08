@@ -48,6 +48,8 @@ def main(argv=None):
     plan_commands.add_parser("export").add_argument("--out", type=Path)
     sub.add_parser("status", help="show runtime status and milestone progress")
     sub.add_parser("next", help="show the first eligible runtime task")
+    gui = sub.add_parser("gui", help="open the AgentForge desktop application")
+    gui.add_argument("--config", type=Path)
     runtime = sub.add_parser("runtime").add_subparsers(dest="runtime_command", required=True)
     runtime_init = runtime.add_parser("init")
     runtime_init.add_argument("--confirm", action="store_true")
@@ -90,6 +92,14 @@ def main(argv=None):
         args = parser.parse_args(argv)
         if args.command == "scheduler":
             return run_scheduler(args)
+        if args.command == "gui":
+            try:
+                from .desktop import launch
+            except ModuleNotFoundError as exc:
+                if exc.name not in ("PySide6", "pydantic", "pydantic_core"):
+                    raise
+                raise ValueError("Desktop requires uv sync --locked --extra core --extra gui") from exc
+            return launch(args.repo, args.config)
         if args.command == "agents":
             try:
                 from .agent_cli import run_agents

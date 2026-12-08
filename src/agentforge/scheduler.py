@@ -402,7 +402,7 @@ class Scheduler:
             if request.profile.provider == "opencode":
                 if record.approval is None or digest != fingerprint(record.approval):
                     raise GateError("Approval must match the exact Docker preview")
-                adapter = DockerAdapter(self.coding, service, approval, record.approval, digest)
+                adapter = DockerAdapter(self.coding, service, approval, record.approval, digest, report_progress=True)
             else:
                 adapter = self.fixture_adapter(request)
                 if not isinstance(adapter, FakeAdapter):
