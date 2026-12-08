@@ -48,3 +48,14 @@ def test_disposable_library_and_typed_plan_approval(tmp_path):
         workspace.configure(project, "blocked", {"docker": str(exe), "coding": "sha256:" + "1" * 64},
                             decision, controls / "scheduler.json")
     assert not (controls / "scheduler.json").exists()
+    from hashlib import sha256
+
+    configure = import_module("agentforge.scheduler_cli")
+    destination = controls / "scheduler.json"
+    values = {"docker": str(exe), "coding": "sha256:" + "1" * 64, "file": "note.txt",
+              "hash": sha256(b"after\n").hexdigest(), "models": "fixture-local"}
+    workspace.configure(project, "T1", values, decision, destination)
+    service = configure.load_scheduler(root, destination)
+    approval = service._approval(service.runtime.view(), "T1")
+    assert approval.scope == ("note.txt",) and approval.gates[0].sha256 == values["hash"]
+    assert service.runtime.view().tasks["T1"].approval is None

@@ -168,6 +168,21 @@ def test_snapshot_mismatch_prevents_launch(scheduler):
     assert service.dry_run()["current"].stage == "prepared"
 
 
+def test_external_resume_preserves_history_and_exact_baseline(scheduler):
+    service, payloads, _ = scheduler
+    payloads["A"] = ("external", "")
+    service.authorize_task("A", OPERATOR)
+    original = service.run(service.prepare("step").id)
+    assert original.classification == "external"
+    restarted = replace(service, runtime=runtime.RuntimeStore(service.runtime.path))
+    restarted.resume(original.id, original.candidate.sha, OPERATOR)
+    restarted.authorize_task("A", OPERATOR)
+    replacement = restarted.prepare("step")
+    assert replacement.id != original.id and replacement.request.candidate == original.request.candidate
+    assert restarted.attempt_record(original.id).classification == "external"
+    assert restarted.runtime.view().tasks["A"].repairs == 0
+
+
 def test_exhaustion_blocks_task_without_releasing_dependency(scheduler):
     service, payloads, _ = scheduler
     payloads["A"] = ("failure", "")

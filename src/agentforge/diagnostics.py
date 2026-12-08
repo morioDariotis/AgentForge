@@ -19,6 +19,7 @@ _CATEGORIES = {
     "implementation": "Review the candidate and its independently verified gate evidence.",
     "cancelled": "Review the stopped attempt before authorizing a replacement.",
     "timeout": "Inspect elapsed time and lifecycle evidence before authorizing another attempt.",
+    "completed": "Read the independently verified candidate and gate results.",
 }
 
 
@@ -135,7 +136,9 @@ def public_diagnostics(value):
             errors.append(summary)
     category = value.get("category")
     if not isinstance(category, str) or category not in _CATEGORIES:
-        category = "provider" if errors or value.get("provider_exit") else "infrastructure"
+        category = "provider" if errors or value.get("provider_exit") else (
+            "completed" if value.get("status") == "EXITED" and value.get("frontend_exit") == 0 else "infrastructure"
+        )
     raw_counts = value.get("inference")
     raw_counts = raw_counts if isinstance(raw_counts, dict) else {}
     counters = {field: raw_counts[field] for field in ("received", "forwarded", "completed", "authorized")

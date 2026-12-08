@@ -94,6 +94,7 @@ class Desktop(QMainWindow):
         self.library = ProjectLibrary(self.local_state / "projects")
         self.lab_cancel = None
         self.lab_report = None
+        self.provider_report = None
 
         pages = QTabWidget()
         self.setCentralWidget(pages)
@@ -173,7 +174,10 @@ class Desktop(QMainWindow):
         execution_layout.addWidget(self.execution_panels)
         self.execution_details = self._text(self._tab(self.execution_panels, "Preview and result"))
         self.gate_details = self._text(self._tab(self.execution_panels, "Verified gates"))
-        self.provider_details = self._text(self._tab(self.execution_panels, "Provider diagnostics"))
+        provider_panel = self._tab(self.execution_panels, "Provider diagnostics")
+        self.provider_details = self._text(provider_panel)
+        provider_panel.addLayout(self._buttons(("Copy diagnostic report", self.copy_provider),
+                                               ("Export diagnostic report", self.export_provider)))
         self.execution_decision = QLabel("Preview an approved task to enable Start.")
         execution_layout.addWidget(self.execution_decision)
         self.preview_origin = None
@@ -269,6 +273,9 @@ class Desktop(QMainWindow):
         self.snapshot = None
         self.task_milestones = {}
         self.tasks.setRowCount(0)
+        self.provider_report = None
+        self.provider_details.clear()
+        self.gate_details.clear()
 
     def _service_job(self, operation, done, failed=None):
         root, cfg = self._paths()
@@ -397,10 +404,11 @@ class Desktop(QMainWindow):
         if values:
             def authored():
                 data = dict(values)
+                style = data.pop("style")
                 for key in ("depends_on", "scope"):
                     data[key] = [item.strip() for item in data[key].split(",") if item.strip()]
                 data["acceptance"] = [data["acceptance"]]
-                return Task(**data, gates=gate_declarations(data.pop("style")))
+                return Task(**data, gates=gate_declarations(style))
 
             self._draft(authored)
 
@@ -825,8 +833,16 @@ class Desktop(QMainWindow):
                               self._show_provider)
 
     def _show_provider(self, result):
-        self._show(self.provider_details, result)
+        self.provider_report = json.dumps(result, default=json_value, indent=2)
+        self.provider_details.setPlainText(self.provider_report)
         self.execution_panels.setCurrentIndex(2)
+
+    def copy_provider(self):
+        if self.provider_report:
+            QApplication.clipboard().setText(self.provider_report)
+
+    def export_provider(self):
+        self._export_report(self.provider_report)
 
     def show_diff(self):
         identifier = self._display_run()
@@ -903,18 +919,39 @@ class Desktop(QMainWindow):
 
     def _lab_show(self, report):
         self.lab_report = json.dumps(report, default=json_value, indent=2)
-        self.lab_result.setPlainText(self.lab_report)
+        if isinstance(report, dict) and "outcome" in report or isinstance(report, list):
+            records = report if isinstance(report, list) else [report]
+            blocks = []
+            for record in records:
+                usage = record.get("usage") or {}
+                usage_text = " / ".join(
+                    str(usage[field]) if usage.get(field) is not None else "Unknown"
+                    for field in ("input", "output")
+                )
+                blocks.append(
+                    f"{record['kind'].replace('_', ' ').capitalize()} · {record['outcome']}\n"
+                    f"Model or provider: {record.get('model') or record.get('provider') or 'Unknown'}\n"
+                    f"Duration: {record.get('duration', 'Unknown')} s\n"
+                    f"Tokens in / out: {usage_text}\n"
+                    f"Gates: {', '.join(record.get('gate_outcomes', [])) or 'None'}\n"
+                    f"Experiment: {record['id']}"
+                    + (f"\n{record['detail']}" if record.get("detail") else "")
+                )
+            self.lab_result.setPlainText("\n\n".join(blocks) or "No recorded laboratory experiments.")
+        else:
+            self.lab_result.setPlainText(self.lab_report)
 
     def lab_copy(self):
         if self.lab_report:
             QApplication.clipboard().setText(self.lab_report)
 
     def lab_export(self):
-        if self.lab_report:
+        self._export_report(self.lab_report)
+
+    def _export_report(self, report):
+        if report:
             path, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
             if path:
-                report = self.lab_report
-
                 def export(_):
                     with Path(path).open("x", encoding="utf-8") as file:
                         file.write(report + "\n")

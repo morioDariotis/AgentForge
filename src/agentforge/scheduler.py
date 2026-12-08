@@ -293,7 +293,10 @@ class Scheduler:
             details = public_diagnostics(read_record(self.coding.state / writer / "execution.json"))
         except FileNotFoundError:
             return result
-        return {**result, **details, "provider_diagnostics": "available", "coding_run": owner, "writer": writer}
+        report = {**result, **details, "provider_diagnostics": "available", "coding_run": owner, "writer": writer}
+        if category != "infrastructure":
+            report.update(category=category, action=action(category), provider_category=details["category"])
+        return report
 
     def preflight(self, task: str) -> dict:
         view = self.runtime.view()
