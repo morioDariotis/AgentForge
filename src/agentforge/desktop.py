@@ -24,6 +24,7 @@ from .project_workspace import (
     gate_declarations,
 )
 from .repository import initialize_repository, inspect_repository
+from .result_integration import integrate_result, preview_integration
 from .runtime import Review
 from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
 from .workspace_settings import DesktopSettings, SettingsStore, discover_environment
@@ -37,9 +38,11 @@ from PySide6.QtCore import (
     Qt,
     QThreadPool,
     QTimer,
+    QUrl,
     Signal,
     Slot,
 )
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -286,10 +289,13 @@ class Desktop(QMainWindow):
                                         ("Read verified gates", self.show_evidence),
                                         ("Review and accept candidate", self.accept),
                                         ("Attempt history", self.show_history)))
+        results.addLayout(self._buttons(("Open candidate folder", self.open_candidate),
+                                        ("Preview local result branch", self.preview_result_branch)))
         self.result_summary = QLabel("No candidate selected. Run a task or select a saved attempt.")
         self.result_summary.setWordWrap(True)
         results.addWidget(self.result_summary)
-        results.addStretch()
+        self.result_diff = self._text(results)
+        self.result_diff.setPlaceholderText("The candidate diff appears here for independent review.")
         lab_layout = self._tab(pages, "Laboratory", scroll=True)
         self._title(lab_layout, "Laboratory", "Try a local model or run a separate agent experiment.")
         lab_layout.addWidget(QLabel("Local text playground · No repository or tools"))
@@ -556,6 +562,7 @@ class Desktop(QMainWindow):
         self.guided_settings = None
         self.guided_launch.hide()
         self.result_summary.setText("No candidate selected. Run a task or select a saved attempt.")
+        self.result_diff.clear()
 
     def _service_job(self, operation, done, failed=None):
         root, cfg = self._paths()
@@ -1191,6 +1198,8 @@ class Desktop(QMainWindow):
         self._show_preview(result)
         if self.guided_origin == self._paths() and result.classification == "verification_passed":
             self._navigate("Results")
+            self.result_summary.setText("Required gates passed. Review the diff before recording independent acceptance.")
+            self.show_diff()
         self.refresh()
 
     def update_elapsed(self):
@@ -1245,19 +1254,68 @@ class Desktop(QMainWindow):
             return
         record = self.preview or (self.snapshot or {}).get("current")
         if record:
-            self._service_job(lambda service, _: service.review(record.id),
-                              lambda ticket: self._accept(origin, record, ticket))
+            self._service_job(lambda service, _: (service.review(record.id), service.candidate_diff(record.id)),
+                              lambda result: self._accept(origin, record, *result))
 
-    def _accept(self, origin, record, ticket):
+    def _accept(self, origin, record, ticket, diff):
         if not self._available(origin):
             return
         self._show(self.execution_details, {"candidate": record.candidate, "review_ticket": ticket})
-        if not self._confirm("Record independent acceptance", f"Record approval for exact review {ticket.digest}?"):
+        self.result_diff.setPlainText(diff)
+        name = self.settings.settings.operator if self.settings else "Independent reviewer"
+        detail = (f"Reviewer: {name}\nCandidate: {record.candidate.sha}\nReview ticket: {ticket.digest}\n"
+                  "Required gates passed. Accepting records the decision only. The original branch will stay "
+                  "at its baseline.")
+        if not self._confirm("Record independent acceptance", detail):
             return
-        decision = self._decision("Independent acceptance") if self._available(origin) else None
+        if not self._available(origin):
+            return
+        decision = self.settings.settings.decision("independent-review") if self.settings else (
+            self._decision("Independent acceptance")
+        )
         if decision and self._available(origin):
             self._service_job(lambda service, _: service.review(record.id, ticket=ticket, decision=decision),
-                              lambda _: self.refresh())
+                              lambda _: self._result_accepted(record.candidate.sha))
+
+    def _result_accepted(self, candidate):
+        self.result_summary.setText(f"Independently accepted · {candidate}\n"
+                                    "Create a separate local result branch to integrate this snapshot.")
+        self.home_latest.setText(f"Latest experiment: independently accepted · {candidate[:12]}")
+        self.refresh()
+
+    def open_candidate(self):
+        if identifier := self._display_run():
+            def locate(service, _):
+                record = service.attempt_record(identifier)
+                service.candidate_diff(identifier)
+                return service.worktrees._identity(record.request.owned)
+            self._service_job(locate, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+
+    def preview_result_branch(self):
+        origin = self._paths()
+        if self._available(origin) and (identifier := self._display_run()):
+            self._service_job(lambda service, _: preview_integration(service, identifier),
+                              lambda item: self._approve_result_branch(origin, item),
+                              lambda reason: self.result_summary.setText(reason))
+
+    def _approve_result_branch(self, origin, item):
+        if not self._available(origin):
+            return
+        digest = fingerprint(item)
+        operator = self.settings.settings.operator if self.settings else "Independent reviewer"
+        paths = "\n".join(item.paths)
+        detail = (f"Reviewer: {operator}\nSource: {item.candidate}\nTarget branch: {item.target}\n"
+                  f"Current target SHA: {item.target_sha or 'New branch'}\n"
+                  f"Current checkout: {item.checked_out_branch} at {item.baseline}\n"
+                  f"Affected files:\n{paths}\n\nApproval: {digest}")
+        if self._confirm("Create local result branch", detail) and self._available(origin):
+            decision = self.settings.settings.decision("integration") if self.settings else (
+                self._decision("Local integration")
+            )
+            if decision and self._available(origin):
+                self._service_job(lambda service, _: integrate_result(service, item, digest, decision),
+                                  lambda sha: self.result_summary.setText(f"Local branch {item.target} created at {sha}."),
+                                  lambda reason: self.result_summary.setText(reason))
 
     def show_evidence(self):
         identifier = self._display_run()
@@ -1308,11 +1366,15 @@ class Desktop(QMainWindow):
     def show_diff(self):
         identifier = self._display_run()
         if identifier:
-            self._service_job(lambda service, _: service.candidate_diff(identifier), self._show_text_result)
+            self._service_job(lambda service, _: service.candidate_diff(identifier), self._show_candidate_diff)
 
     def _show_text_result(self, value):
         self.execution_details.setPlainText(value)
         self.execution_panels.setCurrentIndex(0)
+
+    def _show_candidate_diff(self, value):
+        self._show_text_result(value)
+        self.result_diff.setPlainText(value)
 
     def copy_attempt(self):
         if identifier := self._display_run():

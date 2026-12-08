@@ -41,6 +41,86 @@ def button(window, name):
     return next(widget for widget in window.findChildren(widgets.QPushButton) if widget.text() == name)
 
 
+@pytest.fixture
+def controlled_backend(monkeypatch, environment):
+    adapter = import_module("agentforge.docker_adapter")
+    engine = import_module("agentforge.gate_engine")
+    cli = import_module("agentforge.scheduler_cli")
+    lab = import_module("agentforge.laboratory")
+    codec = import_module("agentforge.workspace_bundle")
+    identity = lab.LocalIdentity(endpoint=lab.ENDPOINT, model="fixture:9b", digest="a" * 64, version="fixture",
+                                 size=1, context_length=8192)
+    monkeypatch.setattr(adapter, "observe_identity", lambda *_: identity)
+    output = []
+
+    class ControlledDocker(cli.DockerBackend):
+        def discover(self):
+            return True
+
+        def supports_workspace_bundle(self, image):
+            return image == environment.coding[0].id
+
+        def toolchain(self, image):
+            return "2.4.3", "2" * 64
+
+        def run_workspace(self, run_id, image, argv, *, identity, timeout, limit, cancel, persist, seed, progress):
+            assert (self.state / (run_id + ".consumed")).is_file()
+            material = json.loads(seed)
+            path, = material["writes"]
+            payload = codec.decode(json.dumps(material["files"]).encode())
+            payload[path] = output.pop(0)
+            row = base64.b64encode(b'{"type":"step_finish","part":{}}')
+            observation = engine.ProcessResult("EXITED", 0, stderr=b"AF03_EVENT " + row, process_state="COMPLETED")
+            return {"evidence": persist(observation, codec.encode(payload)), "resources_removed": True}
+
+    monkeypatch.setattr(cli, "DockerBackend", ControlledDocker)
+    return output
+
+
+def test_result_branch_authenticates_receipt_and_does_not_move_checkout(
+    tmp_path, environment, controlled_backend,
+):
+    guided = import_module("agentforge.guided_experiment")
+    integration = import_module("agentforge.result_integration")
+    cli = import_module("agentforge.scheduler_cli")
+    reviewed = settings.DesktopSettings(
+        operator="Fixture operator", projects=str(tmp_path / "experiments"), controls=str(tmp_path / "controls"),
+        git=environment.git, docker=environment.docker, ollama=None, ollama_version=environment.ollama_version,
+        coding=environment.coding[0], chain=environment.models,
+    )
+    saved = settings.SettingsStore(tmp_path / "state").save(
+        reviewed, settings.fingerprint(reviewed), reviewed.decision("environment"), environment,
+    )
+    experiment = guided.Experiment(name="Fixture experiment", objective="Revise the note", environment=saved.digest)
+    root, config = guided.setup_experiment(experiment, reviewed, settings.fingerprint(experiment),
+                                           guided.ExperimentDecisions.for_environment(reviewed))
+    service = cli.load_scheduler(root, config)
+    preview = service.prepare("step")
+    controlled_backend.append(b"after\n")
+    result = service.run(preview.id, digest=settings.fingerprint(preview.approval))
+    with pytest.raises(ValueError, match="Settle"):
+        integration.preview_integration(service, result.id)
+    service.review(result.id, ticket=service.review(result.id), decision=reviewed.decision("acceptance"))
+    plan = integration.preview_integration(service, result.id)
+    assert plan.target_sha is None and plan.paths == ("note.txt",)
+    with pytest.raises(ValueError, match="approval"):
+        integration.integrate_result(service, plan, "0" * 64, reviewed.decision("integration"))
+    start = service.runtime.view().baseline_sha
+    (root / "note.txt").write_bytes(b"dirty\n")
+    with pytest.raises(ValueError, match="cleanliness"):
+        integration.integrate_result(service, plan, settings.fingerprint(plan), reviewed.decision("integration"))
+    (root / "note.txt").write_bytes(b"before\n")
+    persisted = integration.integrate_result(service, plan, settings.fingerprint(plan), reviewed.decision("integration"))
+    assert persisted == plan.candidate == result.candidate.sha
+    git = service.worktrees._git
+    assert git(root, "rev-parse", "HEAD").stdout.decode().strip() == start
+    assert git(root, "rev-parse", plan.target).stdout.decode().strip() == persisted
+    assert (root / "note.txt").read_bytes() == b"before\n" and service.runtime.view().baseline_sha == start
+    assert list((service.evidence.directory.parent / "integrations").glob("*.completed"))
+    with pytest.raises(ValueError, match="already exists"):
+        integration.preview_integration(service, result.id)
+
+
 def test_setup_reviews_and_restores_settings(application, tmp_path, monkeypatch, environment):
     state = tmp_path / "desktop"
     state.mkdir()
@@ -170,3 +250,4 @@ def test_playground_displays_verified_finish_and_never_persists_content(
     if content:
         assert content in displayed and content not in repr(records)
     window.close()
+import base64

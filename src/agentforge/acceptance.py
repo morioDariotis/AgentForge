@@ -297,7 +297,9 @@ class AcceptanceService:
         return ReviewTicket(version=view.version, digest=digest), context
 
     def prepare_review(self, approval: GateApproval) -> ReviewTicket:
-        view = self.runtime.view()
+        return self.prepare_review_at(self.runtime.view(), approval)
+
+    def prepare_review_at(self, view: View, approval: GateApproval) -> ReviewTicket:
         ticket, _ = self._ticket(view, approval)
         if approval.subject == "task" and view.tasks[approval.identifier].state == "VERIFYING":
             self.runtime.request_review(approval.identifier, expected=view.version)
