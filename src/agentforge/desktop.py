@@ -12,6 +12,14 @@ from .gate_engine import redact
 from .gate_spec import fingerprint
 from .laboratory import Laboratory, desktop_state, model_connection
 from .local_model_identity import observe_identity
+from .portable import Milestone, Task
+from .project_workspace import (
+    ProjectLibrary,
+    configure,
+    disposable,
+    draft,
+    gate_declarations,
+)
 from .repository import initialize_repository, inspect_repository
 from .runtime import Review
 from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
@@ -22,6 +30,8 @@ from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, 
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -80,12 +90,19 @@ class Desktop(QMainWindow):
         self.editor_files = None
         self.local_state = local_state if local_state is not None else desktop_state()
         self.laboratory = Laboratory(self.local_state / "laboratory")
+        self.library = ProjectLibrary(self.local_state / "projects")
         self.lab_cancel = None
         self.lab_report = None
 
         pages = QTabWidget()
         self.setCentralWidget(pages)
-        project_layout = self._tab(pages, "Project")
+        project_layout = self._tab(pages, "Projects")
+        self.saved_projects = QComboBox()
+        project_layout.addWidget(self.saved_projects)
+        project_layout.addLayout(self._buttons(
+            ("Save project", self.remember_project), ("Open saved project", self.open_project),
+            ("Create disposable lab", self.create_disposable),
+        ))
         self.repository = QLineEdit(str(repository))
         self.configuration = QLineEdit(str(configuration) if configuration else "")
         form = QFormLayout()
@@ -94,6 +111,7 @@ class Desktop(QMainWindow):
         project_layout.addLayout(form)
         project_layout.addLayout(self._buttons(
             ("Inspect", self.inspect), ("Connect repository", self.onboard), ("Initialize runtime", self.initialize),
+            ("Create scheduler configuration", self.configure_project),
         ))
         self.project_status = self._text(project_layout)
 
@@ -108,7 +126,8 @@ class Desktop(QMainWindow):
         self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tasks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         task_layout.addWidget(self.tasks)
-        task_layout.addLayout(self._buttons(("Refresh", self.refresh), ("Approve selected task", self.ready)))
+        task_layout.addLayout(self._buttons(("Refresh", self.refresh), ("Approve selected task", self.ready),
+                                            ("Draft milestone", self.draft_milestone), ("Draft task", self.draft_task)))
 
         profile_layout = self._tab(pages, "Profiles")
         profile_layout.addLayout(self._buttons(
@@ -168,6 +187,8 @@ class Desktop(QMainWindow):
         self.timer.timeout.connect(self.update_elapsed)
         self.timer.start(250)
         self.statusBar().showMessage("Select a repository and load its local scheduler configuration.")
+        if self.library.directory.exists():
+            self._job(lambda _: self.library.entries(), self._projects_list)
         if configuration:
             self.refresh()
 
@@ -265,6 +286,154 @@ class Desktop(QMainWindow):
     def inspect(self):
         root, _ = self._paths()
         self._job(lambda _: inspect_repository(root), lambda result: self._show(self.project_status, result))
+
+    def _fields(self, title, labels):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        form = QFormLayout(dialog)
+        widgets = {}
+        for key, label, default in labels:
+            if isinstance(default, tuple):
+                widget = QComboBox(dialog)
+                widget.addItems(default)
+            else:
+                widget = QLineEdit(default, dialog)
+            widgets[key] = widget
+            form.addRow(label, widget)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return {key: (widget.currentText() if isinstance(widget, QComboBox) else widget.text().strip())
+                for key, widget in widgets.items()}
+
+    def _projects_list(self, rows):
+        self.saved_projects.clear()
+        for row in rows:
+            self.saved_projects.addItem(row["repo"], row)
+
+    def remember_project(self):
+        root, cfg = self._paths()
+        configuration = cfg if self.configuration.text() else None
+        self._job(lambda _: self.library.remember(root, configuration), self._projects_list)
+
+    def open_project(self):
+        row = self.saved_projects.currentData()
+        if row and not self.jobs and self.started is None:
+            self.preview = self.approved = self.snapshot = None
+            self.repository.setText(row["repo"])
+            self.configuration.setText(row.get("config") or "")
+            self.tasks.setRowCount(0)
+            self.inspect()
+            if row.get("config"):
+                self.refresh()
+
+    def create_disposable(self):
+        folder = QFileDialog.getExistingDirectory(self, "Parent directory for a new disposable lab")
+        if folder and self._confirm("Create disposable lab", "Create a new local fixture repository and runtime?"):
+            self._job(lambda _: disposable(Path(folder)), self._disposable_ready)
+
+    def _disposable_ready(self, root):
+        self.repository.setText(str(root))
+        self.configuration.clear()
+        self.preview = self.approved = self.snapshot = None
+        self._job(lambda _: self.library.remember(root, None), self._projects_list)
+        self.inspect()
+
+    def draft_milestone(self):
+        values = self._fields("Draft milestone", (("id", "Milestone ID", ""), ("title", "Title", "")))
+        if values:
+            self._draft(lambda: Milestone(**values))
+
+    def draft_task(self):
+        values = self._fields("Draft task", (
+            ("id", "Task ID", ""), ("milestone", "Milestone ID", self.milestones.currentText()),
+            ("title", "Title", ""), ("objective", "Objective", ""), ("spec", "Specification reference", "AGENTS.md"),
+            ("depends_on", "Prerequisite IDs, comma separated", ""),
+            ("scope", "Exact file write scope, comma separated", "note.txt"),
+            ("acceptance", "Acceptance criterion", ""),
+            ("style", "Machine gate declarations", ("File digest", "Ruff", "Pytest and Ruff")),
+        ))
+        if values:
+            def authored():
+                data = dict(values)
+                for key in ("depends_on", "scope"):
+                    data[key] = [item.strip() for item in data[key].split(",") if item.strip()]
+                data["acceptance"] = [data["acceptance"]]
+                return Task(**data, gates=gate_declarations(data.pop("style")))
+
+            self._draft(authored)
+
+    def _draft(self, build):
+        root, _ = self._paths()
+
+        def preview(_):
+            project = ProjectRuntime(root)
+            proposal = draft(project, build())
+            return proposal, project.preview(proposal)
+
+        self._job(preview, lambda result: self._approve_plan(root, *result))
+
+    def _approve_plan(self, root, proposal, preview):
+        self._show(self.project_status, preview)
+        changed_ids = set(preview["tasks"]["added"]) | set(preview["tasks"]["changed"])
+        detail = "\n\n".join(
+            f"{task.id} · {task.title}\n{task.objective}\n"
+            f"Prerequisites: {', '.join(task.depends_on) or 'None'}\n"
+            f"Scope: {', '.join(task.scope)}\nAcceptance: {', '.join(task.acceptance)}"
+            for task in proposal.plan.tasks if task.id in changed_ids
+        )
+        if self._confirm("Approve exact runtime plan revision", f"Revision {proposal.base_revision} → "
+                         f"{proposal.plan.revision}\n{preview['digest']}\n\n{detail}"):
+            decision = self._decision("Plan approval")
+            if decision:
+                self._job(lambda _: ProjectRuntime(root).apply(
+                    proposal, confirmed=True, digest=preview["digest"], decision=decision,
+                ).version, lambda _: self.statusBar().showMessage("Plan recorded. Review gate approvals for this revision."))
+
+    def configure_project(self):
+        root, _ = self._paths()
+        values = self._fields("Create approved scheduler configuration", (
+            ("task", "Task ID (current runtime plan)", ""),
+            ("docker", "External Docker executable path", ""),
+            ("coding", "Approved coding image ID", ""),
+            ("models", "Installed model names in chain order", self.lab_models.currentText()),
+            ("file", "File gate target", "note.txt"), ("hash", "Expected SHA-256 for file gate", ""),
+            ("verifier", "Approved verifier image ID for command gates", ""),
+            ("python", "Verifier Python version", "3.12.16"),
+            ("pytest", "Verifier pytest version", "9.2.0"), ("ruff", "Verifier Ruff version", "0.17.6"),
+            ("inputs", "Exact command input files, comma separated", ""),
+            ("tests", "Trusted subprocess pytest node IDs, comma separated", ""),
+        ))
+        if not values:
+            return
+        name, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
+        if name:
+            def preview(_):
+                view = ProjectRuntime(root).view()
+                return (view.plan.revision, view.baseline_sha), view.task(values["task"])
+
+            self._job(preview, lambda result: self._approve_configuration(root, values, Path(name), *result))
+
+    def _approve_configuration(self, root, values, name, revision, task):
+        display = "\n".join(f"{key}: {value}" for key, value in values.items() if value)
+        if not self._confirm("Review local execution configuration",
+                             f"Revision {revision[0]}, baseline {revision[1]}\n"
+                             f"Write scope: {', '.join(task.scope)}\n"
+                             f"Required gates: {', '.join(gate.id for gate in task.gates if gate.required)}\n\n{display}"):
+            return
+        decision = self._decision("Independent gate and scoped capability approval")
+        if decision:
+            self._job(lambda _: configure(ProjectRuntime(root), values["task"], values, decision, name,
+                                          expected=revision),
+                      self._configured_project)
+
+    def _configured_project(self, path):
+        self.configuration.setText(str(path))
+        self.remember_project()
+        self.refresh()
 
     def onboard(self):
         root, _ = self._paths()
