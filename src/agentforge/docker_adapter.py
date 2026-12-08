@@ -178,10 +178,18 @@ class DockerAdapter:
 
     def preview(self, request: AgentRequest, prompt: bytes, image: str, expires: datetime, *,
                 deletions: tuple[str, ...] = ()) -> HandoffApproval:
-        _, state, _, files, writes, endpoint, composition = self._projection(request, prompt)
+        _, state, root, files, writes, endpoint, composition = self._projection(request, prompt)
         paths_checked(deletions)
         if not set(deletions).issubset(set(writes) & files.keys()):
             raise GateError("Deletion approval must name an existing writable projected file")
+        required_deletions = {
+            gate.path for gate in self.gates.gates
+            if gate.required and gate.predicate == "absent" and (root / gate.path).is_file()
+        }
+        if required_deletions - set(deletions):
+            raise GateError("An existing file must be removed to pass the gate. Explicit deletion approval is required")
+        if deletions and not self.backend.supports_workspace_deletion(image, request.profile.model):
+            raise DockerBoundaryError("Scoped file deletion has not been verified for this provider")
         if not self.backend.discover() or not self.backend.supports_workspace_bundle(image):
             raise DockerBoundaryError("Provisioned generic Docker image or Linux engine is unavailable")
         version, toolchain = self.backend.toolchain(image)

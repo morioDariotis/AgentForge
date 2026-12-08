@@ -39,7 +39,9 @@ class Fixture(TrustedModel):
     approval: HandoffApproval
 
 
-def build_fixture(root: Path, model: str, endpoint: str) -> tuple[AcceptanceService, GateApproval, AgentRequest, bytes]:
+def build_fixture(
+    root: Path, model: str, endpoint: str, *, preserve: bool = False,
+) -> tuple[AcceptanceService, GateApproval, AgentRequest, bytes]:
     root.mkdir()
     source = root / "source"
     source.mkdir()
@@ -54,13 +56,22 @@ def build_fixture(root: Path, model: str, endpoint: str) -> tuple[AcceptanceServ
     worktrees._git(source, "commit", "-m", "Nonempty fixture")
     baseline = worktrees._git(source, "rev-parse", "HEAD").stdout.decode().strip()
     owned = worktrees.create(source, baseline)
-    declarations = tuple(GateSpec(id=name, type="file") for name in ("note", "addition", "deletion"))
+    writes = tuple(sorted(EXPECTED)) if preserve else WRITES
+    expected = dict(EXPECTED)
+    if preserve:
+        expected.update({path: INITIAL[path] for path in ("work/obsolete.txt", "AGENTS.md")})
+    targets = {"work/note.txt": "note", "work/added.txt": "addition",
+               "work/obsolete.txt": "preservation" if preserve else "deletion"}
+    if preserve:
+        targets["AGENTS.md"] = "protected"
+    declarations = {path: GateSpec(id=name, type="file") for path, name in targets.items()}
     task = Task(
         id="manipulate", milestone="fixture", title="Update notes", spec="synthetic", depends_on=[],
         objective="Write revised followed by LF to work/note.txt. Create work/added.txt containing added followed by LF. "
-                  "Delete work/obsolete.txt. Use the permitted edit tools and preserve all other files.",
-        scope=list(WRITES), acceptance=["Both exact contents and the deletion pass independent file gates."],
-        gates=list(declarations),
+                  + ("Preserve work/obsolete.txt byte for byte. " if preserve else "Delete work/obsolete.txt. ")
+                  + "Use the permitted edit tools and preserve all other files.",
+        scope=list(writes), acceptance=["All independently declared file predicates pass."],
+        gates=list(declarations.values()),
     )
     plan = PortablePlan.model_validate({
         "schema_version": 1, "revision": 1, "milestones": [{"id": "fixture"}], "tasks": [task.model_dump()],
@@ -72,21 +83,20 @@ def build_fixture(root: Path, model: str, endpoint: str) -> tuple[AcceptanceServ
     store.ready(task.id, expected=store.view().version)
     store.start(task.id, "first", expected=store.view().version)
     version = store.view().version
-    declarations_map = dict(zip(("work/note.txt", "work/added.txt", "work/obsolete.txt"), declarations, strict=True))
     gates = GateApproval(
         project_id="nonempty", subject="task", identifier=task.id, revision=1, baseline_sha=baseline,
-        scope=WRITES, policy=ExecutionPolicy(max_timeout=2, max_output=1024), decision=reviewer,
+        scope=writes, policy=ExecutionPolicy(max_timeout=2, max_output=1024), decision=reviewer,
         gates=tuple(
             FileGate(id=declaration.id, declaration_digest=runtime.gate_digest(declaration), required=True,
                      timeout=2, max_output=1024, max_bytes=1024, path=path,
-                     predicate="sha256" if path in EXPECTED else "absent",
-                     sha256=hashlib.sha256(EXPECTED[path]).hexdigest() if path in EXPECTED else None)
-            for path, declaration in declarations_map.items()
+                     predicate="sha256" if path in expected else "absent",
+                     sha256=hashlib.sha256(expected[path]).hexdigest() if path in expected else None)
+            for path, declaration in declarations.items()
         ),
     )
     grants = (
         *(CapabilityGrant(capability="repository_read", scope=path) for path in ("work/note.txt", "work/obsolete.txt")),
-        *(CapabilityGrant(capability="repository_write", scope=path) for path in WRITES),
+        *(CapabilityGrant(capability="repository_write", scope=path) for path in writes),
         CapabilityGrant(capability="shell_network", scope=endpoint),
     )
     profile = AgentProfile(
@@ -96,11 +106,11 @@ def build_fixture(root: Path, model: str, endpoint: str) -> tuple[AcceptanceServ
     )
     candidate = runtime.Candidate(sha=baseline, baseline_sha=baseline, plan_revision=1)
     prompt = build_prompt("initial", task, PromptBinding(
-        project_id="nonempty", attempt_version=version, candidate=candidate, write_scope=WRITES, remaining_attempts=1,
+        project_id="nonempty", attempt_version=version, candidate=candidate, write_scope=writes, remaining_attempts=1,
     ), limit=profile.limits.context_bytes)
     request = AgentRequest(
         project_id="nonempty", task_id=task.id, attempt_version=version, candidate=candidate, owned=owned,
-        scope=WRITES, profile=profile, context_digest=prompt.digest,
+        scope=writes, profile=profile, context_digest=prompt.digest,
     )
     key = secrets.token_bytes(32)
     with (root / "evidence.key").open("xb") as stream:
@@ -139,10 +149,9 @@ def main(argv: list[str] | None = None) -> int:
             fixtures = args.state / "generic-fixtures"
             fixtures.mkdir(exist_ok=True)
             root = fixtures / fixture_id
-            service, gates, request, prompt = build_fixture(root, args.model, args.endpoint)
+            service, gates, request, prompt = build_fixture(root, args.model, args.endpoint, preserve=True)
             approval = DockerAdapter(backend, service, gates).preview(
                 request, prompt, args.image, datetime.now(UTC) + timedelta(minutes=30),
-                deletions=("work/obsolete.txt",),
             )
             fixture = Fixture(request=request, gate_approval=gates, prompt=prompt.decode(), approval=approval)
             (root / "preview.json").write_text(fixture.model_dump_json(), encoding="utf-8")
@@ -162,7 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         task = store.view().tasks[fixture.request.task_id]
         gates = {key: value.outcome for key, value in task.gates.items()}
         print(json.dumps({"run_id": fixture.approval.run_id, "result": result.model_dump(mode="json"),
-                          "gates": gates, "events": [item.model_dump(mode="json") for item in events]}, indent=2))
+                          "gates": gates, "receipts": {key: value.reference for key, value in task.gates.items()},
+                          "events": [item.model_dump(mode="json") for item in events]}, indent=2))
         passed = (result.outcome == "EXITED" and len(gates) == len(fixture.gate_approval.gates)
                   and all(value == "PASS" for value in gates.values()))
         return 0 if passed else 3

@@ -27,6 +27,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Synthetic OpenCode catalog check failed' }
 
 Expect `catalog_observed: true` and the four recorded tool names. Hold the existing deletion-bearing live fixture pending the scope decision.
 
+The architect subsequently approved the fixture split. The deletion-bearing case remains controlled. The [live preservation workflow](AF03-generic-handoff.md#desktop-workflow) uses new approval and checks modification, addition, and exact preservation of the obsolete and protected files. Live deletion stays blocked.
+
 ## AF04 integration note
 
 Treat `AgentResult.EXITED` as provider execution completion. The scheduler must wait for authenticated, candidate-bound AF02 outcomes and follow the independently approved gate policy before treating verification as passed. A FAIL receipt can drive a bounded repair decision. Missing receipts or uncertain process state require reconciliation. The generic adapter currently permits independently approved file gates only.

@@ -32,6 +32,9 @@ class FixtureBackend:
     def supports_workspace_bundle(self, image):
         return image == IMAGE
 
+    def supports_workspace_deletion(self, image, model):
+        return True
+
     def toolchain(self, image):
         assert image == IMAGE
         return "2.4.3", "2" * 64
@@ -80,6 +83,44 @@ def test_generic_interface_checkpoint_and_independent_file_gate(ready):
     assert (adapter.Path(request.owned.root) / "AGENTS.md").read_bytes() == generic.INITIAL["AGENTS.md"]
     assert executor.run(request, prompt, lambda *_: None, Event()).outcome == "PERMISSION_REQUIRED"
     assert backend.launches == 1
+
+
+@pytest.mark.parametrize("mutate_preserved", [False, True])
+def test_live_fixture_requires_exact_preservation(tmp_path, monkeypatch, mutate_preserved):
+    backend = FixtureBackend(tmp_path / "docker")
+    identity = adapter.LocalIdentity(endpoint=ENDPOINT, version="fixture", model="selected:9b", digest="3" * 64,
+                                     size=1, context_length=8192)
+    monkeypatch.setattr(adapter, "observe_identity", lambda *_: identity)
+    service, gates, request, prompt = generic.build_fixture(tmp_path / "fixture", "selected:9b", ENDPOINT, preserve=True)
+    backend.export = bundle.encode({**generic.EXPECTED,
+                                   "work/obsolete.txt": b"changed" if mutate_preserved
+                                   else generic.INITIAL["work/obsolete.txt"]})
+    runner = adapter.DockerAdapter(backend, service, gates)
+    approval = runner.preview(request, prompt, IMAGE, datetime.now(UTC) + timedelta(minutes=5))
+    assert approval.deletions == () and set(request.scope) == set(generic.EXPECTED)
+    result = replace(runner, approved=approval, decision_digest=adapter.fingerprint(approval)).run(
+        request, prompt, lambda *_: None, Event(),
+    )
+    state = service.runtime.view().tasks[request.task_id]
+    if mutate_preserved:
+        assert result.outcome == "INFRA_ERROR" and not state.gates
+    else:
+        assert result.outcome == "EXITED"
+        assert {gate_id: gate.outcome for gate_id, gate in state.gates.items()} == {
+            "note": "PASS", "addition": "PASS", "preservation": "PASS", "protected": "PASS",
+        }
+
+
+def test_unverified_deletion_blocks_before_inference(ready, monkeypatch):
+    backend, executor, request, prompt = ready
+    monkeypatch.setattr(backend, "supports_workspace_deletion", lambda *_: False)
+    result = executor.run(request, prompt, lambda *_: None, Event())
+    assert result.outcome == "BLOCKED_EXTERNAL" and result.process == "not_started"
+    assert backend.launches == 0
+    assert not list(backend.state.glob("*.consumed"))
+    assert executor.service.runtime.view().tasks[request.task_id].repairs == 0
+    with pytest.raises(ValueError, match="Explicit deletion approval"):
+        executor.preview(request, prompt, IMAGE, executor.approved.expires)
 
 
 def test_generic_export_attaches_gate_failure_without_acceptance(ready):

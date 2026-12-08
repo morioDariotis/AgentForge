@@ -78,6 +78,10 @@ class DockerBackend:
         result = self._docker(("image", "inspect", "--format", label, image))
         return result.status == "EXITED" and result.exit_code == 0 and result.stdout.strip() == b"1"
 
+    def supports_workspace_deletion(self, image: str, model: str) -> bool:
+        """No scoped unlink tool has been verified for the production runner."""
+        return False
+
     @staticmethod
     def _name(run_id: str) -> str:
         if not RUN_ID.fullmatch(run_id):

@@ -17,7 +17,7 @@ The initial supported boundary is a bounded projection of up to 128 exact files 
 
 ## Desktop workflow
 
-The deletion-bearing live fixture is on hold. The effective Qwen tool catalog has no scoped unlink tool. Use the no-inference catalog probe and review the proposed fixture split before continuing with any live execution below. [Capability evidence and scope proposal](AF03-provider-capability.md).
+The architect approved a separate live preservation fixture. The controlled deletion fixture remains in the regression suite. Live deletion remains unsupported for the verified Qwen/OpenCode tool catalog and is blocked before inference. [Capability evidence](AF03-provider-capability.md).
 
 Use the reviewed implementation and the existing locked `.venv-operator`. Rebuild from the previously verified cache to include the new helper. This stage uses offline config verification and makes no inference request.
 
@@ -36,7 +36,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Generic preview failed' }
 $afPreview
 ```
 
-Review the synthetic scope, prompt, file grants, deletions, toolchain, model identity and limits. Execution requires separate approval for this exact nonempty local-model attempt. Enter the digest from the approved preview when authorized.
+Review the synthetic scope, prompt, file grants, empty deletion list, toolchain, model identity and limits. Only `work/note.txt` and `work/added.txt` are writable. The obsolete file is projected for reading and protected `AGENTS.md` stays outside the container. Execution requires separate approval for this exact nonempty local-model attempt. Enter the digest from the approved preview when authorized.
 
 ```powershell
 $afRequest = $afPreview | ConvertFrom-Json
@@ -44,7 +44,17 @@ $afApproval = Read-Host 'Enter the approved exact digest'
 uv run --locked --no-sync python -I -m agentforge.generic_smoke Execute @afArgs --fixture-id $afRequest.fixture_id --approval $afApproval
 ```
 
-Expected output includes the run ID, a completed EXITED observation, and PASS for the independent note, addition and deletion gates. Read `workspace.json`, writer `execution.json`, and the fixture runtime under `$afState` for evidence. A failed gate does not authorize acceptance. After the original caller stops, reconcile owned Docker resources using the run ID from the preview:
+Expected output includes the run ID, a completed EXITED observation, AF02 receipt references, and PASS for the independent `note`, `addition`, `preservation`, and `protected` gates. A failed gate does not authorize acceptance. To inspect the lifecycle and transport diagnostics:
+
+```powershell
+$afRunId = $afRequest.preview.approval.run_id
+$afWorkspace = Get-Content -Raw -LiteralPath (Join-Path $afState "$afRunId/workspace.json") | ConvertFrom-Json
+$afWorkspace
+Get-Content -Raw -LiteralPath (Join-Path $afState "$($afWorkspace.writer)/lifecycle.json")
+Get-Content -Raw -LiteralPath (Join-Path $afState "$($afWorkspace.writer)/execution.json")
+```
+
+After the original caller stops, reconcile owned Docker resources using the run ID from the preview:
 
 ```powershell
 uv run --locked --no-sync python -I -m agentforge.generic_smoke Recover @afArgs --run-id $afRequest.preview.approval.run_id
