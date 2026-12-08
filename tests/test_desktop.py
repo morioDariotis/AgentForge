@@ -80,6 +80,83 @@ def test_switching_project_invalidates_preview_and_approval(application, tmp_pat
     window.close()
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_active_run_owns_navigation_and_delivers_completion(application, tmp_path, monkeypatch, fails):
+    entered, release = Event(), Event()
+    tokens, routes, controls, settled = [], [], [], []
+
+    def run(identifier, *, digest, cancel, emit):
+        assert identifier == "run" and digest == "approval"
+        tokens.append(cancel)
+        entered.set()
+        assert release.wait(5)
+        if fails:
+            raise ValueError("controlled failure")
+        return "settled"
+
+    def load(*origin):
+        routes.append(origin)
+        return SimpleNamespace(run=run, control=lambda *args: controls.append(args))
+
+    window = desktop.Desktop(tmp_path, None, scheduler_loader=load, local_state=tmp_path / "state")
+    wait(application, lambda: not window.jobs)
+    window.configuration.setText(str(tmp_path / "cfg.json"))
+    window.refresh = lambda: None
+    window._show_preview = settled.append
+    origin = window._paths()
+    window._projects_list([{"repo": str(tmp_path / "other"), "config": None}])
+    window.preview = SimpleNamespace(id="run", request=None)
+    window.approved, window.preview_origin = "approval", origin
+    dialogs = []
+    monkeypatch.setattr(widgets.QFileDialog, "getExistingDirectory", lambda *a: dialogs.append(a))
+    monkeypatch.setattr(window, "_fields", lambda *a: dialogs.append(a))
+    try:
+        window.execute()
+        wait(application, entered.is_set)
+        window.open_project()
+        window.create_disposable()
+        window.configure_project()
+        window.repository.setText(str(tmp_path / "other"))
+        window.configuration.setText(str(tmp_path / "different.json"))
+        assert window._paths() == origin and dialogs == []
+        assert not window.repository.isEnabled() and not window.configuration.isEnabled()
+        window.cancel()
+        assert tokens[0].is_set()
+        wait(application, lambda: bool(controls))
+        release.set()
+        wait(application, lambda: window.started is None and not window.jobs)
+        assert controls == [("cancel", "run")]
+        assert routes == [origin, origin]
+        assert settled == ([] if fails else ["settled"])
+        assert window.repository.isEnabled() and window.configuration.isEnabled()
+        if fails:
+            assert "controlled failure" in window.events.toPlainText()
+    finally:
+        release.set()
+        window.close()
+
+
+def test_configuration_confirmation_does_not_follow_navigation(application, tmp_path, monkeypatch):
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "state")
+    wait(application, lambda: not window.jobs)
+    window.configuration.setText(str(tmp_path / "original.json"))
+    origin = window._paths()
+    calls = []
+
+    def confirm(*_):
+        calls.append("confirm")
+        window.configuration.setText(str(tmp_path / "other.json"))
+        return True
+
+    monkeypatch.setattr(window, "_confirm", confirm)
+    monkeypatch.setattr(window, "_decision", lambda *_: calls.append("decision"))
+    task = SimpleNamespace(scope=["note.txt"], gates=[])
+    window._approve_configuration(origin, {"task": "T"}, origin[1], (2, "sha"), task)
+    window._approve_configuration(origin, {"task": "T"}, origin[1], (2, "sha"), task)
+    assert calls == ["confirm"] and not window.jobs
+    window.close()
+
+
 def test_diagnostics_and_gates_are_separate_and_cancel_sets_only_token(application, tmp_path):
     window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "state")
     window._show_gates([{"gate": "pytest", "outcome": "FAIL"}])

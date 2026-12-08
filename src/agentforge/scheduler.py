@@ -353,8 +353,8 @@ class Scheduler:
                 snapshot: str | None = None) -> RunRecord:
         return recover(self, run_id, decision, upstream_stopped=upstream_stopped, snapshot=snapshot)
 
-    def reverify(self, run_id: str, decision: Review) -> RunRecord:
-        return reverify(self, run_id, decision)
+    def reverify(self, run_id: str, decision: Review, *, cancel: Event | None = None) -> RunRecord:
+        return reverify(self, run_id, decision, cancel=cancel)
 
     def authorize_task(self, task: str, decision: Review) -> None:
         with self._lease() as journal:

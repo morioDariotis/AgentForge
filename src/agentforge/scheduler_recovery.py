@@ -159,7 +159,7 @@ def recover(scheduler, run_id: str, decision: Review, *, upstream_stopped: bool 
         )
 
 
-def reverify(scheduler, run_id: str, decision: Review):
+def reverify(scheduler, run_id: str, decision: Review, *, cancel: Event | None = None):
     if any(redact(text) != text for text in (decision.reviewer, decision.reference)):
         raise GateError("Verification authorization contains suspected credentials or control characters")
     with scheduler._lease() as journal:
@@ -181,7 +181,7 @@ def reverify(scheduler, run_id: str, decision: Review):
         if _entry(cancelled, directory=False, missing=True) is not None:
             cancelled.rename(journal / (attempt.id + "." + uuid4().hex + ".reconciled-cancel"))
         attempt = scheduler._update(journal, attempt, stage="running", decision=decision)
-        cancellation = Event()
+        cancellation = cancel if cancel is not None else Event()
         with scheduler._watch_cancel(journal, attempt.id, cancellation):
             for gate in approval.gates:
                 result = state.gates.get(gate.id)

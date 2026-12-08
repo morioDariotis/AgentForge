@@ -26,7 +26,16 @@ from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
 
 # Load the core models before Qt installs its import hooks.
 # isort: split
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QObject,
+    QRunnable,
+    QSignalBlocker,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -84,6 +93,8 @@ class Desktop(QMainWindow):
         self.approved = None
         self.cancel_event = None
         self.started = None
+        self.execution_fields = None
+        self.execution_run = None
         self.snapshot = None
         self.task_milestones = {}
         self.editor_source = None
@@ -254,21 +265,30 @@ class Desktop(QMainWindow):
         return row
 
     def _browse(self, field, folder):
-        if self.started is not None:
+        origin = self._paths()
+        if not self._available(origin):
             return
         choice = (QFileDialog.getExistingDirectory(self) if folder
                   else QFileDialog.getOpenFileName(self, filter="JSON (*.json)")[0])
-        if choice:
+        if choice and self._available(origin):
             field.setText(choice)
 
     def _paths(self):
         return Path(self.repository.text()).absolute(), Path(self.configuration.text()).absolute()
+
+    def _available(self, origin):
+        return self.started is None and not self.jobs and origin == self._paths()
 
     def _invalidate_preview(self):
         self.preview = self.approved = self.preview_origin = None
         self.inspection_run = None
 
     def _project_changed(self):
+        if self.execution_fields is not None:
+            for field, value in zip((self.repository, self.configuration), self.execution_fields, strict=True):
+                with QSignalBlocker(field):
+                    field.setText(value)
+            return
         self._invalidate_preview()
         self.snapshot = None
         self.task_milestones = {}
@@ -366,7 +386,7 @@ class Desktop(QMainWindow):
 
     def open_project(self):
         row = self.saved_projects.currentData()
-        if row and not self.jobs and self.started is None:
+        if row and self._available(self._paths()):
             self.preview = self.approved = self.snapshot = None
             self.repository.setText(row["repo"])
             self.configuration.setText(row.get("config") or "")
@@ -376,9 +396,15 @@ class Desktop(QMainWindow):
                 self.refresh()
 
     def create_disposable(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         folder = QFileDialog.getExistingDirectory(self, "Parent directory for a new disposable lab")
-        if folder and self._confirm("Create disposable lab", "Create a new local fixture repository and runtime?"):
-            self._job(lambda _: disposable(Path(folder)), self._disposable_ready)
+        if (folder and self._available(origin)
+                and self._confirm("Create disposable lab", "Create a new local fixture repository and runtime?")
+                and self._available(origin)):
+            self._job(lambda _: disposable(Path(folder)),
+                      lambda root: self._disposable_ready(root) if self._available(origin) else None)
 
     def _disposable_ready(self, root):
         self.repository.setText(str(root))
@@ -388,11 +414,17 @@ class Desktop(QMainWindow):
         self.inspect()
 
     def draft_milestone(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         values = self._fields("Draft milestone", (("id", "Milestone ID", ""), ("title", "Title", "")))
-        if values:
+        if values and self._available(origin):
             self._draft(lambda: Milestone(**values))
 
     def draft_task(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         values = self._fields("Draft task", (
             ("id", "Task ID", ""), ("milestone", "Milestone ID", self.milestones.currentText()),
             ("title", "Title", ""), ("objective", "Objective", ""), ("spec", "Specification reference", "AGENTS.md"),
@@ -401,7 +433,7 @@ class Desktop(QMainWindow):
             ("acceptance", "Acceptance criterion", ""),
             ("style", "Machine gate declarations", ("File digest", "Ruff", "Pytest and Ruff")),
         ))
-        if values:
+        if values and self._available(origin):
             def authored():
                 data = dict(values)
                 style = data.pop("style")
@@ -413,16 +445,22 @@ class Desktop(QMainWindow):
             self._draft(authored)
 
     def _draft(self, build):
-        root, _ = self._paths()
+        origin = self._paths()
+        if not self._available(origin):
+            return
+        root, _ = origin
 
         def preview(_):
             project = ProjectRuntime(root)
             proposal = draft(project, build())
             return proposal, project.preview(proposal)
 
-        self._job(preview, lambda result: self._approve_plan(root, *result))
+        self._job(preview, lambda result: self._approve_plan(origin, *result))
 
-    def _approve_plan(self, root, proposal, preview):
+    def _approve_plan(self, origin, proposal, preview):
+        if not self._available(origin):
+            return
+        root, _ = origin
         self._show(self.project_status, preview)
         changed_ids = set(preview["tasks"]["added"]) | set(preview["tasks"]["changed"])
         detail = "\n\n".join(
@@ -433,14 +471,17 @@ class Desktop(QMainWindow):
         )
         if self._confirm("Approve exact runtime plan revision", f"Revision {proposal.base_revision} → "
                          f"{proposal.plan.revision}\n{preview['digest']}\n\n{detail}"):
-            decision = self._decision("Plan approval")
-            if decision:
+            decision = self._decision("Plan approval") if self._available(origin) else None
+            if decision and self._available(origin):
                 self._job(lambda _: ProjectRuntime(root).apply(
                     proposal, confirmed=True, digest=preview["digest"], decision=decision,
                 ).version, lambda _: self.statusBar().showMessage("Plan recorded. Review gate approvals for this revision."))
 
     def configure_project(self):
-        root, _ = self._paths()
+        origin = self._paths()
+        if not self._available(origin):
+            return
+        root, _ = origin
         values = self._fields("Create approved scheduler configuration", (
             ("task", "Task ID (current runtime plan)", ""),
             ("docker", "External Docker executable path", ""),
@@ -454,30 +495,33 @@ class Desktop(QMainWindow):
             ("inputs", "Exact command input files, comma separated", ""),
             ("tests", "Trusted subprocess pytest node IDs, comma separated", ""),
         ))
-        if not values:
+        if not values or not self._available(origin):
             return
         name = self.configuration.text()
         if not name:
             name, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
-        if name:
+        if name and self._available(origin):
             def preview(_):
                 view = ProjectRuntime(root).view()
                 return (view.plan.revision, view.baseline_sha), view.task(values["task"])
 
-            self._job(preview, lambda result: self._approve_configuration(root, values, Path(name), *result))
+            self._job(preview, lambda result: self._approve_configuration(origin, values, Path(name), *result))
 
-    def _approve_configuration(self, root, values, name, revision, task):
+    def _approve_configuration(self, origin, values, name, revision, task):
+        if not self._available(origin):
+            return
+        root, _ = origin
         display = "\n".join(f"{key}: {value}" for key, value in values.items() if value)
         if not self._confirm("Review local execution configuration",
                              f"Revision {revision[0]}, baseline {revision[1]}\n"
                              f"Write scope: {', '.join(task.scope)}\n"
                              f"Required gates: {', '.join(gate.id for gate in task.gates if gate.required)}\n\n{display}"):
             return
-        decision = self._decision("Independent gate and scoped capability approval")
-        if decision:
+        decision = self._decision("Independent gate and scoped capability approval") if self._available(origin) else None
+        if decision and self._available(origin):
             self._job(lambda _: configure(ProjectRuntime(root), values["task"], values, decision, name,
                                           expected=revision),
-                      self._configured_project)
+                      lambda path: self._configured_project(path) if self._available(origin) else None)
 
     def _configured_project(self, path):
         self.configuration.setText(str(path))
@@ -485,14 +529,19 @@ class Desktop(QMainWindow):
         self.refresh()
 
     def onboard(self):
-        root, _ = self._paths()
-        if self._confirm("Connect repository", f"Create AgentForge integration in {root}?"):
+        origin = self._paths()
+        root, _ = origin
+        if (self._available(origin) and self._confirm("Connect repository", f"Create AgentForge integration in {root}?")
+                and self._available(origin)):
             self._job(lambda _: initialize_repository(root, confirmed=True),
                       lambda result: self._show(self.project_status, result))
 
     def initialize(self):
-        root, _ = self._paths()
-        if self._confirm("Initialize runtime", f"Initialize the persisted runtime from the approved plan in {root}?"):
+        origin = self._paths()
+        root, _ = origin
+        if (self._available(origin)
+                and self._confirm("Initialize runtime", f"Initialize the persisted runtime from the approved plan in {root}?")
+                and self._available(origin)):
             def initialize(_):
                 view = ProjectRuntime(root).initialize(confirmed=True)
                 return {"project": view.project_id, "revision": view.plan.revision, "baseline": view.baseline_sha}
@@ -557,16 +606,22 @@ class Desktop(QMainWindow):
                             for row in snapshot["tasks"]))
 
     def ready(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         item = self.tasks.item(self.tasks.currentRow(), 0)
-        decision = self._decision("Approve selected task") if item else None
-        if decision:
-            task = item.text()
+        task = item.text() if item else None
+        decision = self._decision("Approve selected task") if task else None
+        if decision and self._available(origin):
             self._service_job(lambda service, _: service.authorize_task(task, decision), lambda _: self.refresh())
 
     def load_profiles(self):
-        _, path = self._paths()
+        origin = self._paths()
+        if not self._available(origin):
+            return
+        _, path = origin
         self._job(lambda _: SchedulerFiles.model_validate_json(path.read_bytes()),
-                  lambda files: self._load_editor(path, files))
+                  lambda files: self._load_editor(path, files) if self._available(origin) else None)
 
     def _load_editor(self, path, files):
         self.editor_source, self.editor_files = path, files
@@ -576,13 +631,16 @@ class Desktop(QMainWindow):
         self.profile_editor.setVisible(self.profile_editor.isHidden())
 
     def edit_profile(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         if not self.editor_files:
             self.statusBar().showMessage("Load a scheduler configuration first.")
             return
         current = self.editor_files.schedule.profiles
         chain = self.editor_files.schedule.chain
         name, ok = QInputDialog.getItem(self, "Edit profile", "Profile", list(current.profiles), editable=False)
-        if not ok:
+        if not ok or not self._available(origin):
             return
         profile = current.profiles[name]
         values = self._fields("Profile and chain", (
@@ -603,14 +661,17 @@ class Desktop(QMainWindow):
                 })
                 edited = Profiles.model_validate_json(json.dumps(document))
                 self.profile_editor.setPlainText(edited.model_dump_json(indent=2))
-                self.save_profiles()
+                if self._available(origin):
+                    self.save_profiles()
             except ValueError as exc:
                 self.statusBar().showMessage(redact(str(exc))[:512])
 
     def save_profiles(self):
-        root, configuration = self._paths()
-        if (self.editor_source != configuration or configuration.is_relative_to(root)
-                or not self._confirm("Save local configuration", f"Save the edited scheduler settings to {configuration}?")):
+        origin = self._paths()
+        root, configuration = origin
+        if (not self._available(origin) or self.editor_source != configuration or configuration.is_relative_to(root)
+                or not self._confirm("Save local configuration", f"Save the edited scheduler settings to {configuration}?")
+                or not self._available(origin)):
             return
         edited = self.profile_editor.toPlainText()
         original = self.editor_files
@@ -635,7 +696,7 @@ class Desktop(QMainWindow):
             DockerBackend._store(configuration, saved.model_dump(mode="json"))
             return saved
         self._invalidate_preview()
-        self._job(save, lambda files: self._load_editor(configuration, files))
+        self._job(save, lambda files: self._load_editor(configuration, files) if self._available(origin) else None)
 
     def discover(self):
         def discover_local(service, _):
@@ -665,6 +726,8 @@ class Desktop(QMainWindow):
                               lambda result: self._show(self.profile_status, result))
 
     def prepare(self):
+        if not self._available(self._paths()):
+            return
         mode = self.mode.currentData()
         if mode == "dry":
             self._service_job(lambda service, _: service.dry_run(),
@@ -675,12 +738,15 @@ class Desktop(QMainWindow):
                           lambda sha: self._prepare_snapshot(mode, sha or start))
 
     def _prepare_snapshot(self, mode, start):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         if start:
             self.checkpoint.setText(start)
             if not self._confirm("Confirm exact repair checkpoint", start):
                 return
-        decision = self._decision("Approve repair or composition snapshot") if start else None
-        if start and decision is None:
+        decision = self._decision("Approve repair or composition snapshot") if start and self._available(origin) else None
+        if not self._available(origin) or (start and decision is None):
             return
         self._service_job(lambda service, _: service.prepare(mode, start=start, repair=decision), self._show_preview)
 
@@ -716,42 +782,52 @@ class Desktop(QMainWindow):
             self._show(self.execution_details, self.preview)
 
     def approve(self):
-        if (self.preview is None or self.preview.approval is None or self.preview.stage != "prepared"
-                or self.preview_origin != self._paths()):
+        record, origin = self.preview, self.preview_origin
+        if (record is None or record.approval is None or record.stage != "prepared" or not self._available(origin)):
             return
-        digest = fingerprint(self.preview.approval)
-        if self._confirm("Approve exact local execution", f"Authorize this task, model and snapshot?\n{digest}"):
+        digest = fingerprint(record.approval)
+        if (self._confirm("Approve exact local execution", f"Authorize this task, model and snapshot?\n{digest}")
+                and self._available(origin) and self.preview is record):
             self.approved = digest
             self.execution_decision.setText("Exact preview approved. Start will consume it once.")
 
     def execute(self):
-        if (self.started is not None or not self.approved or self.preview is None
-                or self.preview_origin != self._paths()):
+        origin = self.preview_origin
+        if not self.approved or self.preview is None or not self._available(origin):
             return
         record, digest = self.preview, self.approved
         self.approved = None
+        self._run_owned(origin, record.id, lambda service, emit, cancel: service.run(
+            record.id, digest=digest, cancel=cancel, emit=emit,
+        ))
+
+    def _run_owned(self, origin, identifier, operation):
+        self.execution_fields = self.repository.text(), self.configuration.text()
+        self.execution_run = identifier
         self.started, self.cancel_event = monotonic(), Event()
         self.repository.setEnabled(False)
         self.configuration.setEnabled(False)
         cancellation = self.cancel_event
-        self._service_job(lambda service, emit: service.run(record.id, digest=digest, cancel=cancellation, emit=emit),
-                          self._execution_done, self._execution_failed)
+        self._job(lambda emit: operation(self.loader(*origin), emit, cancellation),
+                  self._execution_done, self._execution_failed)
 
-    def _execution_failed(self):
+    def _release_execution(self):
         self.started, self.cancel_event = None, None
+        self.execution_fields, self.execution_run = None, None
         self.repository.setEnabled(True)
         self.configuration.setEnabled(True)
+
+    def _execution_failed(self):
+        self._release_execution()
         self.refresh()
 
     def _execution_done(self, result):
-        self.started, self.cancel_event = None, None
-        self.repository.setEnabled(True)
-        self.configuration.setEnabled(True)
+        self._release_execution()
         self._show_preview(result)
         self.refresh()
 
     def update_elapsed(self):
-        if self.started is not None and self.preview is not None:
+        if self.started is not None and self.preview is not None and self.preview.request is not None:
             profile = self.preview.request.profile.id
             self.activity.setText(f"{self.preview.task}   {profile}   {self.preview.id}   "
                                   f"{monotonic() - self.started:.1f} s")
@@ -764,40 +840,55 @@ class Desktop(QMainWindow):
     def cancel(self):
         if self.cancel_event is not None:
             self.cancel_event.set()
-        if self.preview is not None:
-            identifier = self.preview.id
+        identifier = self.execution_run or (self.preview.id if self.preview is not None else None)
+        if identifier is not None:
             self._service_job(lambda service, _: service.control("cancel", identifier), lambda _: self.refresh())
 
     def resume(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         record = self.preview or (self.snapshot or {}).get("current")
         decision = self._decision("Authorize resume") if record else None
-        if decision:
+        if decision and self._available(origin):
             candidate = record.candidate or record.request.candidate
             self._service_job(lambda service, _: service.resume(record.id, candidate.sha, decision), self._show_preview)
 
     def recover(self):
-        record = self.preview or (self.snapshot or {}).get("current")
-        decision = self._decision("Reconcile interrupted execution") if record else None
-        if decision:
-            self._service_job(lambda service, _: service.recover(record.id, decision), self._execution_done)
+        self._restart("Reconcile interrupted execution", "recover")
 
     def reverify(self):
+        self._restart("Authorize verification restart", "reverify")
+
+    def _restart(self, purpose, method):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         record = self.preview or (self.snapshot or {}).get("current")
-        decision = self._decision("Authorize verification restart") if record else None
-        if decision:
-            self._service_job(lambda service, _: service.reverify(record.id, decision), self._execution_done)
+        decision = self._decision(purpose) if record else None
+        if decision and self._available(origin):
+            self._run_owned(origin, record.id, lambda service, _, cancel: (
+                service.recover(record.id, decision) if method == "recover"
+                else service.reverify(record.id, decision, cancel=cancel)
+            ))
 
     def accept(self):
+        origin = self._paths()
+        if not self._available(origin):
+            return
         record = self.preview or (self.snapshot or {}).get("current")
         if record:
-            self._service_job(lambda service, _: service.review(record.id), lambda ticket: self._accept(record, ticket))
+            self._service_job(lambda service, _: service.review(record.id),
+                              lambda ticket: self._accept(origin, record, ticket))
 
-    def _accept(self, record, ticket):
+    def _accept(self, origin, record, ticket):
+        if not self._available(origin):
+            return
         self._show(self.execution_details, {"candidate": record.candidate, "review_ticket": ticket})
         if not self._confirm("Record independent acceptance", f"Record approval for exact review {ticket.digest}?"):
             return
-        decision = self._decision("Independent acceptance")
-        if decision:
+        decision = self._decision("Independent acceptance") if self._available(origin) else None
+        if decision and self._available(origin):
             self._service_job(lambda service, _: service.review(record.id, ticket=ticket, decision=decision),
                               lambda _: self.refresh())
 
