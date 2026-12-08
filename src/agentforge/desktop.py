@@ -10,6 +10,7 @@ from .application import ProjectRuntime
 from .docker_backend import DockerBackend
 from .gate_engine import redact
 from .gate_spec import fingerprint
+from .laboratory import Laboratory, desktop_state, model_connection
 from .local_model_identity import observe_identity
 from .repository import initialize_repository, inspect_repository
 from .runtime import Review
@@ -61,7 +62,8 @@ class Job(QRunnable):
 
 
 class Desktop(QMainWindow):
-    def __init__(self, repository: Path, configuration: Path | None, scheduler_loader=load_scheduler):
+    def __init__(self, repository: Path, configuration: Path | None, scheduler_loader=load_scheduler, *,
+                 local_state=None):
         super().__init__()
         self.setWindowTitle("AgentForge")
         self.resize(1100, 750)
@@ -76,6 +78,10 @@ class Desktop(QMainWindow):
         self.task_milestones = {}
         self.editor_source = None
         self.editor_files = None
+        self.local_state = local_state if local_state is not None else desktop_state()
+        self.laboratory = Laboratory(self.local_state / "laboratory")
+        self.lab_cancel = None
+        self.lab_report = None
 
         pages = QTabWidget()
         self.setCentralWidget(pages)
@@ -130,6 +136,7 @@ class Desktop(QMainWindow):
             ("Start", self.execute), ("Pause", self.pause), ("Cancel", self.cancel),
             ("Resume", self.resume), ("Recover", self.recover),
         ))
+        self.execution_page = pages.widget(pages.count() - 1)
         self.execution_details = self._text(execution_layout)
         self.events = self._text(execution_layout)
         self.events.document().setMaximumBlockCount(200)
@@ -139,6 +146,24 @@ class Desktop(QMainWindow):
             ("Resume verification", self.reverify),
             ("Record independent acceptance", self.accept),
         ))
+        lab_layout = self._tab(pages, "Laboratory")
+        lab_layout.addWidget(QLabel("Local text playground · No repository or tools"))
+        self.lab_models = QComboBox()
+        lab_layout.addWidget(self.lab_models)
+        self.lab_prompt = self._text(lab_layout, editable=True)
+        self.lab_prompt.setPlaceholderText("Standalone text for the local model")
+        self.lab_prompt.setMaximumHeight(120)
+        lab_layout.addLayout(self._buttons(
+            ("Check local inventory", self.lab_discover), ("Preview local chat", self.lab_preview),
+            ("Cancel chat", self.lab_stop),
+        ))
+        lab_layout.addWidget(QLabel("Agent experiments use separate, scoped task execution"))
+        lab_layout.addLayout(self._buttons(
+            ("Run controlled agent fixture", self.lab_smoke),
+            ("Open task execution", lambda: pages.setCurrentWidget(self.execution_page)),
+            ("Experiment history", self.lab_history), ("Copy report", self.lab_copy), ("Export report", self.lab_export),
+        ))
+        self.lab_result = self._text(lab_layout)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_elapsed)
         self.timer.start(250)
@@ -472,8 +497,75 @@ class Desktop(QMainWindow):
             self._service_job(lambda service, _: service.diagnostics(record.id),
                               lambda result: self._show(self.execution_details, result))
 
+    def lab_discover(self):
+        if self._confirm("Check local model inventory", "Query the approved Ollama loopback inventory?"):
+            self._job(lambda _: model_connection(True), self._lab_inventory)
+
+    def _lab_inventory(self, inventory):
+        self.lab_models.clear()
+        self.lab_models.addItems([model.name for model in inventory.models])
+        self._lab_show({"version": inventory.version, "status": inventory.problem or "Local inventory available",
+                        "models": [model.name for model in inventory.models]})
+
+    def lab_preview(self):
+        model, prompt = self.lab_models.currentText(), self.lab_prompt.toPlainText()
+        if model and prompt.strip() and self.lab_cancel is None:
+            self._job(lambda _: self.laboratory.preview(model, prompt), self._lab_approve)
+
+    def _lab_approve(self, preview):
+        if self.lab_cancel is not None:
+            return
+        digest = fingerprint(preview)
+        if self._confirm("Authorize exact local chat", f"Send this text to {preview.identity.model} on loopback?\n"
+                         f"\n{preview.prompt}\n\nApproval {digest}"):
+            self.lab_cancel = Event()
+            cancel = self.lab_cancel
+            self._job(lambda _: self.laboratory.run(preview, digest, cancel), self._lab_complete,
+                      self._lab_finished)
+
+    def _lab_complete(self, result):
+        self._lab_finished()
+        report, response = result
+        self._lab_show(report)
+        if response:
+            self.lab_result.appendPlainText("\n" + response)
+
+    def _lab_finished(self):
+        self.lab_cancel = None
+
+    def lab_stop(self):
+        if self.lab_cancel is not None:
+            self.lab_cancel.set()
+
+    def lab_smoke(self):
+        if self._confirm("Run agent fixture", "Run deterministic fake edits and verify them in a disposable repository?"):
+            self._job(lambda _: self.laboratory.agent_smoke(), self._lab_show)
+
+    def lab_history(self):
+        self._job(lambda _: self.laboratory.history(), self._lab_show)
+
+    def _lab_show(self, report):
+        self.lab_report = json.dumps(report, default=json_value, indent=2)
+        self.lab_result.setPlainText(self.lab_report)
+
+    def lab_copy(self):
+        if self.lab_report:
+            QApplication.clipboard().setText(self.lab_report)
+
+    def lab_export(self):
+        if self.lab_report:
+            path, _ = QFileDialog.getSaveFileName(self, filter="JSON (*.json)")
+            if path:
+                report = self.lab_report
+
+                def export(_):
+                    with Path(path).open("x", encoding="utf-8") as file:
+                        file.write(report + "\n")
+
+                self._job(export, lambda _: self.statusBar().showMessage("Report saved"))
+
     def closeEvent(self, event):
-        if self.started is not None:
+        if self.started is not None or self.lab_cancel is not None:
             self.statusBar().showMessage("Wait for the active attempt or cancel it before closing.")
             event.ignore()
         else:
