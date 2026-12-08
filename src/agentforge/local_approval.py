@@ -36,13 +36,19 @@ class LocalPreparation(TrustedModel):
 
 def consume(root: Path, prepared: LocalPreparation, approval: str, *, now: datetime | None = None) -> Path:
     """Reserve a trusted run ID before launch, including when execution later crashes."""
+    return reserve_approval(root, prepared.run_id, fingerprint(prepared), prepared.expires, approval, now=now)
+
+
+def reserve_approval(root: Path, run_id: str, digest: str, expires: datetime, approval: str, *,
+                     now: datetime | None = None) -> Path:
+    if not RUN_ID.fullmatch(run_id):
+        raise DockerBoundaryError("Invalid owned run identifier")
     now = datetime.now(UTC) if now is None else now
-    if prepared.expires.utcoffset() is None or not now < prepared.expires <= now + timedelta(hours=1):
+    if expires.utcoffset() is None or not now < expires <= now + timedelta(hours=1):
         raise DockerBoundaryError("The exact local approval is expired or has an invalid expiry")
-    digest = fingerprint(prepared)
     if len(approval) != 64 or not approval.isascii() or not hmac.compare_digest(digest, approval):
         raise DockerBoundaryError("Approval does not match the exact prepared local attempt")
-    record = root / (prepared.run_id + ".consumed")
+    record = root / (run_id + ".consumed")
     try:
         with record.open("x", encoding="ascii") as stream:
             stream.write(digest + "\n")

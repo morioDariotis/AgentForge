@@ -34,10 +34,11 @@ if ($Action -eq 'Provision') {
     $context = Join-Path $state ('provision-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $context -Force
     Copy-Item -LiteralPath $OpenCodeBinary -Destination (Join-Path $context 'opencode')
-    foreach ($file in @('af03-local.Dockerfile', 'export_workspace.py', 'probe_workspace.py', 'run_opencode.py')) {
+    foreach ($file in @('af03-local.Dockerfile', 'export_workspace.py', 'probe_workspace.py', 'run_opencode.py', 'generic_workspace.py')) {
         Copy-Item -LiteralPath (Join-Path $repo "deploy/$file") -Destination $context
     }
     Copy-Item -LiteralPath (Join-Path $repo 'src/agentforge/container_bridge.py') -Destination $context
+    Copy-Item -LiteralPath (Join-Path $repo 'src/agentforge/workspace_bundle.py') -Destination $context
     $buildBase = $PythonBase
     if ($CachedBaseOnly) {
         $baseId = & $docker @dockerOptions image inspect --format '{{.Id}}' $PythonBase

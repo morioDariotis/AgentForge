@@ -27,6 +27,7 @@ def supervise(
     argv: tuple[str, ...], cwd: Path, endpoint: str, model: str, *,
     timeout: float, limit: int, cancel: Event, revalidate: Callable[[], None] | None = None,
     require_inference: bool = False,
+    seed: bytes | None = None,
 ) -> ProcessResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
@@ -57,6 +58,9 @@ def supervise(
 
     def exchange() -> None:
         try:
+            if seed is not None:
+                child.stdin.write(seed + b"\n")
+                child.stdin.flush()
             count, _ = dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop,
                                 revalidate=revalidate, observe=observe)
             if require_inference and not count:

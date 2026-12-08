@@ -1,0 +1,355 @@
+"""Trusted AF02 orchestration for a generic, projected Docker workspace."""
+
+import base64
+import hashlib
+import json
+import os
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Event
+
+from .acceptance import AcceptanceService, GateApproval
+from .agent_profiles import preflight
+from .agents import AgentBlock, AgentRequest, AgentResult, EventSink
+from .docker_backend import DockerBackend, DockerBoundaryError, DockerWriterFailure
+from .gate_engine import redact
+from .gate_spec import GateError, TrustedModel, fingerprint, inside, path_matches
+from .local_approval import reserve_approval
+from .local_model_identity import LocalIdentity, observe_identity
+from .ollama_relay import RelayError
+from .prompt_builder import PromptBinding, _sensitive
+from .providers import CliProbe, LocalModel, OllamaProbe, normalize
+from .repository import _directory
+from .runtime import Attempt, gate_digest
+from .workspace_bundle import (
+    MAX_BUNDLE,
+    MAX_FILE,
+    MAX_FILES,
+    decode,
+    encode,
+    paths_checked,
+)
+from .worktree import Change, _safe_paths
+
+
+class HandoffApproval(TrustedModel):
+    run_id: str
+    request_digest: str
+    gate_approval_digest: str
+    composition_digest: str
+    seed_digest: str
+    image: str
+    opencode_version: str
+    toolchain_digest: str
+    identity: LocalIdentity
+    expires: datetime
+    deletions: tuple[str, ...] = ()
+    host_policy_digest: str
+
+
+class ExportRejected(GateError):
+    """Stopped-writer export failed validation before host mutation."""
+
+
+def _host_policy_digest() -> str:
+    directory = Path(__file__).parent
+    digest = hashlib.sha256()
+    for name in (
+        "docker_adapter.py", "docker_backend.py", "workspace_bundle.py", "local_transport.py",
+        "container_bridge.py", "ollama_relay.py", "local_model_identity.py", "local_approval.py",
+        "worktree.py", "acceptance.py", "agent_profiles.py", "gate_engine.py", "providers.py",
+    ):
+        digest.update((directory / name).read_bytes())
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class DockerAdapter:
+    backend: DockerBackend
+    service: AcceptanceService
+    gates: GateApproval
+    approved: HandoffApproval | None = None
+    decision_digest: str = ""
+
+    def _active(self, request: AgentRequest):
+        service, approval = self.service, self.gates
+        view = service.runtime.view()
+        task = view.task(request.task_id)
+        state = view.tasks[request.task_id]
+        candidate = request.candidate
+        if (
+            view.verification is not None or state.state != "RUNNING" or state.attempt is None
+            or state.execution is None or state.execution.start_version != request.attempt_version
+            or not view.matches_dependencies(task)
+            or dict(request.dependencies) != state.execution.dependencies
+            or request.project_id != view.project_id or candidate.plan_revision != view.plan.revision
+            or candidate.baseline_sha != view.baseline_sha or request.owned != service.owned
+            or Path(view.repository) != Path(request.owned.repository)
+        ):
+            raise GateError("Request does not identify the active approved task attempt and dependency events")
+        if (
+            approval.subject != "task" or approval.project_id != request.project_id
+            or approval.identifier != request.task_id or approval.revision != candidate.plan_revision
+            or approval.baseline_sha != candidate.baseline_sha or approval.scope != request.scope
+            or approval.protected_approval is not None
+            or any(not any(path_matches(scope, allowed) for allowed in task.scope) for scope in request.scope)
+        ):
+            raise GateError("Generic execution does not match the gate approval or task scope")
+        declarations = {(item.id, item.type, item.required, gate_digest(item)) for item in task.gates}
+        approved = {(item.id, item.kind, item.required, item.declaration_digest) for item in approval.gates}
+        if (declarations != approved or len(approved) != len(approval.gates)
+                or not any(item.required for item in approval.gates)
+                or any(item.kind != "file" for item in approval.gates)):
+            raise GateError("Generic execution requires exact independently approved file gates")
+        return view, state
+
+    def _projection(self, request: AgentRequest, prompt: bytes):
+        request.check_prompt(prompt)
+        view, state = self._active(request)
+        manifest = json.loads(prompt)
+        binding = PromptBinding.model_validate_json(json.dumps(manifest["binding"]))
+        if (
+            manifest["task"] != request.task_id or manifest["mode"] not in ("initial", "repair", "escalation")
+            or (binding.project_id, binding.attempt_version, binding.candidate, binding.dependencies,
+                binding.write_scope, binding.protected) != (
+                request.project_id, request.attempt_version, request.candidate, request.dependencies,
+                request.scope, self.gates.protected,
+            )
+        ):
+            raise GateError("Prompt manifest does not describe this exact task, snapshot, and scope")
+        profile = request.profile
+        if (profile.provider != "opencode" or profile.role != "worker" or profile.model is None
+                or not profile.model.startswith("ollama/") or profile.limits.timeout > 300):
+            raise GateError("A bounded local OpenCode worker profile is required")
+        grants = {(grant.capability, grant.scope) for grant in profile.requested}
+        if grants != {(item.grant.capability, item.grant.scope) for item in profile.approvals}:
+            raise GateError("The exact local capability grants require approval")
+        if any(cap not in ("repository_read", "repository_write", "shell_network") for cap, _ in grants):
+            raise GateError("Only projected files and the approved relay are supported")
+        reads = tuple(sorted(scope for cap, scope in grants if cap == "repository_read"))
+        writes = tuple(sorted(scope for cap, scope in grants if cap == "repository_write"))
+        endpoints = [scope for cap, scope in grants if cap == "shell_network"]
+        if len(endpoints) != 1 or not writes:
+            raise GateError("An exact relay and exact writable file grants are required")
+        if len(set(reads) | set(writes)) > MAX_FILES:
+            raise GateError("Projected file count exceeds the workspace bound")
+        paths_checked(set(reads) | set(writes))
+        worktrees = self.service.worktrees
+        for path in (*reads, *writes):
+            if _sensitive(path) or Path(path).name.casefold() in ("opencode.json", "opencode.jsonc", "agents.md"):
+                raise GateError("Sensitive paths cannot enter the agent workspace")
+            worktrees._scope((Change("M", path),), None, self.gates.protected)
+        worktrees._scope(tuple(Change("M", path) for path in writes), request.scope, self.gates.protected)
+        prerequisites = tuple(dep.candidate.sha for _, dep in request.dependencies)
+        observed = worktrees.observe(request.owned, request.candidate, request.scope,
+                                     protected=self.gates.protected, prerequisites=prerequisites)
+        root = Path(observed.worktree)
+        tree = worktrees._tree_entries(root, request.candidate.sha)
+        _safe_paths(tuple(set(tree) | set(writes)))
+        for name in writes:
+            if any(path_matches(other, name) or path_matches(name, other) for other in tree if other != name):
+                raise GateError("Writable path collides with existing file or directory")
+            if name in tree and name not in reads:
+                raise GateError("Existing writable files require explicit read approval")
+            if name not in tree and worktrees._git(root, "check-ignore", "--no-index", "--", name,
+                                                   accepted=(0, 1)).returncode == 0:
+                raise GateError("Writable path is ignored")
+        worktrees._blob_rules(root, list(writes))
+        files = {}
+        for name in reads:
+            if name not in tree or tree[name][0] != b"100644":
+                raise GateError("Projection requires a tracked non-executable regular file")
+            with inside(root, name, directory=False).open("rb") as stream:
+                files[name] = stream.read(MAX_FILE + 1)
+            if sum(map(len, files.values())) > MAX_BUNDLE:
+                raise GateError("Projected content exceeds the workspace byte bound")
+        return view, state, root, files, writes, endpoints[0], observed.composition_digest
+
+    @staticmethod
+    def _seed(files, prompt, writes) -> bytes:
+        seed = json.dumps({
+            "files": json.loads(encode(files)), "prompt": prompt.decode("utf-8"), "writes": writes,
+        }, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        if len(seed) > MAX_BUNDLE:
+            raise GateError("Approved prompt and workspace exceed the seed byte bound")
+        return seed
+
+    def preview(self, request: AgentRequest, prompt: bytes, image: str, expires: datetime, *,
+                deletions: tuple[str, ...] = ()) -> HandoffApproval:
+        _, state, _, files, writes, endpoint, composition = self._projection(request, prompt)
+        paths_checked(deletions)
+        if not set(deletions).issubset(set(writes) & files.keys()):
+            raise GateError("Deletion approval must name an existing writable projected file")
+        if not self.backend.discover() or not self.backend.supports_workspace_bundle(image):
+            raise DockerBoundaryError("Provisioned generic Docker image or Linux engine is unavailable")
+        version, toolchain = self.backend.toolchain(image)
+        identity = observe_identity(endpoint, request.profile.model.removeprefix("ollama/"))
+        eligibility = preflight(
+            request.profile, cli=CliProbe(executable="/usr/local/bin/opencode", version=f"opencode v{version}",
+                                         flags=("--standalone", "--format", "--model")),
+            ollama=OllamaProbe(executable=None, endpoint=endpoint, version=identity.version, models=(
+                LocalModel(name=identity.model, capabilities=("completion", "tools"),
+                           context_length=identity.context_length),
+            )),
+        )
+        if eligibility.status != "unknown_effective_capabilities":
+            raise GateError(eligibility.detail)
+        # A second preview for the same attempt cannot create a fresh consumption slot.
+        run_id = hashlib.sha256(json.dumps([
+            request.owned.repository, request.project_id, request.task_id, request.attempt_version, state.attempt.id,
+        ]).encode()).hexdigest()[:32]
+        return HandoffApproval(
+            run_id=run_id, request_digest=fingerprint(request), gate_approval_digest=fingerprint(self.gates),
+            composition_digest=composition, seed_digest=hashlib.sha256(self._seed(files, prompt, writes)).hexdigest(),
+            image=image, opencode_version=version, toolchain_digest=toolchain, identity=identity, expires=expires,
+            deletions=tuple(sorted(deletions)), host_policy_digest=_host_policy_digest(),
+        )
+
+    def _import(self, request, prompt, observation, archive, sink, cancel) -> dict:
+        view, state, root, previous, writes, _, composition = self._projection(request, prompt)
+        try:
+            proposed = decode(archive)
+        except ValueError as exc:
+            raise ExportRejected("Stopped archive is invalid or exceeds its bounds") from exc
+        changes = sorted(name for name in previous.keys() | proposed.keys() if previous.get(name) != proposed.get(name))
+        if any(name not in writes for name in changes):
+            raise ExportRejected("Stopped export changes a file outside the approved writable projection")
+        if previous.keys() - proposed.keys() - set(self.approved.deletions):
+            raise ExportRejected("Stopped export deletes a file without explicit deletion approval")
+        if (
+            cancel.is_set() or observation.process_state != "COMPLETED" or observation.status != "EXITED"
+            or observation.exit_code != 0 or self.approved.composition_digest != composition
+            or self.approved.seed_digest != hashlib.sha256(self._seed(previous, prompt, writes)).hexdigest()
+        ):
+            raise ExportRejected("Stopped export does not match the approved execution and workspace")
+        rows = [base64.b64decode(line[11:], validate=True)
+                for line in observation.stderr.splitlines() if line.startswith(b"AF03_EVENT ")]
+        result = normalize("opencode", replace(observation, stdout=b"\n".join(rows), stderr=b""),
+                           request.profile.limits.output_bytes, sink)
+        if result.outcome != "EXITED" or not changes:
+            return {"result": (result if result.outcome != "EXITED" else
+                               AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed")).model_dump(mode="json")}
+        for name in changes:
+            if name not in proposed:
+                inside(root, name, directory=False).unlink()
+                continue
+            parent = root
+            for component in name.split("/")[:-1]:
+                parent = _directory(parent) / component
+                parent.mkdir(exist_ok=True)
+                _directory(parent)
+            target = inside(root, name, directory=False, missing=True)
+            with NamedTemporaryFile(dir=parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(proposed[name])
+            try:
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        checkpoint = self.service.worktrees.checkpoint(
+            request.owned, request.scope, "Verified Docker export", protected=self.gates.protected,
+            prerequisites=tuple(dep.candidate.sha for _, dep in request.dependencies),
+        )
+        candidate = request.candidate.model_copy(update={"sha": checkpoint})
+        self.service.runtime.finish(
+            request.task_id, Attempt(id=state.attempt.id, outcome="EXITED", exit_code=0),
+            expected=view.version, attempt_version=request.attempt_version, candidate=candidate,
+        )
+        receipts = {}
+        for gate in self.gates.gates:
+            receipt = self.service.verify(self.gates, gate.id, candidate=candidate, cancel=cancel)
+            receipts[gate.id] = {
+                **receipt.model_dump(), "outcome": self.service.engine.store.read(receipt).outcome,
+            }
+        return {"result": result.model_copy(update={"claimed_paths": tuple(changes)}).model_dump(mode="json"),
+                "candidate": checkpoint, "receipts": receipts}
+
+    def run(self, request: AgentRequest, prompt: bytes, emit, cancel: Event) -> AgentResult:
+        sink = EventSink(request.profile.limits.output_bytes, emit)
+        if cancel.is_set():
+            return AgentResult(outcome="CANCELLED", process="not_started")
+        if self.approved is None or self.decision_digest != fingerprint(self.approved):
+            return AgentResult(outcome="PERMISSION_REQUIRED", process="not_started",
+                               block=AgentBlock(kind="permission", reason="Approve the exact generic preview"))
+        try:
+            current = self.preview(request, prompt, self.approved.image, self.approved.expires,
+                                   deletions=self.approved.deletions)
+            if current != self.approved:
+                raise GateError("Approved request, image, model, or projected content changed")
+            _, _, _, files, writes, _, _ = self._projection(request, prompt)
+            lock = self.service.worktrees.directory / (Path(request.owned.root).name + ".docker-writer")
+            try:
+                marker = lock.open("x", encoding="ascii")
+            except FileExistsError as exc:
+                raise GateError("Existing writer marker requires explicit reconciliation") from exc
+            try:
+                with marker:
+                    json.dump({"run_id": current.run_id, "approval": self.decision_digest}, marker)
+                    marker.flush()
+                    os.fsync(marker.fileno())
+                try:
+                    reserve_approval(self.backend.state, current.run_id, fingerprint(current), current.expires,
+                                     self.decision_digest)
+                except DockerBoundaryError as exc:
+                    raise GateError(str(exc)) from exc
+            except BaseException:
+                lock.unlink()
+                raise
+        except (DockerBoundaryError, OSError, RelayError) as exc:
+            sink.send("diagnostic", redact(str(exc)))
+            return AgentResult(outcome="BLOCKED_EXTERNAL", process="not_started")
+        except (ValueError, KeyError, TypeError) as exc:
+            sink.send("diagnostic", redact(str(exc)))
+            return AgentResult(outcome="PERMISSION_REQUIRED", process="not_started")
+        sink.send("startup")
+        try:
+            execution = self.backend.run_workspace(
+                current.run_id, current.image,
+                ("/usr/local/bin/python", "/opt/agentforge/generic_workspace.py", current.identity.model,
+                 str(min(current.identity.context_length, 8192))),
+                identity=current.identity, timeout=request.profile.limits.timeout,
+                limit=request.profile.limits.output_bytes, cancel=cancel, seed=self._seed(files, prompt, writes),
+                persist=lambda result, archive: self._import(request, prompt, result, archive, sink, cancel),
+            )
+        except DockerWriterFailure as exc:
+            sink.send("diagnostic", exc.result.detail)
+            if exc.result.process_state == "UNCERTAIN":
+                return AgentResult(outcome="INFRA_ERROR", process="uncertain",
+                                   block=AgentBlock(kind="cleanup", reason="Reconcile the writer and relay"))
+            # A settled writer is insufficient on its own: the holder and volume
+            # must also have been removed before allowing any future attempt.
+            if not self._cleaned(current.run_id):
+                return AgentResult(outcome="INFRA_ERROR", process="uncertain",
+                                   block=AgentBlock(kind="cleanup", reason="Reconcile workspace resource cleanup"))
+            lock.unlink()
+            if exc.result.status in ("TIMEOUT", "INTERRUPTED"):
+                return AgentResult(outcome="TIMEOUT" if exc.result.status == "TIMEOUT" else "CANCELLED",
+                                   process="completed")
+            return AgentResult(outcome="IMPLEMENTATION_FAILURE" if exc.result.status == "EXITED"
+                               else "INFRA_ERROR", process="completed", exit_code=exc.result.exit_code)
+        except ExportRejected as exc:
+            sink.send("diagnostic", f"Export rejected: {exc}")
+            if self._cleaned(current.run_id):
+                lock.unlink()
+                return AgentResult(outcome="INFRA_ERROR", process="completed")
+            return AgentResult(outcome="INFRA_ERROR", process="uncertain",
+                               block=AgentBlock(kind="cleanup", reason="Rejected export requires cleanup reconciliation"))
+        except (ValueError, OSError) as exc:
+            sink.send("diagnostic", str(exc))
+            return AgentResult(outcome="INFRA_ERROR", process="uncertain",
+                               block=AgentBlock(kind="cleanup", reason="Inspect lifecycle and worktree before retry"))
+        if not execution["resources_removed"]:
+            return AgentResult(outcome="INFRA_ERROR", process="uncertain",
+                               block=AgentBlock(kind="cleanup", reason="Workspace cleanup needs reconciliation"))
+        lock.unlink()
+        return AgentResult.model_validate_json(json.dumps(execution["evidence"]["result"]))
+
+    def _cleaned(self, run_id: str) -> bool:
+        lifecycle = self.backend.state / run_id / "workspace.json"
+        try:
+            record = json.loads(lifecycle.read_bytes())
+            return record.get("resources_removed") is True
+        except (OSError, ValueError, AttributeError):
+            return False

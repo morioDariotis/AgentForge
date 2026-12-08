@@ -3,6 +3,7 @@
 import errno
 import os
 import socket
+import sys
 from pathlib import Path
 
 
@@ -33,6 +34,12 @@ def main() -> None:
             raise ValueError("Network route reached beyond loopback")
     if list(Path("/workspace").iterdir()):
         raise ValueError("Workspace is not empty")
+    if sys.argv[1:] == ["generic"]:
+        for name in ("generic_workspace.py", "workspace_bundle.py"):
+            helper = Path("/opt/agentforge") / name
+            with helper.open("rb") as stream:
+                if not stream.read(1):
+                    raise ValueError("Generic workspace helper unavailable")
     print("WORKSPACE_PROBE_OK")
 
 

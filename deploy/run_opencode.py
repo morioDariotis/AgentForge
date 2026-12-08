@@ -10,7 +10,7 @@ from threading import Thread
 BRIDGE = Path(__file__).with_name("container_bridge.py")
 
 
-def config(model: str, port: int, context: int) -> dict:
+def config(model: str, port: int, context: int, *, read_paths=("result.txt",), write_paths=("result.txt",)) -> dict:
     return {
         "model": f"af-local/{model}",
         "plugins": ["-opencode.provider.ollama", "-opencode.provider.lmstudio", "-opencode.provider.vllm"],
@@ -27,15 +27,16 @@ def config(model: str, port: int, context: int) -> dict:
         }},
         "permissions": [
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "read", "resource": "/workspace/result.txt", "effect": "allow"},
-            {"action": "read", "resource": "result.txt", "effect": "allow"},
-            {"action": "edit", "resource": "/workspace/result.txt", "effect": "allow"},
-            {"action": "edit", "resource": "result.txt", "effect": "allow"},
+            *(
+                {"action": action, "resource": prefix + path, "effect": "allow"}
+                for action, paths in (("read", read_paths), ("edit", write_paths))
+                for path in paths for prefix in ("/workspace/", "")
+            ),
         ],
     }
 
 
-def run(model: str, prompt: str, context: str) -> int:
+def run(model: str, prompt: str, context: str, *, read_paths=("result.txt",), write_paths=("result.txt",)) -> int:
     home = Path("/tmp/agentforge")
     home.mkdir(mode=0o700)
     config_dir = home / ".config" / "opencode"
@@ -63,7 +64,8 @@ def run(model: str, prompt: str, context: str) -> int:
 
         drain = Thread(target=drain_bridge, daemon=True)
         drain.start()
-        (config_dir / "opencode.json").write_text(json.dumps(config(model, port, int(context))), encoding="utf-8")
+        settings = config(model, port, int(context), read_paths=read_paths, write_paths=write_paths)
+        (config_dir / "opencode.json").write_text(json.dumps(settings), encoding="utf-8")
         with subprocess.Popen(
             ["/usr/local/bin/opencode", "run", "--standalone", "--format", "json",
              "--model", f"af-local/{model}", "--", prompt],

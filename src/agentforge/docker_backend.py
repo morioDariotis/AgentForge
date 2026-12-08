@@ -28,6 +28,12 @@ class DockerBoundaryError(ValueError):
     """The isolated fixture cannot be run or safely reconciled."""
 
 
+class DockerWriterFailure(DockerBoundaryError):
+    def __init__(self, detail: str, result: ProcessResult):
+        super().__init__(detail)
+        self.result = result
+
+
 class DockerBackend:
     """Windows-hosted backend with an offline Linux container boundary."""
 
@@ -64,6 +70,13 @@ class DockerBackend:
         if not re.fullmatch(r"2\.\d+\.\d+", version) or not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise DockerBoundaryError("Pinned OpenCode image provenance is unavailable")
         return version, digest
+
+    def supports_workspace_bundle(self, image: str) -> bool:
+        if not self._image_allowed(image):
+            return False
+        label = '{{index .Config.Labels "org.agentforge.workspace.bundle"}}'
+        result = self._docker(("image", "inspect", "--format", label, image))
+        return result.status == "EXITED" and result.exit_code == 0 and result.stdout.strip() == b"1"
 
     @staticmethod
     def _name(run_id: str) -> str:
@@ -206,6 +219,7 @@ class DockerBackend:
     def run_workspace(
         self, run_id: str, image: str, argv: tuple[str, ...], *, identity: LocalIdentity,
         timeout: float, limit: int, cancel: Event, persist: Callable[[ProcessResult, bytes], dict],
+        seed: bytes | None = None,
     ) -> dict:
         """Retain a quota-bounded volume until stopped-writer export and evidence persistence."""
         name = self._name(run_id)
@@ -252,8 +266,9 @@ class DockerBackend:
             probe = uuid.uuid4().hex
             payload["probe"] = probe
             transition("PROBING")
+            probe_args = ("generic",) if seed is not None else ()
             checked = self._run(
-                image, ("/usr/local/bin/python", "/opt/agentforge/probe_workspace.py"), 10, 1024, cancel,
+                image, ("/usr/local/bin/python", "/opt/agentforge/probe_workspace.py", *probe_args), 10, 1024, cancel,
                 owner=probe, volume=name,
             )
             if (checked.status, checked.exit_code, checked.process_state, checked.stdout.strip()) != (
@@ -262,10 +277,13 @@ class DockerBackend:
                 raise DockerBoundaryError("Workspace containment probe failed")
             payload["workspace_probe"] = True
             transition("WRITING")
-            observation = self._run(image, argv, timeout, limit, cancel, relay=identity, owner=writer, volume=name)
+            extra = {"seed": seed} if seed is not None else {}
+            observation = self._run(image, argv, timeout, limit, cancel, relay=identity, owner=writer, volume=name,
+                                    **extra)
             if observation.status != "EXITED" or observation.exit_code != 0 or observation.process_state != "COMPLETED":
-                raise DockerBoundaryError(
+                raise DockerWriterFailure(
                     f"Writer did not finish cleanly ({run_id}); see {self.state / writer / 'execution.json'}",
+                    observation,
                 )
             if cancel.is_set() or not self._volume_ready(run_id):
                 raise DockerBoundaryError("Workspace export prerequisites unavailable")
@@ -273,8 +291,11 @@ class DockerBackend:
             if live.status != "EXITED" or live.exit_code != 0 or live.stdout.strip() != b"true":
                 raise DockerBoundaryError("Workspace holder stopped before export")
             transition("EXPORTING")
+            exporter_file = "generic_workspace.py" if seed is not None else "export_workspace.py"
+            exporter_args = ("export",) if seed is not None else ()
             exported = self._run(
-                image, ("/usr/local/bin/python", "/opt/agentforge/export_workspace.py"), 10, 32_768, cancel,
+                image, ("/usr/local/bin/python", f"/opt/agentforge/{exporter_file}", *exporter_args),
+                10, 524_288 if seed is not None else 32_768, cancel,
                 owner=exporter, volume=name, readonly=True,
             )
             if exported.status != "EXITED" or exported.exit_code != 0 or exported.process_state != "COMPLETED":
@@ -353,7 +374,7 @@ class DockerBackend:
             return False
 
     def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False,
-             synthetic_probe=False):
+             synthetic_probe=False, seed=None):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         run_id = owner if owner is not None else uuid.uuid4().hex
@@ -402,6 +423,7 @@ class DockerBackend:
                     self.state, relay.endpoint, relay.model, timeout=timeout, limit=limit, cancel=cancel,
                     revalidate=None if synthetic_probe else revalidate,
                     require_inference=volume is not None or synthetic_probe,
+                    **({"seed": seed} if seed is not None else {}),
                 )
         finally:
             try:
