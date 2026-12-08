@@ -15,7 +15,17 @@ from .agent_profiles import preflight
 from .agents import AgentBlock, AgentRequest, AgentResult, EventSink
 from .docker_backend import DockerBackend, DockerBoundaryError, DockerWriterFailure
 from .gate_engine import redact
-from .gate_spec import GateError, TrustedModel, fingerprint, inside, path_matches
+from .gate_spec import (
+    CommandGate,
+    FileGate,
+    GateError,
+    IsolatedInvocation,
+    TrustedModel,
+    fingerprint,
+    inside,
+    path_matches,
+)
+from .isolated_verifier import DockerVerifier
 from .local_approval import reserve_approval
 from .local_model_identity import LocalIdentity, observe_identity
 from .ollama_relay import RelayError
@@ -60,6 +70,7 @@ def _host_policy_digest() -> str:
         "docker_adapter.py", "docker_backend.py", "workspace_bundle.py", "local_transport.py",
         "container_bridge.py", "ollama_relay.py", "local_model_identity.py", "local_approval.py",
         "worktree.py", "acceptance.py", "agent_profiles.py", "gate_engine.py", "providers.py",
+        "gate_spec.py", "isolated_verifier.py",
     ):
         digest.update((directory / name).read_bytes())
     return digest.hexdigest()
@@ -100,9 +111,21 @@ class DockerAdapter:
         declarations = {(item.id, item.type, item.required, gate_digest(item)) for item in task.gates}
         approved = {(item.id, item.kind, item.required, item.declaration_digest) for item in approval.gates}
         if (declarations != approved or len(approved) != len(approval.gates)
-                or not any(item.required for item in approval.gates)
-                or any(item.kind != "file" for item in approval.gates)):
-            raise GateError("Generic execution requires exact independently approved file gates")
+                or not any(item.required for item in approval.gates)):
+            raise GateError("Generic execution requires exact independently approved gates")
+        verifier = service.engine.executor
+        for gate in approval.gates:
+            if gate.kind == "file":
+                continue
+            if (not isinstance(gate, CommandGate) or not isinstance(gate.invocation, IsolatedInvocation)
+                    or not isinstance(verifier, DockerVerifier) or verifier.owned != self.service.owned
+                    or gate.invocation not in approval.policy.commands
+                    or any(not any(path_matches(test, prefix) for prefix in approval.protected)
+                           for test in gate.invocation.trusted_tests)):
+                raise GateError("Generic execution requires file gates or an approved isolated command verifier")
+            verifier.check(gate.invocation)
+            if not verifier.backend._image_allowed(gate.invocation.image):
+                raise DockerBoundaryError("The offline command verifier image is unavailable")
         return view, state
 
     def _projection(self, request: AgentRequest, prompt: bytes):
@@ -184,7 +207,8 @@ class DockerAdapter:
             raise GateError("Deletion approval must name an existing writable projected file")
         required_deletions = {
             gate.path for gate in self.gates.gates
-            if gate.required and gate.predicate == "absent" and (root / gate.path).is_file()
+            if isinstance(gate, FileGate) and gate.required and gate.predicate == "absent"
+            and (root / gate.path).is_file()
         }
         if required_deletions - set(deletions):
             raise GateError("An existing file must be removed to pass the gate. Explicit deletion approval is required")
@@ -268,9 +292,10 @@ class DockerAdapter:
         receipts = {}
         for gate in self.gates.gates:
             receipt = self.service.verify(self.gates, gate.id, candidate=candidate, cancel=cancel)
-            receipts[gate.id] = {
-                **receipt.model_dump(), "outcome": self.service.engine.store.read(receipt).outcome,
-            }
+            evidence = self.service.engine.store.read(receipt)
+            receipts[gate.id] = {**receipt.model_dump(), "outcome": evidence.outcome}
+            if evidence.process_state == "UNCERTAIN" or cancel.is_set():
+                break
         return {"result": result.model_copy(update={"claimed_paths": tuple(changes)}).model_dump(mode="json"),
                 "candidate": checkpoint, "receipts": receipts}
 

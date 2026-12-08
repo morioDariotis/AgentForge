@@ -23,6 +23,7 @@ from .gate_spec import (
     ExecutionPolicy,
     FileGate,
     GateError,
+    IsolatedInvocation,
     TrustedGate,
     TrustedModel,
     authorize,
@@ -80,6 +81,8 @@ class ProcessResult:
     stderr: bytes = b""
     detail: str = ""
     process_state: ProcessState | None = None
+    execution_digest: str | None = None
+    execution_id: str | None = None
 
 
 class Executor(Protocol):
@@ -169,9 +172,11 @@ class LocalExecutor:
                 except OSError:
                     detail += ". Process group termination unconfirmed"
             # Pipe readers may still be attached to a descendant process.
-            return ProcessResult(
-                status, process.poll(), detail=detail + ". Process tree not verified", process_state="UNCERTAIN",
-            )
+            with lock:
+                return ProcessResult(
+                    status, process.poll(), bytes(buffers[0]), bytes(buffers[1]),
+                    detail=detail + ". Process tree not verified", process_state="UNCERTAIN",
+                )
         return ProcessResult(status, process.returncode, bytes(buffers[0]), bytes(buffers[1]), detail, "COMPLETED")
 
 
@@ -197,6 +202,8 @@ class Evidence(TrustedModel):
     diagnostic: str
     artifacts: tuple[Artifact, ...]
     process_state: ProcessState | None = None
+    execution_digest: Digest | None = None
+    execution_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")] | None = None
     manual_review: Review | None = None
     manual_parent: Digest | None = None
 
@@ -273,6 +280,7 @@ class GateEngine:
         argv = ()
         cwd = ""
         exit_code = None
+        execution_digest = execution_id = None
         process_state: ProcessState = "NOT_STARTED"
         definition_digest, policy_digest = fingerprint(gate), fingerprint(policy)
         try:
@@ -291,12 +299,19 @@ class GateEngine:
                     raise GateError("A skipped gate requires an explicit reason")
                 outcome, code, detail = "SKIPPED", "skipped", skip_reason
             elif isinstance(gate, CommandGate):
-                argv = (gate.invocation.executable, *gate.invocation.arguments)
+                isolated = isinstance(gate.invocation, IsolatedInvocation)
+                argv = (gate.invocation.tool, *gate.invocation.targets) if isolated else (
+                    gate.invocation.executable, *gate.invocation.arguments,
+                )
                 if any(redact(arg) != arg for arg in argv):
                     raise GateError("Command arguments contain suspected credentials or control characters")
+                if isolated and not callable(getattr(self.executor, "run_isolated", None)):
+                    raise GateError("Approved isolated verifier is unavailable")
                 # An executor exception does not prove that no process started.
                 process_state = "UNCERTAIN"
-                result = self.executor.run(argv, directory, gate.timeout, gate.max_output, cancel)
+                result = (self.executor.run_isolated(gate, context, before, cancel) if isolated else
+                          self.executor.run(argv, directory, gate.timeout, gate.max_output, cancel))
+                execution_digest, execution_id = result.execution_digest, result.execution_id
                 exit_code = result.exit_code
                 if result.process_state is not None:
                     process_state = result.process_state
@@ -305,9 +320,11 @@ class GateEngine:
                 outcome, code, detail = self._command_outcome(result)
                 if outcome == "PASS" and process_state != "COMPLETED":
                     outcome, code, detail = "ERROR", "process_unconfirmed", "Process completion unconfirmed"
+                if isolated and outcome == "PASS" and not (execution_digest and execution_id):
+                    outcome, code, detail = "ERROR", "execution_unbound", "Isolated execution evidence is missing"
                 if len(result.stdout) + len(result.stderr) > gate.max_output:
                     outcome, code, detail = "ERROR", "output_limit", "Executor exceeded its capture limit"
-                elif result.status == "EXITED":
+                elif result.status == "EXITED" or isolated:
                     outputs = {
                         name: redact(data.decode("utf-8", "replace")).encode("utf-8")
                         for name, data in (("stdout", result.stdout), ("stderr", result.stderr)) if data
@@ -349,7 +366,7 @@ class GateEngine:
             started_at=started.isoformat(), ended_at=datetime.now(UTC).isoformat(), duration=monotonic() - begin,
             exit_code=exit_code, outcome=outcome, diagnostic_code=code,
             diagnostic=redact(detail).encode("utf-8")[:gate.max_output].decode("utf-8", "ignore"), artifacts=artifacts,
-            process_state=process_state,
+            process_state=process_state, execution_digest=execution_digest, execution_id=execution_id,
         )
         return self.store._publish(record, outputs)
 

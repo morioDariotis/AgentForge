@@ -9,8 +9,10 @@ from typing import Literal
 
 from .gate_engine import Evidence, GateContext, GateEngine, Receipt, redact
 from .gate_spec import (
+    CommandGate,
     ExecutionPolicy,
     GateError,
+    IsolatedInvocation,
     ManualGate,
     TrustedGate,
     TrustedModel,
@@ -139,6 +141,11 @@ class AcceptanceService:
                 declaration.type, declaration.required, gate_digest(declaration),
             ):
                 raise GateError("Approved gate definition differs from the active declaration")
+            if isinstance(gate, CommandGate) and isinstance(gate.invocation, IsolatedInvocation) and any(
+                not any(path_matches(test, prefix) for prefix in approval.protected)
+                for test in gate.invocation.trusted_tests
+            ):
+                raise GateError("Trusted command test files must be protected by the gate approval")
         composition = self.worktrees.composition(
             self.owned, candidate, tuple(item.candidate.sha for item in dependencies.values()),
             milestone=approval.subject == "milestone",

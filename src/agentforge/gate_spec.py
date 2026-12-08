@@ -6,7 +6,7 @@ import os
 from pathlib import Path, PureWindowsPath
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .portable import GateSpec, Identifier
 from .repository import _directory, _entry
@@ -95,9 +95,47 @@ class Invocation(TrustedModel):
         return self
 
 
+Version = Annotated[str, StringConstraints(pattern=r"^[0-9]+(?:\.[0-9]+){1,3}$", max_length=24)]
+
+
+class IsolatedInvocation(TrustedModel):
+    """A pinned, offline command with an explicit read-only input projection."""
+
+    image: Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
+    docker_digest: Digest
+    boundary: Literal["docker-verifier-v1"] = "docker-verifier-v1"
+    python: Version
+    tool: Literal["pytest", "ruff"]
+    tool_version: Version
+    inputs: Annotated[tuple[str, ...], Field(min_length=1, max_length=128)]
+    targets: Annotated[tuple[str, ...], Field(min_length=1, max_length=32)]
+    trusted_tests: tuple[str, ...] = ()
+    import_roots: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def check_projection(self):
+        for paths in (self.inputs, self.targets, self.trusted_tests, self.import_roots):
+            if len(set(paths)) != len(paths):
+                raise GateError("Duplicate verifier path")
+            for path in paths:
+                relative_path(path)
+                if any(not part[0].isalnum() and part[0] != "_" for part in path.split("/")):
+                    raise GateError("Verifier paths must use visible source and test paths")
+        if any(path not in self.inputs for path in (*self.targets, *self.trusted_tests)):
+            raise GateError("Verifier targets and trusted tests must identify selected files")
+        if self.tool == "pytest":
+            if set(self.targets) != set(self.trusted_tests) or any(
+                not name.endswith(".py") or name.rsplit("/", 1)[-1] == "conftest.py" for name in self.targets
+            ):
+                raise GateError("Pytest requires explicitly selected, trusted test files")
+        elif self.trusted_tests or self.import_roots:
+            raise GateError("Ruff has no test or import-path options")
+        return self
+
+
 class CommandGate(Definition):
     kind: Literal["command"] = "command"
-    invocation: Invocation
+    invocation: Invocation | IsolatedInvocation
 
 
 class FileGate(Definition):
@@ -136,7 +174,7 @@ TrustedGate = CommandGate | FileGate | DiffGate | ManualGate
 
 
 class ExecutionPolicy(TrustedModel):
-    commands: tuple[Invocation, ...] = ()
+    commands: tuple[Invocation | IsolatedInvocation, ...] = ()
     max_timeout: Timeout
     max_output: OutputLimit
 
@@ -154,6 +192,8 @@ def authorize(declaration: GateSpec, gate: TrustedGate, policy: ExecutionPolicy,
         spec = gate.invocation
         if spec not in policy.commands:
             raise GateError("Exact executable, arguments and working directory require approval")
+        if isinstance(spec, IsolatedInvocation):
+            return root
         executable = Path(spec.executable)
         _directory(executable.parent)
         _entry(executable, directory=False)

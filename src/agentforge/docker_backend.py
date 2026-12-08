@@ -90,17 +90,21 @@ class DockerBackend:
 
     def _creation(
         self, run_id: str, image: str, argv: tuple[str, ...], *, interactive=False,
-        volume: str | None = None, readonly=False, probe_workspace=False,
+        volume: str | None = None, readonly=False, probe_workspace=False, inputs: Path | None = None,
     ) -> tuple[str, ...]:
         if not IMAGE_ID.fullmatch(image):
             raise DockerBoundaryError("Use an explicitly provisioned local image ID")
         if not argv or not argv[0].startswith("/"):
             raise DockerBoundaryError("Use an absolute container tool path")
+        if inputs is not None and (volume is not None or not inputs.is_absolute()
+                                   or any(char in str(inputs) for char in ',"\r\n')):
+            raise DockerBoundaryError("Invalid isolated verifier mount")
         return (
             "create", "--name", self._name(run_id), "--label", f"{OWNER}={run_id}",
             *(("--interactive",) if interactive else ()),
             "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", "65532:65532",
+            *(("--ipc", "private") if inputs is not None else ()),
             "--cpus", "2", "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "64",
             "--log-driver", "none", "--init",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
@@ -108,6 +112,8 @@ class DockerBackend:
               if probe_workspace else ()),
             *(("--mount", f"type=volume,source={volume},target=/workspace,volume-nocopy"
                + (",readonly" if readonly else "")) if volume is not None else ()),
+            *(("--mount", f"type=bind,source={inputs},target=/workspace,readonly,bind-recursive=disabled")
+              if inputs is not None else ()),
             "--workdir", "/tmp", "--entrypoint", argv[0], image, *argv[1:],
         )
 
@@ -195,6 +201,9 @@ class DockerBackend:
 
     def run_offline(self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event) -> ProcessResult:
         return self._run(image, argv, timeout, limit, cancel)
+
+    def run_verifier(self, run_id, image, argv, inputs, timeout, limit, cancel) -> ProcessResult:
+        return self._run(image, argv, timeout, limit, cancel, owner=run_id, inputs=inputs)
 
     def run_attached(
         self, image: str, argv: tuple[str, ...], timeout: float, limit: int, cancel: Event, *,
@@ -379,15 +388,48 @@ class DockerBackend:
         except (ValueError, KeyError, TypeError, AttributeError):
             return False
 
+    def _verifier_container(self, container: str, image: str, inputs: Path, argv: tuple[str, ...]) -> bool:
+        format_ = "{{json .HostConfig}}\n{{json .Mounts}}\n{{json .Config}}\n{{json .Image}}"
+        result = self._docker(("container", "inspect", "--format", format_, container), limit=65_536)
+        if result.status != "EXITED" or result.exit_code != 0:
+            return False
+        try:
+            host, mounts, config, actual_image = map(json.loads, result.stdout.splitlines())
+            expected = {
+                "NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False, "PidMode": "",
+                "IpcMode": "private", "Memory": 1_073_741_824, "MemorySwap": 1_073_741_824,
+                "NanoCpus": 2_000_000_000, "PidsLimit": 64, "CapDrop": ["ALL"],
+                "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=64m,mode=1777"},
+            }
+            requested = host["Mounts"]
+            return (
+                actual_image == image and config["User"] == "65532:65532"
+                and config["Entrypoint"] == [argv[0]] and config["Cmd"] == list(argv[1:])
+                and all(host.get(key) == value for key, value in expected.items())
+                and not any(host.get(key) for key in ("Binds", "Devices", "DeviceRequests", "CapAdd"))
+                and set(host["SecurityOpt"]) in ({"no-new-privileges"}, {"no-new-privileges:true"})
+                and host["LogConfig"]["Type"] == "none"
+                and len(requested) == 1 and Path(requested[0]["Source"]) == inputs
+                and requested[0]["Target"] == "/workspace" and requested[0]["Type"] == "bind"
+                and requested[0]["ReadOnly"] is True and requested[0]["BindOptions"]["NonRecursive"] is True
+                and len(workspace := [mount for mount in mounts if mount["Destination"] == "/workspace"]) == 1
+                and workspace[0]["Type"] == "bind" and workspace[0]["RW"] is False
+                and workspace[0]["Propagation"] == "rprivate"
+                and all(mount["Destination"] == "/workspace"
+                        or mount["Destination"] == "/tmp" and mount["Type"] == "tmpfs" for mount in mounts)
+            )
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+
     def _run(self, image, argv, timeout, limit, cancel, *, relay=None, owner=None, volume=None, readonly=False,
-             synthetic_probe=False, seed=None, probe_workspace=False):
+             synthetic_probe=False, seed=None, probe_workspace=False, inputs=None):
         if cancel.is_set():
             return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
         run_id = owner if owner is not None else uuid.uuid4().hex
         if probe_workspace and (not synthetic_probe or volume is not None):
             raise DockerBoundaryError("Scratch probe workspace requires synthetic attachment")
         creation = self._creation(run_id, image, argv, interactive=relay is not None, volume=volume,
-                                  readonly=readonly, probe_workspace=probe_workspace)
+                                  readonly=readonly, probe_workspace=probe_workspace, inputs=inputs)
         if not self.discover():
             return ProcessResult("ERROR", detail="Docker Linux engine unavailable", process_state="NOT_STARTED")
         if not self._image_allowed(image):
@@ -419,9 +461,23 @@ class DockerBackend:
             if volume is not None and not self._workspace_container(container, volume, readonly):
                 result = ProcessResult("ERROR", detail="Effective container settings differ from approval",
                                        process_state="NOT_STARTED")
+            elif inputs is not None and not self._verifier_container(container, image, inputs, argv):
+                result = ProcessResult("ERROR", detail="Effective verifier settings differ from approval",
+                                       process_state="NOT_STARTED")
             elif relay is None:
                 result = self._docker(("container", "start", "--attach", container),
                                       timeout=timeout, limit=limit, cancel=cancel)
+                if inputs is not None and result.status == "EXITED":
+                    inspected = self._docker(("container", "inspect", "--format", "{{json .State}}", container))
+                    try:
+                        state = json.loads(inspected.stdout)
+                        exited = (inspected.exit_code == 0 and state["Status"] == "exited"
+                                  and state["ExitCode"] == result.exit_code and not state["OOMKilled"]
+                                  and not state["Error"])
+                    except (ValueError, KeyError, TypeError):
+                        exited = False
+                    if not exited:
+                        result = replace(result, status="ERROR", detail="Verifier container exit unconfirmed")
             else:
                 def revalidate() -> None:
                     if observe_identity(relay.endpoint, relay.model) != relay:
@@ -436,7 +492,7 @@ class DockerBackend:
                 )
         finally:
             try:
-                if relay is not None:
+                if relay is not None or inputs is not None:
                     self._write_diagnostics(directory, result, "pending")
             finally:
                 removed = self._remove(run_id, container)
@@ -450,9 +506,11 @@ class DockerBackend:
                     "run_id": run_id, "image": image, "container": container, "state": "REMOVED",
                     "transport_uncertain": transport_uncertain,
                 })
-            if relay is not None:
+            if relay is not None or inputs is not None:
                 self._write_diagnostics(directory, result, "removed" if removed else "unresolved")
         settled = removed and not transport_uncertain
+        if settled and inputs is not None and result.process_state == "NOT_STARTED":
+            return result
         return replace(result, process_state="COMPLETED" if settled else "UNCERTAIN",
                        detail=result.detail if settled else
                        f"{result.detail or 'Attached execution requires reconciliation'} ({run_id})")

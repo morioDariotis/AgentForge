@@ -454,6 +454,34 @@ class Worktrees:
             composition.digest,
         )
 
+    def verifier_input(self, owned: OwnedWorktree, candidate: Candidate, inputs: tuple[str, ...],
+                       trusted_tests: tuple[str, ...]) -> dict[str, bytes]:
+        """Read a bounded projection of exact Git blobs, independent of checkout conversion."""
+        from .workspace_bundle import MAX_BUNDLE, MAX_FILE, paths_checked
+
+        paths_checked(inputs)
+        root = self._identity(owned)
+        entries = self._tree_entries(root, self._commit(root, candidate.sha))
+        baseline = self._tree_entries(root, self._commit(root, candidate.baseline_sha)) if trusted_tests else {}
+        if any(name not in entries or entries[name] != baseline.get(name) for name in trusted_tests):
+            raise GateError("Trusted test differs from the accepted baseline")
+        result = {}
+        total = 0
+        for name in inputs:
+            if name not in entries:
+                raise GateError("Approved verifier input is missing from the exact candidate")
+            _, object_id = entries[name]
+            blob = object_id.decode("ascii")
+            size = int(self._git(root, "cat-file", "-s", blob).stdout)
+            total += size
+            if size > MAX_FILE or total > MAX_BUNDLE:
+                raise GateError("Verifier input exceeds its byte bound")
+            data = self._git(root, "cat-file", "blob", blob).stdout
+            if len(data) != size:
+                raise GateError("Verifier blob size changed")
+            result[name] = data
+        return result
+
     def cleanup(self, owned: OwnedWorktree, *, confirmed: bool = False) -> None:
         if not confirmed:
             raise GateError("Cleaning up a worktree requires confirmation")
