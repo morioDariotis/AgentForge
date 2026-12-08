@@ -1,5 +1,7 @@
 """Trusted local scheduling over the AF02 runtime, worktrees, and receipts."""
 
+import hashlib
+import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -41,6 +43,7 @@ from .runtime import (
     View,
     gate_digest,
 )
+from .scheduler_recovery import recover, reverify
 from .worktree import OwnedWorktree, Worktrees
 
 Mode = Literal["step", "supervised"]
@@ -73,6 +76,7 @@ class RunRecord(TrustedModel):
     result: AgentResult | None = None
     classification: Classification | None = None
     candidate: Candidate | None = None
+    paths: tuple[str, ...] = ()
     receipts: tuple[Receipt, ...] = ()
     failures: tuple[Receipt, ...] = ()
     decision: Review | None = None
@@ -160,6 +164,12 @@ class Scheduler:
                     records.append(record)
         return tuple(sorted(records, key=lambda record: record.request.attempt_version if record.request else 0))
 
+    def _binding(self) -> str:
+        backends = [(str(item.executable), str(item.state)) if item else None for item in (self.coding, self.verifying)]
+        material = [fingerprint(self.schedule), str(self.runtime.path.absolute()), str(self.worktrees.directory),
+                    str(self.evidence.directory), backends]
+        return hashlib.sha256(json.dumps(material, separators=(",", ":")).encode()).hexdigest()
+
     def _approval(self, view: View, task_id: str) -> GateApproval:
         approval = self.schedule.gates.get(task_id)
         task = view.task(task_id)
@@ -198,17 +208,25 @@ class Scheduler:
         tasks = sorted(view.plan.tasks, key=lambda task: (self.schedule.priorities.get(task.id, 0), task.id))
         entries = [task_eligibility(view, task, accepted) for task in tasks]
         ready = [entry.task_id for entry in entries if entry.eligible and entry.state == "READY"]
+        paused = _entry(journal / "paused", directory=False, missing=True) is not None if active else False
         return {
             "project": view.project_id, "revision": view.plan.revision, "baseline": view.baseline_sha,
-            "next": ready[0] if ready and (active is None or active.stage == "stopped") else None,
+            "next": ready[0] if ready and not paused and (active is None or active.stage == "stopped") else None,
             "tasks": entries, "milestones": progress(view), "current": active,
             "profiles": self.schedule.profiles.chains[self.schedule.chain].profiles,
-            "paused": _entry(journal / "paused", directory=False, missing=True) is not None if active else False,
+            "paused": paused,
         }
 
     def _service(self, owned: OwnedWorktree) -> AcceptanceService:
         executor = DockerVerifier(self.verifying, self.worktrees, owned) if self.verifying else FileOnlyVerifier()
         return AcceptanceService(self.runtime, self.worktrees, owned, GateEngine(self.evidence, executor))
+
+    def recover(self, run_id: str, decision: Review, *, upstream_stopped: bool = False,
+                snapshot: str | None = None) -> RunRecord:
+        return recover(self, run_id, decision, upstream_stopped=upstream_stopped, snapshot=snapshot)
+
+    def reverify(self, run_id: str, decision: Review) -> RunRecord:
+        return reverify(self, run_id, decision)
 
     def authorize_task(self, task: str, decision: Review) -> None:
         with self._lease() as journal:
@@ -242,7 +260,11 @@ class Scheduler:
                 raise GateError("Existing writer or verification requires reconciliation")
             if _entry(journal / "paused", directory=False, missing=True) is not None:
                 raise GateError("Scheduler is paused")
-            ready = [item for item in view.plan.tasks if view.tasks[item.id].state == "READY"
+            if (mode == "supervised" and active and active.mode == "supervised"
+                    and active.classification == "verification_passed" and not view.is_accepted(active.task)):
+                raise GateError("Supervised queue awaits independent acceptance of its candidate")
+            queue_states = ("READY", "PLANNED") if mode == "supervised" else ("READY",)
+            ready = [item for item in view.plan.tasks if view.tasks[item.id].state in queue_states
                      and task_eligibility(view, item).eligible]
             if not ready:
                 raise GateError("No approved READY task")
@@ -285,8 +307,11 @@ class Scheduler:
                 raise GateError("A custom composition requires separate approval")
             if repair is not None and any(redact(text) != text for text in (repair.reviewer, repair.reference)):
                 raise GateError("Approval metadata contains suspected credentials or control characters")
+            if view.tasks[chosen.id].state != "READY":
+                self.runtime.ready(chosen.id, expected=view.version)
+                view = self.runtime.view()
             record = self._save(journal, RunRecord(id=uuid4().hex, task=chosen.id, mode=mode,
-                                                   revision=view.plan.revision, policy_digest=fingerprint(self.schedule),
+                                                   revision=view.plan.revision, policy_digest=self._binding(),
                                                    decision=repair))
             owned = self.worktrees.create(Path(view.repository), view.baseline_sha, start=start,
                                           branch="af-candidate/" + record.id)
@@ -364,7 +389,7 @@ class Scheduler:
             view = self.runtime.view()
             state = view.tasks[record.task]
             approval = self._approval(view, record.task)
-            if (request is None or record.prompt is None or record.policy_digest != fingerprint(self.schedule)
+            if (request is None or record.prompt is None or record.policy_digest != self._binding()
                     or view.version != request.attempt_version or state.state != "RUNNING"
                     or state.attempt is None or state.attempt.id != record.id
                     or state.execution is None or state.execution.dependencies != dict(request.dependencies)
@@ -400,13 +425,14 @@ class Scheduler:
                             break
             return self._settle(journal, record, approval, result)
 
-    def _settle(self, journal, record, approval, result):
+    def _settle(self, journal, record, approval, result, *, reconciled=False):
         view = self.runtime.view()
         state = view.tasks[record.task]
-        if result.process == "uncertain" or view.verification is not None:
+        if (result.process == "uncertain" and not reconciled) or view.verification is not None:
             return self._update(journal, record, stage="reconcile", result=result, classification="uncertain")
         candidate = state.candidate
         receipts = failure_receipts = ()
+        paths = ()
         if candidate is None:
             category = {
                 "IMPLEMENTATION_FAILURE": "implementation_failure", "BLOCKED_EXTERNAL": "external",
@@ -415,6 +441,10 @@ class Scheduler:
             self._finish_failed(record, category, result.block.reason if result.block else category)
             candidate = record.request.candidate
         else:
+            paths = self.worktrees.observe(
+                record.request.owned, candidate, record.request.scope, protected=approval.protected,
+                prerequisites=tuple(dep.candidate.sha for _, dep in record.request.dependencies),
+            ).changed_paths
             required = [gate for gate in approval.gates if gate.required]
             attached = [gate for gate in required if gate.id in state.gates]
             receipts = tuple(_receipt(state.gates[gate.id].reference) for gate in attached)
@@ -443,9 +473,10 @@ class Scheduler:
                                    expected=view.version)
             elif len(evidence) == len(required) and all(item.outcome == "PASS" for item in evidence):
                 category = "verification_passed"
-                self.runtime.request_review(record.task, expected=view.version)
+                if state.state != "REVIEW_REQUIRED":
+                    self.runtime.request_review(record.task, expected=view.version)
         finished = self._update(journal, record, stage="stopped", result=result, classification=category,
-                                receipts=receipts, failures=failure_receipts, candidate=candidate)
+                                receipts=receipts, failures=failure_receipts, candidate=candidate, paths=paths)
         if category in ("implementation_failure", "candidate_failure"):
             history = self._history(journal, record.task, record.revision)
             if self._profile(history) is None:
@@ -461,7 +492,7 @@ class Scheduler:
             active = self._read(journal / "current.json")
             if (not record or record.stage != "stopped" or record.classification != "verification_passed"
                     or not active or active.stage != "stopped" or record.request is None
-                    or record.policy_digest != fingerprint(self.schedule)):
+                    or record.policy_digest != self._binding()):
                 raise GateError("Run has no independently verifiable current review ticket")
             view = self.runtime.view()
             state = view.tasks[record.task]
@@ -482,6 +513,8 @@ class Scheduler:
     def _watch_cancel(journal: Path, identifier: str, cancellation: Event) -> Iterator[None]:
         stopped = Event()
         marker = journal / (identifier + ".cancel")
+        if marker.exists():
+            cancellation.set()
 
         def watch():
             while not stopped.is_set():
@@ -525,7 +558,7 @@ class Scheduler:
             view = self.runtime.view()
             state = view.tasks[record.task]
             candidate = record.candidate or (record.request.candidate if record.request else None)
-            if (candidate is None or candidate.sha != snapshot or record.policy_digest != fingerprint(self.schedule)
+            if (candidate is None or candidate.sha != snapshot or record.policy_digest != self._binding()
                     or record.revision != view.plan.revision or view.verification is not None
                     or state.execution is None or record.request is None
                     or state.execution.dependencies != dict(record.request.dependencies)
@@ -534,6 +567,8 @@ class Scheduler:
             if (record.stage == "prepared" and record.approval is not None
                     and record.approval.expires <= datetime.now(UTC)):
                 raise GateError("The pending approval expired. Reconcile and prepare a fresh request.")
+            if record.stage == "prepared" and (journal / (record.id + ".cancel")).exists():
+                raise GateError("Reconcile the cancelled preparation before requesting fresh approval")
             if any(redact(text) != text for text in (decision.reviewer, decision.reference)):
                 raise GateError("Resume metadata contains suspected credentials or control characters")
             approval = self._approval(view, record.task)

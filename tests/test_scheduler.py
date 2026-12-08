@@ -1,5 +1,6 @@
 import hashlib
 import json
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from threading import Event
@@ -182,3 +183,67 @@ def test_exhaustion_blocks_task_without_releasing_dependency(scheduler):
     with pytest.raises(spec.GateError, match="dependencies"):
         service.authorize_task("B", OPERATOR)
     assert service.dry_run()["next"] is None
+
+
+def test_pause_resume_and_cancel_across_frontends(scheduler):
+    service, _, _ = scheduler
+    service.authorize_task("A", OPERATOR)
+    prepared = service.prepare("step")
+    restarted = replace(service, runtime=runtime.RuntimeStore(service.runtime.path))
+    restarted.control("pause")
+    with pytest.raises(spec.GateError, match="paused"):
+        service.run(prepared.id)
+    with pytest.raises(spec.GateError, match="exact snapshot"):
+        restarted.resume(prepared.id, "1" * 40, OPERATOR)
+    restarted.resume(prepared.id, prepared.request.candidate.sha, OPERATOR)
+    restarted.control("cancel", prepared.id)
+    assert service.run(prepared.id).classification == "cancelled"
+    assert restarted.runtime.view().tasks["A"].state == "CANCELLED"
+    restarted.resume(prepared.id, prepared.request.candidate.sha, OPERATOR)
+    restarted.authorize_task("A", OPERATOR)
+    assert restarted.prepare("step").id != prepared.id
+
+
+@pytest.mark.parametrize("phase", ["launched", "exported", "checkpointed", "verifying", "before_acceptance"])
+def test_restart_reconciles_exact_crash_boundary(scheduler, phase):
+    service, _, _ = scheduler
+    service.authorize_task("A", OPERATOR)
+    prepared = service.prepare("supervised")
+    request = prepared.request
+    restarted = replace(service, runtime=runtime.RuntimeStore(service.runtime.path))
+    with service._lease() as journal:
+        service._update(journal, prepared, stage="running")
+    if phase == "launched":
+        stopped = restarted.recover(prepared.id, REVIEWER)
+        assert stopped.classification == "infrastructure"
+        assert restarted.runtime.view().tasks["A"].state == "INTERRUPTED"
+        return
+    (Path(request.owned.root) / "A.txt").write_bytes(b"correct")
+    if phase == "exported":
+        with pytest.raises(spec.GateError, match="clean at the exact candidate"):
+            restarted.recover(prepared.id, REVIEWER)
+        with pytest.raises(spec.GateError, match="Existing writer"):
+            restarted.prepare("step")
+        return
+    sha = service.worktrees.checkpoint(request.owned, request.scope, "Fixture crash checkpoint")
+    if phase == "checkpointed":
+        with pytest.raises(spec.GateError, match="clean at the exact candidate"):
+            restarted.recover(prepared.id, REVIEWER)
+        assert restarted.recover(prepared.id, REVIEWER, snapshot=sha).candidate.sha == sha
+        assert restarted.runtime.view().tasks["A"].state == "INTERRUPTED"
+        return
+    current = restarted.runtime.view()
+    candidate = request.candidate.model_copy(update={"sha": sha})
+    restarted.runtime.finish("A", runtime.Attempt(id=prepared.id, outcome="EXITED", exit_code=0),
+                             expected=current.version, attempt_version=request.attempt_version, candidate=candidate)
+    if phase == "before_acceptance":
+        restarted._service(request.owned).verify(restarted.schedule.gates["A"], "bytes")
+        restarted.runtime.request_review("A", expected=restarted.runtime.view().version)
+    recovered = restarted.recover(prepared.id, REVIEWER)
+    if phase == "verifying":
+        assert recovered.classification == "verification_pending"
+        recovered = restarted.reverify(prepared.id, REVIEWER)
+    assert recovered.classification == "verification_passed"
+    assert not restarted.runtime.view().is_accepted("A")
+    restarted.review(prepared.id, ticket=restarted.review(prepared.id), decision=REVIEWER)
+    assert restarted.runtime.view().is_accepted("A")

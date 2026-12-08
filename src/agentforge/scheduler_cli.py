@@ -75,13 +75,27 @@ def configure_parser(sub) -> None:
     run.add_argument("run_id")
     run.add_argument("--digest", required=True)
     run.add_argument("--confirm", action="store_true")
+    pause = commands.add_parser("pause")
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("run_id")
+    for action in (pause, cancel):
+        action.add_argument("--confirm", action="store_true")
+    recover = commands.add_parser("recover")
+    recover.add_argument("run_id")
+    recover.add_argument("--snapshot")
+    recover.add_argument("--upstream-stopped", action="store_true")
+    resume = commands.add_parser("resume")
+    resume.add_argument("run_id")
+    resume.add_argument("--snapshot", required=True)
+    verify = commands.add_parser("reverify")
+    verify.add_argument("run_id")
     review = commands.add_parser("review")
     review.add_argument("run_id")
     accept = commands.add_parser("accept")
     accept.add_argument("run_id")
     accept.add_argument("--ticket", required=True)
     accept.add_argument("--version", required=True, type=int)
-    for action in (ready, accept):
+    for action in (ready, accept, recover, resume, verify):
         action.add_argument("--reviewer", required=True)
         action.add_argument("--reference", required=True)
         action.add_argument("--confirm", action="store_true")
@@ -113,13 +127,23 @@ def run_scheduler(args) -> int:
             raise GateError("This scheduler action requires --confirm")
         if command == "execute":
             output = scheduler.run(args.run_id, digest=args.digest)
+        elif command in ("pause", "cancel"):
+            scheduler.control(command, getattr(args, "run_id", None))
+            output = scheduler.dry_run()
         else:
             decision = Review(reviewer=args.reviewer, reference=args.reference)
             if command == "ready":
                 scheduler.authorize_task(args.task, decision)
                 output = scheduler.dry_run()
-            else:
+            elif command == "accept":
                 ticket = ReviewTicket(version=args.version, digest=args.ticket)
                 output = scheduler.review(args.run_id, ticket=ticket, decision=decision)
+            elif command == "recover":
+                output = scheduler.recover(args.run_id, decision, upstream_stopped=args.upstream_stopped,
+                                           snapshot=args.snapshot)
+            elif command == "resume":
+                output = scheduler.resume(args.run_id, args.snapshot, decision)
+            else:
+                output = scheduler.reverify(args.run_id, decision)
     print(json.dumps(output, default=json_value, indent=2))
     return 0

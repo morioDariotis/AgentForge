@@ -130,7 +130,10 @@ class DockerVerifier:
             with target.open("xb") as stream:
                 stream.write(data)
             target.chmod(0o644)
-        self.backend._store(staging / "verification.json", {**binding, "execution_digest": digest, "run_id": run_id})
+        self.backend._store(staging / "verification.json", {
+            **binding, "execution_digest": digest, "run_id": run_id, "verification_id": context.verification_id,
+            "candidate": context.candidate.sha,
+        })
         result = self.backend.run_verifier(run_id, invocation.image, argv, projection, gate.timeout,
                                            gate.max_output, cancel)
         if result.status == "EXITED":
