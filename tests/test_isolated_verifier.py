@@ -189,6 +189,23 @@ def test_rejects_before_launch(tmp_path, reason):
     assert backend.calls == []
 
 
+def test_ruff_projection_rejects_executable_git_entry(tmp_path):
+    exe = tmp_path / "docker.exe"
+    exe.write_bytes(b"fixture")
+    store, manager, owned, _, _, _ = build(
+        tmp_path, exe, "sha256:" + "1" * 64, "3.12.16", "0.17.6", tool="ruff", value="2",
+    )
+    root = Path(owned.root)
+    name = "src/value.py"
+    manager._git(root, "update-index", "--chmod=+x", "--", name)
+    manager._git(root, "commit", "-m", "Synthetic executable Git entry")
+    sha = manager._git(root, "rev-parse", "HEAD").stdout.decode().strip()
+    assert manager._tree_entries(root, sha)[name][0] == b"100755"
+    candidate = store.view().tasks["T"].candidate.model_copy(update={"sha": sha})
+    with pytest.raises(spec.GateError, match="requires a non-executable Git blob"):
+        manager.verifier_input(owned, candidate, (name,), ())
+
+
 @pytest.mark.skipif(not os.environ.get("AF04_VERIFIER_IMAGE"), reason="requires the approved offline verifier image")
 @pytest.mark.parametrize(("tool", "value", "expected", "skip"), [
     ("pytest", "2", "PASS", False), ("pytest", "3", "FAIL", False), ("ruff", "2", "PASS", False),
@@ -201,6 +218,20 @@ def test_desktop_verifier_fixture(tmp_path, tool, value, expected, skip):
         os.environ[f"AF04_VERIFIER_{tool.upper()}"], tool=tool, value=value, skip=skip,
     )
     backend = docker.DockerBackend(exe, state)
+    if tool == "ruff":
+        # Model the Windows-backed mount mode on Linux even if Docker Desktop's
+        # host permission translation changes. EXE002 must still reject it.
+        code = (
+            "import os,sys; from pathlib import Path; "
+            r"path=Path('/tmp/executable.py'); path.write_bytes(b'VALUE = 2\n'); path.chmod(0o777); "
+            "os.execv(sys.executable, (sys.executable,'-IB','-m','ruff','check',"
+            "'--isolated','--no-cache',str(path)))"
+        )
+        negative = backend.run_offline(
+            os.environ["AF04_VERIFIER_IMAGE"], ("/usr/local/bin/python", "-IB", "-c", code), 10, 4096, Event(),
+        )
+        assert (negative.status, negative.exit_code, negative.process_state) == ("EXITED", 1, "COMPLETED")
+        assert b"EXE002" in negative.stdout + negative.stderr
     service = acceptance.AcceptanceService(
         store, manager, owned, engine.GateEngine(evidence, verifier.DockerVerifier(backend, manager, owned)),
     )

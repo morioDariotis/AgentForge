@@ -11,6 +11,7 @@ $statePath = [IO.Path]::GetFullPath($State)
 if ($statePath -eq $runner -or $statePath.StartsWith($runner.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Use an operator-private state directory outside the runner checkout.'
 }
+$priorDockerContext = [Environment]::GetEnvironmentVariable('DOCKER_CONTEXT', 'Process')
 Push-Location -LiteralPath $runner
 try {
     if ((git rev-parse HEAD) -cne $RunnerSha -or @(git status --porcelain).Count) {
@@ -85,6 +86,13 @@ print(json.dumps(result))
     if ($Phase -eq 'Wheelhouse') { return }
 
     $docker = (Get-Command docker.exe -CommandType Application).Source
+    $env:DOCKER_CONTEXT = 'default'
+    if ((& $docker context show) -cne 'default' -or $LASTEXITCODE) {
+        throw 'Docker CLI did not select the default context.'
+    }
+    if ((& $docker context inspect default --format '{{.Endpoints.docker.Host}}') -cne 'npipe:////./pipe/docker_engine' -or $LASTEXITCODE) {
+        throw 'Docker default context does not identify the approved local Windows engine.'
+    }
     $base = 'sha256:487991a7179f2430fb303c24ca963a6aa2ab58f789889a0d8d572f18f07c27fc'
     $baseTag = 'agentforge-af03-local:2.4.3'
     if ((& $docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' $baseTag) -cne "$base linux/amd64" -or $LASTEXITCODE) {
@@ -163,5 +171,6 @@ if observed != [os.environ[f"AF04_VERIFIER_{tool}"] for tool in ("PYTHON", "PYTE
     Write-Output "Verifier fixtures passed. Evidence directory $run"
 }
 finally {
+    [Environment]::SetEnvironmentVariable('DOCKER_CONTEXT', $priorDockerContext, 'Process')
     Pop-Location
 }

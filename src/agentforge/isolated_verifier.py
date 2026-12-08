@@ -77,8 +77,8 @@ os.environ.clear()
 os.environ.update(
     HOME="/tmp", XDG_CACHE_HOME="/tmp", PATH="/usr/local/bin:/usr/bin:/bin", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
 )
-print("AF04_VERIFIER_READY", file=sys.stderr, flush=True)
 if tool == "pytest":
+    print("AF04_VERIFIER_READY", file=sys.stderr, flush=True)
     import ctypes
 
     # Prevent same-UID candidate children from opening the verifier's procfs
@@ -94,6 +94,33 @@ if tool == "pytest":
     print("AF04_PYTEST_SUMMARY " + json.dumps(inventory.summary(), separators=(",", ":")),
           file=sys.stderr, flush=True)
     sys.exit(result)
+
+import stat
+import tempfile
+
+# The Windows-backed input mount can present a 100644 Git blob as 0777.
+# Docker already checks that /tmp is the bounded, noexec tmpfs.
+scratch = Path(tempfile.mkdtemp(prefix="af04-ruff-", dir="/tmp"))
+total = 0
+for name, digest in manifest.items():
+    with Path(name).open("rb") as source:
+        contents = source.read(131073)
+    total += len(contents)
+    if len(contents) > 131072 or total > 524288 or hashlib.sha256(contents).hexdigest() != digest:
+        raise SystemExit("Ruff projection input differs from approval")
+    target = scratch / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as stream:
+        stream.write(contents)
+    target.chmod(0o644)
+    info = target.lstat()
+    with target.open("rb") as stream:
+        observed = stream.read(131073)
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o644
+            or hashlib.sha256(observed).hexdigest() != digest):
+        raise SystemExit("Ruff projection bytes or mode could not be verified")
+os.chdir(scratch)
+print("AF04_VERIFIER_READY", file=sys.stderr, flush=True)
 os.execv(sys.executable, (sys.executable, "-IB", "-m", "ruff", "check", "--isolated", "--no-cache", *targets))
 """
 
