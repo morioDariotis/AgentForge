@@ -17,6 +17,7 @@ from pydantic import Field
 from .acceptance import AcceptanceService, GateApproval, ReviewTicket, _receipt
 from .agent_profiles import AttemptObservation, Profiles, preflight, select_profile
 from .agents import AgentEvent, AgentProfile, AgentRequest, AgentResult, FakeAdapter
+from .diagnostics import action, public_diagnostics, read_record
 from .docker_adapter import DockerAdapter, HandoffApproval, UnsupportedOperation
 from .docker_backend import RUN_ID, DockerBackend, DockerBoundaryError
 from .gate_engine import EvidenceStore, GateEngine, Receipt, redact
@@ -222,6 +223,32 @@ class Scheduler:
                 "classification": item.classification, "candidate": item.candidate, "receipts": item.receipts,
             } for item in history),
         }
+
+    def diagnostics(self, run_id: str) -> dict:
+        if not RUN_ID.fullmatch(run_id):
+            raise GateError("Invalid run identity")
+        root = self._root(self.runtime.view())
+        record = self._read(_directory(root / ".git" / "agentforge-scheduler") / (run_id + ".json"))
+        if record is None or record.id != run_id:
+            raise GateError("Unknown attempt")
+        category = {"implementation_failure": "implementation", "candidate_failure": "implementation",
+                    "cancelled": "cancelled", "timeout": "timeout"}.get(record.classification, "infrastructure")
+        result = {"run": record.id, "task": record.task, "classification": record.classification,
+                  "category": category, "action": action(category), "provider_diagnostics": "unavailable"}
+        if not self.coding or not record.approval:
+            return result
+        owner = record.approval.run_id
+        if not RUN_ID.fullmatch(owner):
+            raise GateError("Invalid coding ownership")
+        try:
+            workspace = read_record(self.coding.state / owner / "workspace.json")
+            writer = workspace.get("writer")
+            if workspace.get("run_id") != owner or not isinstance(writer, str) or not RUN_ID.fullmatch(writer):
+                raise GateError("Invalid writer ownership")
+            details = public_diagnostics(read_record(self.coding.state / writer / "execution.json"))
+        except FileNotFoundError:
+            return result
+        return {**result, **details, "provider_diagnostics": "available", "coding_run": owner, "writer": writer}
 
     def preflight(self, task: str) -> dict:
         view = self.runtime.view()

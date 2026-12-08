@@ -1,6 +1,5 @@
 """Restricted Docker lifecycle primitives for disposable fixture execution."""
 
-import base64
 import json
 import os
 import re
@@ -10,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
+from .diagnostics import attached_events, failure_category, safe_text
 from .gate_engine import LocalExecutor, ProcessResult
 from .local_model_identity import LocalIdentity, observe_identity
 from .local_transport import supervise
@@ -340,30 +340,15 @@ class DockerBackend:
     def _write_diagnostics(self, folder: Path, result: ProcessResult | None, cleanup: str) -> None:
         result = result or ProcessResult("ERROR", detail="Attached execution interrupted before result",
                                          process_state="UNCERTAIN")
-        stderr, errors = [], []
-        bridge = "unknown"
-        provider_exit = None
-        for line in result.stderr[:65_536].splitlines():
-            if line.startswith(b"AF03_EVENT "):
-                try:
-                    event = json.loads(base64.b64decode(line[11:], validate=True))
-                    if isinstance(event, dict) and event.get("type") == "error" and len(errors) < 16:
-                        error = event.get("error")
-                        name = error.get("name") if isinstance(error, dict) else None
-                        errors.append({"type": "error", "name": redact(name)[:160] if isinstance(name, str) else None})
-                except (ValueError, RecursionError):
-                    stderr.append("Malformed provider event")
-            elif line in (b"AF03_BRIDGE ready", b"AF03_BRIDGE failed"):
-                bridge = line.decode().split()[-1]
-            elif re.fullmatch(rb"AF03_PROVIDER_EXIT -?\d{1,4}", line):
-                provider_exit = int(line.split()[-1])
-            else:
-                stderr.append(line.decode("utf-8", "replace"))
+        errors, counts, bridge, provider_exit = attached_events(result.stderr)
+        if result.status == "LIMIT":
+            counts["truncated"] += 1
         self._store(folder / "execution.json", {
             "status": result.status, "frontend_exit": result.exit_code, "provider_exit": provider_exit,
             "duration_seconds": getattr(result, "duration_seconds", None),
             "failure_stage": "attached_execution" if result.status != "EXITED" or result.exit_code else None,
-            "reason": redact(result.detail)[:1024], "stderr": redact("\n".join(stderr))[:16_384],
+            "reason": safe_text(result.detail), "category": failure_category(result, errors, provider_exit),
+            "event_counts": counts,
             "bridge": bridge, "provider_errors": errors, "inference": getattr(result, "inference", None),
             "transport_state": result.process_state, "cleanup": cleanup,
         })

@@ -135,6 +135,7 @@ class Desktop(QMainWindow):
         self.events.document().setMaximumBlockCount(200)
         execution_layout.addLayout(self._buttons(
             ("Read evidence", self.show_evidence), ("Attempt history", self.show_history),
+            ("Provider diagnostics", self.show_diagnostics),
             ("Resume verification", self.reverify),
             ("Record independent acceptance", self.accept),
         ))
@@ -464,6 +465,12 @@ class Desktop(QMainWindow):
     def show_history(self):
         self._service_job(lambda service, _: service.dry_run()["history"],
                           lambda result: self._show(self.execution_details, result))
+
+    def show_diagnostics(self):
+        record = self.preview or (self.snapshot or {}).get("current")
+        if record:
+            self._service_job(lambda service, _: service.diagnostics(record.id),
+                              lambda result: self._show(self.execution_details, result))
 
     def closeEvent(self, event):
         if self.started is not None:

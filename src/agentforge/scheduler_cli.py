@@ -64,6 +64,7 @@ def configure_parser(sub) -> None:
     commands = parser.add_subparsers(dest="scheduler_command", required=True)
     commands.add_parser("dry-run")
     commands.add_parser("preflight").add_argument("task")
+    commands.add_parser("diagnostics").add_argument("run_id")
     ready = commands.add_parser("ready")
     ready.add_argument("task")
     prepare = commands.add_parser("prepare")
@@ -119,6 +120,8 @@ def run_scheduler(args) -> int:
         output = scheduler.dry_run()
     elif command == "preflight":
         output = scheduler.preflight(args.task)
+    elif command == "diagnostics":
+        output = scheduler.diagnostics(args.run_id)
     elif command == "prepare":
         repair = Review(reviewer=args.reviewer, reference=args.repair_reference) if args.repair_reference else None
         record = scheduler.prepare(args.mode, task=args.task, start=args.start, repair=repair)

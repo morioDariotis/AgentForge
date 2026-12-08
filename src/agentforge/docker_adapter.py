@@ -13,6 +13,7 @@ from threading import Event
 from .acceptance import AcceptanceService, GateApproval
 from .agent_profiles import preflight
 from .agents import AgentBlock, AgentRequest, AgentResult, EventSink
+from .diagnostics import action, attached_events, failure_category
 from .docker_backend import DockerBackend, DockerBoundaryError, DockerWriterFailure
 from .gate_engine import redact
 from .gate_spec import (
@@ -74,7 +75,7 @@ def _host_policy_digest() -> str:
         "docker_adapter.py", "docker_backend.py", "workspace_bundle.py", "local_transport.py",
         "container_bridge.py", "ollama_relay.py", "local_model_identity.py", "local_approval.py",
         "worktree.py", "acceptance.py", "agent_profiles.py", "gate_engine.py", "providers.py",
-        "gate_spec.py", "isolated_verifier.py",
+        "gate_spec.py", "isolated_verifier.py", "diagnostics.py",
     ):
         digest.update((directory / name).read_bytes())
     return digest.hexdigest()
@@ -361,7 +362,9 @@ class DockerAdapter:
                 )} if self.report_progress else {}),
             )
         except DockerWriterFailure as exc:
-            sink.send("diagnostic", exc.result.detail)
+            errors, _, _, provider_exit = attached_events(exc.result.stderr)
+            category = failure_category(exc.result, errors, provider_exit)
+            sink.send("diagnostic", action(category))
             if exc.result.process_state == "UNCERTAIN":
                 return AgentResult(outcome="INFRA_ERROR", process="uncertain",
                                    block=AgentBlock(kind="cleanup", reason="Reconcile the writer and relay"))
