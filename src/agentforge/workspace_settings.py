@@ -1,6 +1,7 @@
 """Reviewed desktop defaults, separate from project and attempt authorization."""
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -31,9 +32,10 @@ class Tool(TrustedModel):
         executable = Path(path)
         if not executable.is_absolute() or executable.resolve(strict=True) != executable:
             raise GateError("Select the canonical path of the installed executable.")
+        if os.name == "nt" and executable.suffix.casefold() != ".exe":
+            raise GateError("Select an installed Windows executable rather than a command script.")
         _directory(executable.parent)
-        if _entry(executable, directory=False).st_nlink != 1:
-            raise GateError("Select a standalone installed executable.")
+        _entry(executable, directory=False)
         return cls(path=str(executable), digest=file_digest(executable))
 
     def check(self):
@@ -92,6 +94,9 @@ class DesktopSettings(TrustedModel):
                 _directory(directory)
         if Path(self.controls).is_relative_to(self.projects) or Path(self.projects).is_relative_to(self.controls):
             raise GateError("Choose separate directories for experiment projects and their control state.")
+        if any(Path(tool.path).is_relative_to(root) for tool in (self.git, self.docker, self.ollama) if tool
+               for root in (self.projects, self.controls)):
+            raise GateError("Keep installed executables outside the project and control-state directories.")
         if not self.operator.strip() or safe_text(self.operator, 120) != self.operator:
             raise GateError("Enter a display identity without credentials or control characters.")
         if len(set(self.chain)) != len(self.chain):
@@ -101,7 +106,9 @@ class DesktopSettings(TrustedModel):
         for name, tool in (("git", self.git), ("docker", self.docker), ("ollama", self.ollama)):
             if tool:
                 tool.check()
-            if tool and name == "git" and _discover_tool(name) != tool:
+            if tool and name == "git" and (
+                _discover_tool(name) != tool or Path(shutil.which(name) or ".").resolve() != Path(tool.path)
+            ):
                 raise GateError("Git on PATH differs from the reviewed installation.")
 
 
@@ -145,8 +152,15 @@ class SettingsStore:
 
 
 def _discover_tool(name):
-    path = shutil.which(name)
-    return Tool.inspect(str(Path(path).resolve(strict=True))) if path else None
+    cwd = Path.cwd()
+    for folder in os.get_exec_path():
+        parent = Path(folder)
+        if not parent.is_absolute() or parent == cwd or cwd != cwd.parent and parent.is_relative_to(cwd):
+            continue
+        path = shutil.which(str(parent / name))
+        if path:
+            return Tool.inspect(str(Path(path).resolve(strict=True)))
+    return None
 
 
 def _verifier_records(directory: Path, images: set[str]):
@@ -206,7 +220,10 @@ def discover_environment(state: Path) -> Environment:
                         continue
             else:
                 problems.append("The local Docker Desktop Linux inventory is unavailable.")
+    verifiers = _verifier_records(state.parent / "AF04Verifier", images)
+    verifier_ids = {item.id for item in verifiers}
+    coding = [item for item in coding if item.id not in verifier_ids]
     if not coding:
         problems.append("No local coding image with supported OpenCode and workspace metadata was found.")
     return Environment(**tools, ollama_version=inventory.version, models=models, coding=tuple(coding),
-                       verifiers=_verifier_records(state.parent / "AF04Verifier", images), problems=tuple(problems))
+                       verifiers=verifiers, problems=tuple(problems))

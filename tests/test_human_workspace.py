@@ -1,8 +1,11 @@
+import base64
 import json
+import os
 import time
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -15,7 +18,13 @@ widgets = import_module("PySide6.QtWidgets")
 
 @pytest.fixture(scope="module")
 def application():
-    return widgets.QApplication.instance() or widgets.QApplication(["Workspace tests", "-platform", "offscreen"])
+    app = widgets.QApplication.instance() or widgets.QApplication(["Workspace tests", "-platform", "offscreen"])
+    if os.environ.get("AF042_SCREENSHOTS") and os.name == "nt":
+        gui = import_module("PySide6.QtGui")
+        installed = gui.QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / "segoeui.ttf"))
+        assert installed >= 0
+        app.setFont(gui.QFont(gui.QFontDatabase.applicationFontFamilies(installed)[0], 10))
+    return app
 
 
 def wait(application, condition):
@@ -31,14 +40,23 @@ def environment(tmp_path, monkeypatch):
     binary = tmp_path / "docker.exe"
     binary.write_bytes(b"fixture")
     tool = settings.Tool.inspect(str(binary))
-    monkeypatch.setattr(settings, "_discover_tool", lambda _: tool)
+    git = settings.Tool.inspect(str(Path(settings.shutil.which("git")).resolve(strict=True)))
+    monkeypatch.setattr(settings, "_discover_tool", lambda name: git if name == "git" else tool)
     image = settings.CodingImage(id="sha256:" + "1" * 64, description="Fixture image",
                                  opencode="2.4.3", binary_digest="2" * 64)
-    return settings.Environment(git=tool, docker=tool, ollama_version="0.40.18", models=("fixture:9b",), coding=(image,))
+    return settings.Environment(git=git, docker=tool, ollama_version="0.40.18", models=("fixture:9b",), coding=(image,))
 
 
 def button(window, name):
     return next(widget for widget in window.findChildren(widgets.QPushButton) if widget.text() == name)
+
+
+def capture(application, widget, name):
+    directory = os.environ.get("AF042_SCREENSHOTS")
+    if directory:
+        application.processEvents()
+        assert widget.isVisible()
+        assert widget.grab().save(str(Path(directory) / f"AF04.2-{name}.png"))
 
 
 @pytest.fixture
@@ -68,7 +86,8 @@ def controlled_backend(monkeypatch, environment):
             material = json.loads(seed)
             path, = material["writes"]
             payload = codec.decode(json.dumps(material["files"]).encode())
-            payload[path] = output.pop(0)
+            instruction = output.pop(0)
+            payload[path] = instruction() if callable(instruction) else instruction
             row = base64.b64encode(b'{"type":"step_finish","part":{}}')
             observation = engine.ProcessResult("EXITED", 0, stderr=b"AF03_EVENT " + row, process_state="COMPLETED")
             return {"evidence": persist(observation, codec.encode(payload)), "resources_removed": True}
@@ -103,6 +122,14 @@ def test_result_branch_authenticates_receipt_and_does_not_move_checkout(
     service.review(result.id, ticket=service.review(result.id), decision=reviewed.decision("acceptance"))
     plan = integration.preview_integration(service, result.id)
     assert plan.target_sha is None and plan.paths == ("note.txt",)
+    manifest = service.evidence.directory / result.receipts[0].id / "manifest"
+    original = manifest.read_bytes()
+    manifest.write_bytes(original + b"\n")
+    try:
+        with pytest.raises(ValueError, match="authentication"):
+            integration.preview_integration(service, result.id)
+    finally:
+        manifest.write_bytes(original)
     with pytest.raises(ValueError, match="approval"):
         integration.integrate_result(service, plan, "0" * 64, reviewed.decision("integration"))
     start = service.runtime.view().baseline_sha
@@ -116,7 +143,7 @@ def test_result_branch_authenticates_receipt_and_does_not_move_checkout(
     assert git(root, "rev-parse", "HEAD").stdout.decode().strip() == start
     assert git(root, "rev-parse", plan.target).stdout.decode().strip() == persisted
     assert (root / "note.txt").read_bytes() == b"before\n" and service.runtime.view().baseline_sha == start
-    assert list((service.evidence.directory.parent / "integrations").glob("*.completed"))
+    assert (service.evidence.directory.parent / "integrations" / f"{result.id}.done").read_text().strip() == persisted
     with pytest.raises(ValueError, match="already exists"):
         integration.preview_integration(service, result.id)
 
@@ -249,5 +276,177 @@ def test_playground_displays_verified_finish_and_never_persists_content(
     assert "private reasoning" not in displayed + repr(records) and "question" not in repr(records)
     if content:
         assert content in displayed and content not in repr(records)
+    if finish == "length" and os.environ.get("AF042_SCREENSHOTS"):
+        window.resize(1280, 800)
+        window.show()
+        window._navigate("Laboratory")
+        capture(application, window, "laboratory")
     window.close()
-import base64
+
+
+def test_desktop_experiment_repair_acceptance_integration_and_reopen(
+    application, tmp_path, monkeypatch, environment, controlled_backend,
+):
+    state = tmp_path / "desktop"
+    state.mkdir()
+    window = desktop.Desktop(tmp_path, None, local_state=state, environment_discovery=lambda _: environment)
+    window.resize(1280, 800)
+    window.show()
+    capture(application, window, "home")
+    button(window, "Set up local environment").click()
+    window.operator.setText("Fixture operator")
+    button(window, "Check installed tools and local inventory").click()
+    wait(application, lambda: not window.jobs)
+    capture(application, window, "environment")
+    confirmations = []
+    monkeypatch.setattr(window, "_confirm", lambda title, detail: confirmations.append((title, detail)) or True)
+    button(window, "Review and save settings").click()
+    wait(application, lambda: window.settings is not None)
+    confirmations.clear()
+    window._navigate("Home")
+    button(window, "New experiment").click()
+    dialog = window.experiment_dialog
+    button(dialog, "Review agents").click()
+    button(dialog, "Review setup").click()
+    capture(application, dialog, "wizard")
+    button(dialog, "Approve experiment setup").click()
+    wait(application, lambda: not window.jobs)
+    assert window.preview is not None and window.preview.stage == "prepared", window.events.toPlainText()
+    root, config = window._paths()
+    cli = import_module("agentforge.scheduler_cli")
+    service = cli.load_scheduler(root, config)
+    first = window.preview
+    assert "after" in json.loads(first.prompt)["acceptance"][0]
+    original_settings = window.settings
+    changed = original_settings.settings.model_copy(update={"operator": "Changed operator"})
+    stored = original_settings.model_copy(update={"settings": changed, "digest": settings.fingerprint(changed)})
+    window.settings_store.path.write_text(stored.model_dump_json(), encoding="utf-8")
+    button(window, "Approve and start this attempt").click()
+    wait(application, lambda: not window.jobs)
+    assert "Settings changed" in window.events.toPlainText()
+    assert service.attempt_record(first.id).stage == "prepared"
+    window.settings_store.path.write_text(original_settings.model_dump_json(), encoding="utf-8")
+    confirmations.clear()
+    entered, release = Event(), Event()
+
+    def fail_gate():
+        entered.set()
+        assert release.wait(25)
+        return b"wrong\n"
+
+    controlled_backend.extend((fail_gate, b"after\n"))
+    try:
+        button(window, "Approve and start this attempt").click()
+        wait(application, entered.is_set)
+        assert not window.repository.isEnabled()
+        window.update_elapsed()
+        capture(application, window, "execution")
+    finally:
+        release.set()
+    wait(application, lambda: not window.jobs)
+    failed = window.preview
+    assert failed.classification == "candidate_failure"
+    assert service.evidence.read(failed.receipts[0]).outcome == "FAIL"
+    button(window, "Review repair preview").click()
+    wait(application, lambda: not window.jobs)
+    assert window.preview.id != failed.id and window.preview.request.candidate == failed.candidate
+    assert any("FAIL" in excerpt["text"] and failed.receipts[0].digest in excerpt["source"]
+               for excerpt in json.loads(window.preview.prompt)["context"] if excerpt["origin"] == "log")
+    button(window, "Approve and start this attempt").click()
+    wait(application, lambda: not window.jobs)
+    result = window.preview
+    assert result.classification == "verification_passed"
+    assert service.evidence.read(result.receipts[0]).outcome == "PASS"
+    assert "+after" in window.result_diff.toPlainText()
+    button(window, "Review and accept candidate").click()
+    wait(application, lambda: not window.jobs)
+    assert service.runtime.view().is_accepted("LAB.01")
+    capture(application, window, "accepted")
+    button(window, "Preview local result branch").click()
+    wait(application, lambda: not window.jobs)
+    assert f"af-result/{result.candidate.sha}" in window.result_summary.text()
+    assert service.worktrees._git(root, "rev-parse", "HEAD").stdout.decode().strip() == result.candidate.baseline_sha
+    assert [title for title, _ in confirmations] == [
+        "Approve exact local execution", "Review repair snapshot", "Approve exact local execution",
+        "Record independent acceptance", "Create local result branch",
+    ]
+    window.close()
+    reopen = desktop.Desktop(root, config, local_state=state)
+    wait(application, lambda: not reopen.jobs)
+    assert reopen.snapshot["current"].id == result.id
+    assert {attempt["run"] for attempt in reopen.snapshot["history"]} == {failed.id, result.id}
+    reopen.show_evidence()
+    wait(application, lambda: not reopen.jobs)
+    assert "PASS" in reopen.gate_details.toPlainText()
+    reopen.close()
+
+
+def test_project_forms_configure_dependent_tasks_without_replacing_evidence(
+    application, tmp_path, monkeypatch, environment, controlled_backend,
+):
+    workspace = import_module("agentforge.project_workspace")
+    integration = import_module("agentforge.result_integration")
+    cli = import_module("agentforge.scheduler_cli")
+    root = workspace.disposable(tmp_path)
+    state = tmp_path / "desktop"
+    state.mkdir()
+    window = desktop.Desktop(root, None, local_state=state, environment_discovery=lambda _: environment)
+    monkeypatch.setattr(window, "_confirm", lambda *_: True)
+    window.operator.setText("Fixture operator")
+    window._show_environment(environment)
+    window.save_environment()
+    wait(application, lambda: window.settings is not None)
+    expected = {"T1": ("note.txt", "", b"first\n"), "T2": ("added.txt", "T1", b"second\n")}
+    selection = "T1"
+
+    def fields(title, labels):
+        path, dependency, desired = expected[selection]
+        if title == "Draft task":
+            return {"id": selection, "milestone": "START", "title": selection, "objective": f"Set {path} contents",
+                    "spec": "AGENTS.md", "depends_on": dependency, "scope": path, "acceptance": "Exact approved bytes",
+                    "style": "File digest"}
+        values = {key: choice for key, _, choice in labels}
+        return {**values, "task": selection, "file": path, "hash": sha256(desired).hexdigest(),
+                "reads": "note.txt" if dependency else ""}
+
+    monkeypatch.setattr(window, "_fields", fields)
+    for selection in expected:
+        button(window, "Draft task").click()
+        wait(application, lambda: not window.jobs)
+    first = None
+    controls = None
+    for selection in expected:
+        button(window, "Create scheduler configuration").click()
+        wait(application, lambda: not window.jobs)
+        _, config = window._paths()
+        service = cli.load_scheduler(root, config)
+        if controls is None:
+            controls = service.evidence.directory
+        assert service.evidence.directory == controls
+        window.milestones.setCurrentText("START")
+        window.tasks.selectRow(next(i for i in range(window.tasks.rowCount())
+                                    if window.tasks.item(i, 0).text() == selection))
+        button(window, "Approve selected task").click()
+        wait(application, lambda: not window.jobs)
+        window.mode.setCurrentIndex(window.mode.findData("step"))
+        button(window, "Preview").click()
+        wait(application, lambda: not window.jobs)
+        request = window.preview.request
+        assert request.task_id == selection
+        writes = [item.grant.scope for item in request.profile.approvals if item.grant.capability == "repository_write"]
+        assert writes == [expected[selection][0]]
+        if first:
+            assert request.candidate == first.candidate
+            assert service.evidence.read(first.receipts[0]).outcome == "PASS"
+        controlled_backend.append(expected[selection][2])
+        button(window, "Approve preview").click()
+        button(window, "Start").click()
+        wait(application, lambda: not window.jobs)
+        assert window.preview.classification == "verification_passed"
+        button(window, "Review and accept candidate").click()
+        wait(application, lambda: not window.jobs)
+        assert service.runtime.view().is_accepted(selection)
+        if first is None:
+            first = window.preview
+    assert integration.preview_integration(service, window.preview.id).paths == ("added.txt", "note.txt")
+    window.close()

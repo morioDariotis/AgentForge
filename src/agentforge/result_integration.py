@@ -124,7 +124,7 @@ def integrate_result(service, approved: IntegrationPreview, digest: str, decisio
         root = service._root(view)
         records = _directory(service.evidence.directory.parent) / "integrations"
         records.mkdir(mode=0o700, exist_ok=True)
-        record = _directory(records) / f"{digest}.json"
+        record = _directory(records) / f"{approved.run}.json"
         with record.open("x", encoding="utf-8") as file:
             json.dump({"preview": approved.model_dump(mode="json"), "decision": decision.model_dump(mode="json"),
                        "digest": digest}, file)
@@ -136,6 +136,8 @@ def integrate_result(service, approved: IntegrationPreview, digest: str, decisio
         result = git(root, "rev-parse", "--verify", f"refs/heads/{approved.target}").stdout.decode().strip()
         if result != approved.candidate:
             raise GateError("Result branch creation requires reconciliation against the recorded intent.")
-        with record.with_suffix(".completed").open("x", encoding="ascii") as file:
+        with record.with_suffix(".done").open("x", encoding="ascii") as file:
             file.write(result + "\n")
+            file.flush()
+            os.fsync(file.fileno())
         return result

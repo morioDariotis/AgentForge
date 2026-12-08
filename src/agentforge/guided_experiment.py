@@ -1,6 +1,7 @@
 """Prepare a single scoped text-file experiment through the existing trusted services."""
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Annotated, Literal
@@ -10,6 +11,7 @@ from pydantic import Field
 
 from .application import ProjectRuntime, Proposal
 from .diagnostics import safe_text
+from .gate_engine import redact
 from .gate_spec import GateError, TrustedModel, fingerprint, relative_path
 from .local_approval import Digest, RunId
 from .portable import Milestone, PortablePlan, Task
@@ -50,20 +52,27 @@ class Experiment(TrustedModel):
         if (safe_text(self.name, 120) != self.name or not self.objective.strip()
                 or any(not line.isprintable() for line in self.objective.splitlines() if line)):
             raise GateError("Enter a printable experiment name and a clear objective.")
+        if any(redact(value) != value for value in (self.objective, self.starting, self.expected)):
+            raise GateError("Remove credentials from the task and fixture contents before review.")
         if self.content(self.starting) == self.content(self.expected):
             raise GateError("The expected bytes must differ from the starting bytes.")
+        if len(json.dumps(self.expected, ensure_ascii=False).encode("utf-8")) > 8192:
+            raise GateError("Shorten the expected text so it fits the bounded worker context.")
 
     @property
     def expected_digest(self):
         return hashlib.sha256(self.content(self.expected)).hexdigest()
 
     def task(self):
+        text = self.content(self.expected).decode("utf-8-sig" if self.encoding == "UTF-8 with BOM" else "utf-8")
+        requirement = (f"Write this exact text to {self.path} (JSON string escapes): "
+                       f"{json.dumps(text, ensure_ascii=False)}. Byte encoding: {self.encoding}.")
         return Task(id=TASK, milestone="LAB", title=self.name, spec="AGENTS.md", objective=self.objective,
-                    scope=[self.path], depends_on=[], acceptance=["The selected file contains the exact reviewed bytes."],
+                    scope=[self.path], depends_on=[], acceptance=[requirement],
                     gates=gate_declarations("File digest"))
 
     def locations(self, settings):
-        name = "AgentForge-lab-" + self.id
+        name = "AgentForge-lab-" + self.id[:16]
         root = Path(settings.projects) / name
         config = Path(settings.controls) / name / "scheduler.json"
         return root, config

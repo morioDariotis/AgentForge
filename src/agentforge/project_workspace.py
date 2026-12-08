@@ -37,13 +37,13 @@ class ProjectLibrary:
             return []
         folder = _directory(self.directory)
         entries = []
-        for path in folder.glob("*.json"):
+        for path in sorted(folder.glob("*.json"), key=lambda item: item.lstat().st_mtime_ns, reverse=True):
             info = _entry(path, directory=False)
             if info.st_nlink == 1 and info.st_size <= 8192:
                 row = json.loads(path.read_bytes())
                 if isinstance(row, dict) and isinstance(row.get("repo"), str):
                     entries.append(row)
-        return sorted(entries, key=lambda row: row["repo"].casefold())
+        return entries
 
     def remember(self, repo: Path, config: Path | None):
         report = inspect_repository(repo)

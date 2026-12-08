@@ -9,7 +9,6 @@ from time import monotonic
 from .agent_profiles import Profiles
 from .application import ProjectRuntime
 from .docker_backend import DockerBackend
-from .experiment_dialog import ExperimentDialog
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
 from .guided_experiment import TASK, ExperimentDecisions, setup_experiment
@@ -124,6 +123,7 @@ class Desktop(QMainWindow):
         self.guided_origin = None
         self.guided_settings = None
         self.experiment_dialog = None
+        self.form_drafts = {}
 
         pages = QTabWidget()
         self.pages = pages
@@ -252,14 +252,20 @@ class Desktop(QMainWindow):
         execution_layout.addWidget(self.activity)
         self.guided_launch = QPushButton("Approve and start this attempt")
         self.guided_launch.setProperty("primary", True)
+        self.guided_launch.setToolTip("The exact scoped preview is shown before launch.")
         self.guided_launch.clicked.connect(self.approve_and_start)
         self.guided_launch.hide()
         execution_layout.addWidget(self.guided_launch)
-        execution_layout.addLayout(self._buttons(
-            ("Preview", self.prepare), ("Approve preview", self.approve),
-            ("Start", self.execute), ("Pause", self.pause), ("Cancel", self.cancel),
-            ("Resume", self.resume), ("Recover", self.recover),
-        ))
+        self.guided_retry = QPushButton("Review repair preview")
+        self.guided_retry.setProperty("primary", True)
+        self.guided_retry.clicked.connect(self.prepare_guided_repair)
+        self.guided_retry.hide()
+        execution_layout.addWidget(self.guided_retry)
+        execution_layout.addLayout(self._buttons(("Preview", self.prepare), ("Cancel", self.cancel)))
+        self._advanced(execution_layout, self._buttons(
+            ("Approve preview", self.approve), ("Start", self.execute), ("Pause", self.pause),
+            ("Resume", self.resume), ("Recover", self.recover), ("Resume verification", self.reverify),
+        ), "Execution controls")
         self.execution_page = pages.widget(pages.count() - 1)
         self.execution_panels = QTabWidget()
         execution_layout.addWidget(self.execution_panels)
@@ -274,14 +280,13 @@ class Desktop(QMainWindow):
         self.preview_origin = None
         self.events = self._text(execution_layout)
         self.events.document().setMaximumBlockCount(200)
-        execution_layout.addLayout(self._buttons(
+        self._advanced(execution_layout, self._buttons(
             ("Read evidence", self.show_evidence), ("Attempt history", self.show_history),
             ("Provider diagnostics", self.show_diagnostics),
             ("Candidate diff", self.show_diff), ("Copy attempt ID", self.copy_attempt),
             ("Advanced preview", self.advanced_preview),
-            ("Resume verification", self.reverify),
             ("Record independent acceptance", self.accept),
-        ))
+        ), "Evidence tools")
         results = self._tab(pages, "Results", scroll=True)
         self.results = results
         self._title(results, "Results", "Verification, independent acceptance, and branch integration are separate steps.")
@@ -416,7 +421,7 @@ class Desktop(QMainWindow):
         self.verifier_image.addItem("File gates only", None)
         for item in environment.verifiers:
             self.verifier_image.addItem(f"Python {item.python} · pytest {item.pytest} · Ruff {item.ruff} · {item.id}", item)
-        if not self.default_chain.text() and environment.models:
+        if not self.default_chain.text() and len(environment.models) == 1:
             self.default_chain.setText(environment.models[0])
         if self.settings:
             item = self.settings.settings
@@ -510,6 +515,17 @@ class Desktop(QMainWindow):
         return layout
 
     @staticmethod
+    def _advanced(parent, controls, label):
+        panel = QWidget()
+        panel.setLayout(controls)
+        panel.hide()
+        button = QPushButton(label)
+        button.setCheckable(True)
+        button.toggled.connect(panel.setVisible)
+        parent.addWidget(button)
+        parent.addWidget(panel)
+
+    @staticmethod
     def _text(layout, editable=False):
         widget = QPlainTextEdit()
         widget.setReadOnly(not editable)
@@ -561,6 +577,7 @@ class Desktop(QMainWindow):
         self.guided_origin = None
         self.guided_settings = None
         self.guided_launch.hide()
+        self.guided_retry.hide()
         self.result_summary.setText("No candidate selected. Run a task or select a saved attempt.")
         self.result_diff.clear()
 
@@ -601,7 +618,9 @@ class Desktop(QMainWindow):
     @Slot(object)
     def _event(self, event):
         row = event.model_dump(mode="json")
-        self.events.appendPlainText(json.dumps(row, ensure_ascii=False))
+        category = row["kind"].replace("_", " ").capitalize()
+        detail = redact(row.get("text") or "")[:2048]
+        self.events.appendPlainText(f"{category}: {detail}" if detail else category)
 
     def _confirm(self, title, explanation):
         return QMessageBox.question(self, title, explanation) == QMessageBox.StandardButton.Yes
@@ -629,12 +648,16 @@ class Desktop(QMainWindow):
         dialog.setWindowTitle(title)
         form = QFormLayout(dialog)
         widgets = {}
+        draft_key = (self._paths(), title)
+        previous = self.form_drafts.get(draft_key, {})
         for key, label, default in labels:
             if isinstance(default, tuple):
                 widget = QComboBox(dialog)
                 widget.addItems(default)
+                if key in previous:
+                    widget.setCurrentText(previous[key])
             else:
-                widget = QLineEdit(default, dialog)
+                widget = QLineEdit(previous.get(key, default), dialog)
             widgets[key] = widget
             form.addRow(label, widget)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -643,14 +666,16 @@ class Desktop(QMainWindow):
         form.addRow(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
-        return {key: (widget.currentText() if isinstance(widget, QComboBox) else widget.text().strip())
-                for key, widget in widgets.items()}
+        values = {key: (widget.currentText() if isinstance(widget, QComboBox) else widget.text().strip())
+                  for key, widget in widgets.items()}
+        self.form_drafts[draft_key] = values
+        return values
 
     def _projects_list(self, rows):
         self.saved_projects.clear()
         for row in rows:
             self.saved_projects.addItem(row["repo"], row)
-        self.home_recent.setText("Saved projects\n" + "\n".join(row["repo"] for row in rows[:5])
+        self.home_recent.setText("Recent projects\n" + "\n".join(row["repo"] for row in rows[:5])
                                  if rows else "No saved projects yet.")
 
     def remember_project(self):
@@ -697,6 +722,8 @@ class Desktop(QMainWindow):
         self._job(find, display)
 
     def new_experiment(self):
+        from .experiment_dialog import ExperimentDialog
+
         origin = self._paths()
         if not self.settings or not self._available(origin) or self.experiment_dialog is not None:
             return
@@ -816,9 +843,19 @@ class Desktop(QMainWindow):
                          f"{proposal.plan.revision}\n{preview['digest']}\n\n{detail}"):
             decision = self._decision("Plan approval") if self._available(origin) else None
             if decision and self._available(origin):
+                def complete(revision):
+                    if not self._available(origin):
+                        return
+                    for title in ("Draft milestone", "Draft task"):
+                        self.form_drafts.pop((origin, title), None)
+                    self.project_status.setPlainText(f"Approved and recorded plan event {revision}. "
+                                                     "Review gate approvals for the new plan.")
+                    self.statusBar().showMessage("Plan recorded. Review gate approvals for this revision.")
+                    if self.configuration.text():
+                        self.refresh()
                 self._job(lambda _: ProjectRuntime(root).apply(
                     proposal, confirmed=True, digest=preview["digest"], decision=decision,
-                ).version, lambda _: self.statusBar().showMessage("Plan recorded. Review gate approvals for this revision."))
+                ).version, complete)
 
     def configure_project(self):
         origin = self._paths()
@@ -877,6 +914,7 @@ class Desktop(QMainWindow):
                       lambda path: self._configured_project(path) if self._available(origin) else None)
 
     def _configured_project(self, path):
+        self.form_drafts.pop((self._paths(), "Create approved scheduler configuration"), None)
         self.configuration.setText(str(path))
         self.remember_project()
         self.refresh()
@@ -917,6 +955,14 @@ class Desktop(QMainWindow):
                 self.milestones.setCurrentText(selected)
             self.render_tasks()
             self.overview.setPlainText(self._summary(self.snapshot))
+            current = self.snapshot.get("current")
+            if current and current.candidate and current.request:
+                status = self.task_states[current.task]["state"]
+                if status == "ACCEPTED":
+                    self.home_latest.setText(f"Latest project result: {current.task} · accepted")
+                    self.result_summary.setText(f"Independently accepted · {current.candidate.sha}\n"
+                                                f"Candidate folder: {current.request.owned.root}\n"
+                                                "The original branch remains at its baseline.")
 
         self._service_job(collect, render)
 
@@ -1114,6 +1160,7 @@ class Desktop(QMainWindow):
         self.execution_panels.setCurrentIndex(0)
         request = record.request
         self.guided_launch.setVisible(self.guided_origin == self._paths() and record.stage == "prepared")
+        self.guided_retry.setVisible(self.guided_origin == self._paths() and record.classification == "candidate_failure")
         if request and record.stage == "prepared":
             manifest = json.loads(record.prompt)
             details = (f"Task {request.task_id}\nProfile {request.profile.id} · {request.profile.model or 'Controlled'}\n"
@@ -1132,8 +1179,45 @@ class Desktop(QMainWindow):
             self.execution_details.setPlainText(details)
             self.execution_decision.setText("Review the exact preview and approve it before Start.")
         else:
-            self._show(self.execution_details, record)
-            self.execution_decision.setText(f"{record.stage} · {record.classification or 'Awaiting authorization'}")
+            status = {"verification_passed": "Required gates passed. Review the candidate in Results.",
+                      "candidate_failure": "A required gate failed. Review the prior candidate before repairing it.",
+                      "uncertain": "Execution requires reconciliation before reuse.",
+                      "cancelled": "Execution cancelled."}.get(record.classification, "Attempt stopped. Inspect its evidence.")
+            if request and record.candidate:
+                self.execution_details.setPlainText(f"{status}\n\nTask: {record.task}\n"
+                                                    f"Candidate: {record.candidate.sha}\n"
+                                                    f"Candidate folder: {request.owned.root}\n"
+                                                    f"Changed files: {', '.join(record.paths) or 'None'}")
+            else:
+                self._show(self.execution_details, record)
+            self.execution_decision.setText(status)
+
+    def prepare_guided_repair(self):
+        origin = self._paths()
+        prior = self.preview
+        if (not self._available(origin) or origin != self.guided_origin or not self.guided_settings
+                or prior is None or prior.classification != "candidate_failure" or prior.candidate is None):
+            return
+        sha = prior.candidate.sha
+        if (not self._confirm("Review repair snapshot",
+                              f"Use the exact failed candidate {sha} and authenticated gate diagnostics for repair?")
+                or not self._available(origin) or self.preview is not prior):
+            return
+        settings = self.guided_settings
+        decision = settings.settings.decision("repair")
+        self.guided_retry.hide()
+
+        def prepare(service, _):
+            if self.settings_store.load() != settings or service.attempt_record(prior.id) != prior:
+                raise GateError("Saved settings or the failed attempt changed. Review the repair again.")
+            service.authorize_task(prior.task, decision)
+            return service.prepare("step", task=prior.task, start=sha, repair=decision)
+
+        def failed(reason):
+            self.guided_retry.show()
+            self.execution_decision.setText(reason)
+
+        self._service_job(prepare, self._show_preview, failed)
 
     def advanced_preview(self):
         if self.preview:
@@ -1177,6 +1261,8 @@ class Desktop(QMainWindow):
         self.execution_fields = self.repository.text(), self.configuration.text()
         self.execution_run = identifier
         self.started, self.cancel_event = monotonic(), Event()
+        self.execution_decision.setText("Running the approved attempt. Cancel remains available.")
+        self.events.clear()
         self.repository.setEnabled(False)
         self.configuration.setEnabled(False)
         cancellation = self.cancel_event
@@ -1191,6 +1277,9 @@ class Desktop(QMainWindow):
 
     def _execution_failed(self, reason):
         self._release_execution()
+        if self.guided_origin == self._paths() and self.preview and self.preview.stage == "prepared":
+            self.guided_launch.show()
+        self.execution_decision.setText(reason)
         self.refresh()
 
     def _execution_done(self, result):
@@ -1328,6 +1417,7 @@ class Desktop(QMainWindow):
     def _show_gates(self, results):
         self._show(self.gate_details, results)
         self.execution_panels.setCurrentIndex(1)
+        self._navigate("Execution")
 
     def show_history(self):
         def display(rows):
