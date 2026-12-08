@@ -123,6 +123,8 @@ def test_two_configured_tasks_share_authenticated_history_and_exact_scope(tmp_pa
     key_path = service.evidence.directory.parent / "evidence.key"
     key_identity = key_path.stat()
     accepted = service.runtime.view().tasks["T1"].acceptance
+    with pytest.raises(spec.GateError, match="accepted task configuration"):
+        workspace.configure(project, "T1", shared | {"file": "note.txt", "hash": "1" * 64}, decision, destination)
     workspace.configure(project, "T2", shared | {"file": "result.txt", "reads": "note.txt",
                                                   "hash": sha256(b"second\n").hexdigest()}, decision, destination)
     reopened = cli.load_scheduler(root, destination)

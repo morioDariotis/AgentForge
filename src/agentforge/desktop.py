@@ -637,6 +637,9 @@ class Desktop(QMainWindow):
         if not self.editor_files:
             self.statusBar().showMessage("Load a scheduler configuration first.")
             return
+        if self.editor_files.schedule.task_profiles:
+            self.statusBar().showMessage("Use Create scheduler configuration to review a task's profiles.")
+            return
         current = self.editor_files.schedule.profiles
         chain = self.editor_files.schedule.chain
         name, ok = QInputDialog.getItem(self, "Edit profile", "Profile", list(current.profiles), editable=False)
@@ -670,6 +673,7 @@ class Desktop(QMainWindow):
         origin = self._paths()
         root, configuration = origin
         if (not self._available(origin) or self.editor_source != configuration or configuration.is_relative_to(root)
+                or not self.editor_files or self.editor_files.schedule.task_profiles
                 or not self._confirm("Save local configuration", f"Save the edited scheduler settings to {configuration}?")
                 or not self._available(origin)):
             return

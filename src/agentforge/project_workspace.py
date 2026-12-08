@@ -199,6 +199,9 @@ def configure(project, task_id, values, decision, destination: Path, *, expected
                         for g in current.schedule.gates.values())):
                 raise GateError("Use the existing project workspace, Docker executable and coding image")
             schedule = current.schedule
+            previous = schedule.gates.get(task_id)
+            if previous is not None and previous.revision == view.plan.revision and view.is_accepted(task_id):
+                raise GateError("The accepted task configuration is retained for this plan revision")
             scoped = Profiles(profiles=profiles, chains={schedule.chain: Chain(profiles=tuple(profiles))})
             previous_profiles = schedule.task_profiles
             if not previous_profiles and len(schedule.gates) == 1:
