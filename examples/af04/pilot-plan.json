@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "milestones": [{"id": "AF05-PILOT"}],
+  "tasks": [
+    {
+      "id": "AF05.01",
+      "milestone": "AF05-PILOT",
+      "title": "Format progress status",
+      "objective": "Implement format_status(completed, total) to return completed/total complete, without trailing whitespace, for integer progress pairs.",
+      "spec": "Isolated AF04 recursive pilot proposal",
+      "acceptance": ["The mandatory subprocess contract and isolated Ruff checks pass."],
+      "depends_on": [],
+      "scope": ["src/agentforge/pilot_format.py"],
+      "gates": [
+        {"id": "pytest", "type": "command", "required": true, "argv": ["pytest"]},
+        {"id": "ruff", "type": "command", "required": true, "argv": ["ruff", "check"]}
+      ]
+    }
+  ]
+}

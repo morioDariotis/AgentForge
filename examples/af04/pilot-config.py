@@ -1,4 +1,4 @@
-"""Prepare local settings only after an independently approved AF05 decomposition."""
+"""Prepare local settings for a separately authorized AF04 pilot fixture."""
 
 import argparse
 import secrets
@@ -15,7 +15,8 @@ from agentforge.gate_spec import (
     IsolatedInvocation,
     file_digest,
 )
-from agentforge.repository import _directory, _entry, _git
+from agentforge.portable import PortablePlan
+from agentforge.repository import _directory, _entry, _git, inspect_repository
 from agentforge.runtime import Review, gate_digest
 from agentforge.scheduler import Schedule
 from agentforge.scheduler_cli import SchedulerFiles
@@ -23,6 +24,7 @@ from agentforge.scheduler_cli import SchedulerFiles
 TASK = "AF05.01"
 PATH = "src/agentforge/pilot_format.py"
 TEST = "tests/test_af05_pilot_contract.py"
+ACCEPTED_PARENT = "894e26e621ef736bed820c1d46e1acc37f660032"
 VERSIONS = {"pytest": "9.2.0", "ruff": "0.17.6"}
 PROTECTED = (".agentforge", ".github", "AGENTS.md", "deploy", "docs", "gates", "pyproject.toml", "tests", "uv.lock")
 
@@ -33,21 +35,25 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("baseline", "operator", "reference", "coding-image", "verifier-image", "python-version"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--revision", type=int, required=True)
+    parser.add_argument("--runner-sha", required=True)
+    parser.add_argument("--initialize", action="store_true")
     args = parser.parse_args()
     if not IMAGE_ID.fullmatch(args.coding_image) or not IMAGE_ID.fullmatch(args.verifier_image):
         parser.error("Both images require exact approved local image IDs")
     project = ProjectRuntime(args.repo)
-    view = project.view()
-    if view.plan.revision != args.revision or args.revision <= 2 or view.baseline_sha != args.baseline:
-        parser.error("AF05 requires a separately approved current plan revision and baseline")
-    if project._head() != view.baseline_sha:
-        parser.error("Repository HEAD differs from the accepted runtime baseline")
-    task = view.task(TASK)
-    if (task.scope != [PATH] or task.depends_on != ["AF04.05"] or not view.is_accepted("AF04.05")
-            or {(gate.id, gate.type, gate.required) for gate in task.gates}
-            != {("pytest", "command", True), ("ruff", "command", True)}):
-        parser.error("The task or its accepted dependency binding differs from the approved proposal")
+    runner = Path(__file__).resolve().parents[2]
+    if (runner.is_relative_to(project.root) or project.root.is_relative_to(runner)
+            or _git(runner, "rev-parse", "HEAD").stdout.decode().strip() != args.runner_sha
+            or _git(runner, "status", "--porcelain").stdout):
+        parser.error("Use a separate, clean runner checkout at the independently authorized SHA")
+    pilot = PortablePlan.from_json(Path(__file__).with_name("pilot-plan.json").read_text(encoding="utf-8"))
+    observed = inspect_repository(project.root)
+    if not observed.valid or observed.error or observed.dirty or observed.head != args.baseline:
+        parser.error("The target repository must be clean at the exact reviewed pilot baseline")
+    parents = _git(project.root, "rev-list", "--parents", "-n", "1", args.baseline).stdout.decode().split()
+    changes = _git(project.root, "diff", "--name-status", ACCEPTED_PARENT, args.baseline).stdout.decode().splitlines()
+    if parents != [args.baseline, ACCEPTED_PARENT] or set(changes) != {f"A\t{PATH}", f"A\t{TEST}"}:
+        parser.error("Pilot baseline must add only the two reviewed fixture files to the accepted master")
     for path, template in ((TEST, "test_af05_pilot_contract.py.example"), (PATH, "pilot_format_stub.py.example")):
         reference = Path(__file__).with_name(template).read_bytes()
         fixture = _git(project.root, "show", f"{args.baseline}:{path}").stdout
@@ -58,8 +64,14 @@ def main():
     _directory(control.parent)
     if control.is_relative_to(project.root) or project.root.is_relative_to(control):
         parser.error("Control and keys must be outside the target repository")
+    if _entry(control, directory=True, missing=True) is not None:
+        parser.error("Pilot control directory already exists")
     _entry(docker, directory=False)
     decision = Review(reviewer=args.operator, reference=args.reference)
+    view = project.initialize(confirmed=True, plan=pilot) if args.initialize else project.view()
+    if view.plan.to_json() != pilot.to_json() or view.baseline_sha != args.baseline:
+        parser.error("Use the exact isolated pilot runtime plan and reviewed target baseline")
+    task = view.task(TASK)
     definitions = []
     invocations = []
     digest = file_digest(docker)
@@ -70,6 +82,7 @@ def main():
             image=args.verifier_image, docker_digest=digest, python=args.python_version,
             tool=tool, tool_version=VERSIONS[tool], inputs=(PATH, TEST) if is_test else (PATH,),
             targets=(TEST,) if is_test else (PATH,), trusted_tests=(TEST,) if is_test else (),
+            required_tests=(TEST + "::test_status_format_from_candidate",) if is_test else (),
         )
         invocations.append(invocation)
         definitions.append(CommandGate(id=tool, declaration_digest=gate_digest(declaration), required=True,
