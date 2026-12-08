@@ -44,14 +44,17 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -113,12 +116,66 @@ class Desktop(QMainWindow):
         self.provider_report = None
 
         pages = QTabWidget()
-        self.setCentralWidget(pages)
+        self.pages = pages
+        pages.tabBar().hide()
+        frame = QWidget()
+        frame.setObjectName("workspace")
+        shell = QHBoxLayout(frame)
+        shell.setContentsMargins(0, 0, 0, 0)
+        rail = QWidget()
+        rail.setObjectName("sidebar")
+        rail.setFixedWidth(160)
+        navigation = QVBoxLayout(rail)
+        navigation.setContentsMargins(12, 16, 12, 12)
+        brand = QLabel("AgentForge")
+        brand.setObjectName("brand")
+        navigation.addWidget(brand)
+        self.navigation = QListWidget()
+        navigation.addWidget(self.navigation)
+        shell.addWidget(rail)
+        body = QVBoxLayout()
+        body.setContentsMargins(18, 12, 14, 12)
+        self.workspace_routes = QHBoxLayout()
+        body.addLayout(self.workspace_routes)
+        body.addWidget(pages)
+        shell.addLayout(body, 1)
+        self.setCentralWidget(frame)
+        self.setMinimumSize(720, 540)
+        frame.setStyleSheet("""
+            QWidget#workspace { background: #f4f6fa; color: #17243b; font-size: 13px; }
+            QWidget#sidebar { background: #17243b; }
+            QLabel#brand { color: white; font-size: 20px; font-weight: bold; padding: 7px; }
+            QListWidget { background: #17243b; color: #ebf0fb; border: 0; outline: 0; }
+            QListWidget::item { padding: 10px 8px; }
+            QListWidget::item:selected { background: #3a557d; color: white; border-radius: 5px; }
+            QLabel[title="true"] { font-size: 24px; font-weight: bold; }
+            QPushButton { background: #e6ecf5; color: #17243b; padding: 6px 9px; border: 1px solid #cbd6e7;
+                          border-radius: 5px; }
+            QPushButton:hover { background: #d7e3f5; }
+            QPushButton[primary="true"] { background: #2456a6; color: white; font-weight: bold; }
+            QPushButton:disabled { background: #edf0f4; color: #637087; }
+            QPlainTextEdit, QLineEdit, QComboBox, QTableWidget { background: white; color: #17243b; }
+        """)
+        home = self._tab(pages, "Home", scroll=True)
+        self._title(home, "Workspace", "Create a scoped experiment or reopen a project to review its work.")
+        self.home_primary = QPushButton("Set up local environment")
+        self.home_primary.setProperty("primary", True)
+        self.home_primary.clicked.connect(self._home_action)
+        home.addWidget(self.home_primary)
+        self.home_recent = QLabel("No saved projects yet.")
+        self.home_recent.setWordWrap(True)
+        home.addWidget(self.home_recent)
+        self.home_latest = QLabel("No experiment recorded in this session.")
+        self.home_latest.setWordWrap(True)
+        home.addWidget(self.home_latest)
+        home.addStretch()
         overview = self._tab(pages, "Overview")
+        self._title(overview, "Overview", "Check which tasks are ready and what is blocking execution.")
         self.overview = self._text(overview)
         self.overview.setPlainText("Open or create a project to see its plan, readiness and execution blockers.")
         overview.addLayout(self._buttons(("Refresh project status", self.refresh),))
-        project_layout = self._tab(pages, "Projects")
+        project_layout = self._tab(pages, "Projects", scroll=True)
+        self._title(project_layout, "Projects", "Open a saved project or select an existing repository.")
         self.saved_projects = QComboBox()
         project_layout.addWidget(self.saved_projects)
         project_layout.addLayout(self._buttons(
@@ -137,7 +194,8 @@ class Desktop(QMainWindow):
         ))
         self.project_status = self._text(project_layout)
 
-        task_layout = self._tab(pages, "Tasks")
+        task_layout = self._tab(pages, "Plan")
+        self._title(task_layout, "Plan", "Review goals, dependencies, and approved write scope.")
         self.milestones = QComboBox()
         self.milestones.currentIndexChanged.connect(self.render_tasks)
         task_layout.addWidget(self.milestones)
@@ -157,7 +215,7 @@ class Desktop(QMainWindow):
         task_layout.addLayout(self._buttons(("Refresh", self.refresh), ("Approve selected task", self.ready),
                                             ("Draft milestone", self.draft_milestone), ("Draft task", self.draft_task)))
 
-        profile_layout = self._tab(pages, "Agents")
+        profile_layout = self._tab(pages, "Agents", scroll=True)
         profile_layout.addLayout(self._buttons(
             ("Load configuration", self.load_profiles), ("Save configuration", self.save_profiles),
             ("Edit chain and profile", self.edit_profile), ("Advanced JSON", self.toggle_profiles),
@@ -168,7 +226,8 @@ class Desktop(QMainWindow):
         self.profile_status = self._text(profile_layout)
         self.profile_status.setMaximumHeight(145)
 
-        execution_layout = self._tab(pages, "Execution")
+        execution_layout = self._tab(pages, "Execution", scroll=True)
+        self._title(execution_layout, "Execution", "Preview the exact attempt before allowing the local worker to run.")
         form = QFormLayout()
         self.mode = QComboBox()
         self.mode.addItem("Dry Run", "dry")
@@ -207,7 +266,19 @@ class Desktop(QMainWindow):
             ("Resume verification", self.reverify),
             ("Record independent acceptance", self.accept),
         ))
-        lab_layout = self._tab(pages, "Laboratory")
+        results = self._tab(pages, "Results", scroll=True)
+        self.results = results
+        self._title(results, "Results", "Verification, independent acceptance, and branch integration are separate steps.")
+        results.addLayout(self._buttons(("Inspect candidate diff", self.show_diff),
+                                        ("Read verified gates", self.show_evidence),
+                                        ("Review and accept candidate", self.accept),
+                                        ("Attempt history", self.show_history)))
+        self.result_summary = QLabel("No candidate selected. Run a task or select a saved attempt.")
+        self.result_summary.setWordWrap(True)
+        results.addWidget(self.result_summary)
+        results.addStretch()
+        lab_layout = self._tab(pages, "Laboratory", scroll=True)
+        self._title(lab_layout, "Laboratory", "Try a local model or run a separate agent experiment.")
         lab_layout.addWidget(QLabel("Local text playground · No repository or tools"))
         self.lab_models = QComboBox()
         lab_layout.addWidget(self.lab_models)
@@ -228,7 +299,19 @@ class Desktop(QMainWindow):
         analytics = self._tab(pages, "Analytics")
         analytics.addLayout(self._buttons(("Compare latest task attempts", self.show_comparison),))
         self.comparison = self._text(analytics)
-        self._settings_page(self._tab(pages, "Settings"))
+        settings_layout = self._tab(pages, "Settings", scroll=True)
+        self._title(settings_layout, "Environment setup", "Review installed tools, local models and pinned images.")
+        self._settings_page(settings_layout)
+        self.navigation.addItems(["Home", "Projects", "Laboratory", "Analytics", "Settings"])
+        self.navigation.currentTextChanged.connect(self._navigate)
+        self.workspace_buttons = []
+        for name in ("Projects", "Overview", "Plan", "Execution", "Results", "Agents"):
+            button = QPushButton(name if name != "Agents" else "Advanced")
+            button.clicked.connect(lambda _, page=name: self._navigate(page))
+            self.workspace_routes.addWidget(button)
+            self.workspace_buttons.append(button)
+        self.navigation.setCurrentRow(0)
+        self._home_state()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_elapsed)
         self.timer.start(250)
@@ -237,6 +320,27 @@ class Desktop(QMainWindow):
             self._job(lambda _: self.library.entries(), self._projects_list)
         if configuration:
             self.refresh()
+
+    def _navigate(self, name):
+        project = name in ("Projects", "Overview", "Plan", "Execution", "Results", "Agents")
+        for button in self.workspace_buttons:
+            button.setVisible(project)
+        if project and self.navigation.currentRow() != 1:
+            with QSignalBlocker(self.navigation):
+                self.navigation.setCurrentRow(1)
+        for index in range(self.pages.count()):
+            if self.pages.tabText(index) == name:
+                self.pages.setCurrentIndex(index)
+                break
+
+    def _home_state(self):
+        self.home_primary.setText("New experiment" if self.settings else "Set up local environment")
+
+    def _home_action(self):
+        if self.settings:
+            self.create_disposable()
+        else:
+            self.navigation.setCurrentRow(4)
 
     def _settings_page(self, layout):
         layout.addWidget(QLabel("Review the local environment once, then reuse it for each experiment."))
@@ -344,20 +448,36 @@ class Desktop(QMainWindow):
         self.lab_models.clear()
         self.lab_models.addItems(list(self.environment.models))
         self.environment_status.setPlainText("Environment saved. Open a project or create an experiment to continue.")
+        self._home_state()
 
     @staticmethod
-    def _tab(parent, name):
+    def _tab(parent, name, *, scroll=False):
         page = QWidget()
-        parent.addTab(page, name)
+        if scroll:
+            wrapper = QScrollArea()
+            wrapper.setWidgetResizable(True)
+            wrapper.setWidget(page)
+            parent.addTab(wrapper, name)
+        else:
+            parent.addTab(page, name)
         return QVBoxLayout(page)
 
     @staticmethod
+    def _title(layout, title, detail):
+        heading = QLabel(title)
+        heading.setProperty("title", True)
+        layout.addWidget(heading)
+        guidance = QLabel(detail)
+        guidance.setWordWrap(True)
+        layout.addWidget(guidance)
+
+    @staticmethod
     def _buttons(*items):
-        layout = QHBoxLayout()
-        for label, action in items:
+        layout = QGridLayout()
+        for index, (label, action) in enumerate(items):
             button = QPushButton(label)
             button.clicked.connect(action)
-            layout.addWidget(button)
+            layout.addWidget(button, index // 3, index % 3)
         return layout
 
     @staticmethod
@@ -409,6 +529,7 @@ class Desktop(QMainWindow):
         self.provider_report = None
         self.provider_details.clear()
         self.gate_details.clear()
+        self.result_summary.setText("No candidate selected. Run a task or select a saved attempt.")
 
     def _service_job(self, operation, done, failed=None):
         root, cfg = self._paths()
@@ -496,6 +617,8 @@ class Desktop(QMainWindow):
         self.saved_projects.clear()
         for row in rows:
             self.saved_projects.addItem(row["repo"], row)
+        self.home_recent.setText("Saved projects\n" + "\n".join(row["repo"] for row in rows[:5])
+                                 if rows else "No saved projects yet.")
 
     def remember_project(self):
         root, cfg = self._paths()
