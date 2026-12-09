@@ -94,6 +94,9 @@ class Desktop(QMainWindow):
     def __init__(self, repository: Path, configuration: Path | None, scheduler_loader=load_scheduler, *,
                  local_state=None, environment_discovery=discover_environment):
         super().__init__()
+        from .desktop_theme import apply_theme
+
+        apply_theme(QApplication.instance())
         self.setWindowTitle("AgentForge")
         self.resize(1100, 750)
         self.loader = scheduler_loader
@@ -151,21 +154,6 @@ class Desktop(QMainWindow):
         shell.addLayout(body, 1)
         self.setCentralWidget(frame)
         self.setMinimumSize(720, 540)
-        frame.setStyleSheet("""
-            QWidget#workspace { background: #f4f6fa; color: #17243b; font-size: 13px; }
-            QWidget#sidebar { background: #17243b; }
-            QLabel#brand { color: white; font-size: 20px; font-weight: bold; padding: 7px; }
-            QListWidget { background: #17243b; color: #ebf0fb; border: 0; outline: 0; }
-            QListWidget::item { padding: 10px 8px; }
-            QListWidget::item:selected { background: #3a557d; color: white; border-radius: 5px; }
-            QLabel[title="true"] { font-size: 24px; font-weight: bold; }
-            QPushButton { background: #e6ecf5; color: #17243b; padding: 6px 9px; border: 1px solid #cbd6e7;
-                          border-radius: 5px; }
-            QPushButton:hover { background: #d7e3f5; }
-            QPushButton[primary="true"] { background: #2456a6; color: white; font-weight: bold; }
-            QPushButton:disabled { background: #edf0f4; color: #637087; }
-            QPlainTextEdit, QLineEdit, QComboBox, QTableWidget { background: white; color: #17243b; }
-        """)
         home = self._tab(pages, "Home", scroll=True)
         self._title(home, "Workspace", "Create a scoped experiment or reopen a project to review its work.")
         self.home_primary = QPushButton("Set up local environment")
@@ -306,6 +294,7 @@ class Desktop(QMainWindow):
         lab_layout.addWidget(QLabel("Local text playground · No repository or tools"))
         self.lab_models = QComboBox()
         lab_layout.addWidget(self.lab_models)
+        lab_layout.addWidget(QLabel("Prompt"))
         self.lab_prompt = self._text(lab_layout, editable=True)
         self.lab_prompt.setPlaceholderText("Standalone text for the local model")
         self.lab_prompt.setMaximumHeight(120)
@@ -319,17 +308,28 @@ class Desktop(QMainWindow):
         limits.addRow("Generation token budget", self.lab_tokens)
         limits.addRow("Timeout (seconds)", self.lab_timeout)
         lab_layout.addLayout(limits)
-        lab_layout.addLayout(self._buttons(
-            ("Check local inventory", self.lab_discover), ("Preview local chat", self.lab_preview),
-            ("Cancel chat", self.lab_stop),
-        ))
+        self.lab_launch = QPushButton("Preview local chat")
+        self.lab_launch.setProperty("primary", True)
+        self.lab_launch.clicked.connect(self.lab_preview)
+        lab_layout.addWidget(self.lab_launch)
+        self.lab_cancel_button = QPushButton("Cancel chat")
+        self.lab_cancel_button.clicked.connect(self.lab_stop)
+        lab_layout.addWidget(self.lab_cancel_button)
+        self.lab_hint = QLabel()
+        lab_layout.addWidget(self.lab_hint)
+        lab_layout.addLayout(self._buttons(("Check local inventory", self.lab_discover),
+                                           ("Experiment history", self.lab_history)))
+        lab_layout.addWidget(QLabel("Response"))
+        self.lab_result = self._text(lab_layout)
         lab_layout.addWidget(QLabel("Agent experiments use separate, scoped task execution"))
         lab_layout.addLayout(self._buttons(
             ("Run controlled agent fixture", self.lab_smoke),
             ("New isolated agent experiment", self._home_action),
-            ("Experiment history", self.lab_history), ("Copy report", self.lab_copy), ("Export report", self.lab_export),
+            ("Copy report", self.lab_copy), ("Export report", self.lab_export),
         ))
-        self.lab_result = self._text(lab_layout)
+        self.lab_models.currentTextChanged.connect(self._lab_controls)
+        self.lab_prompt.textChanged.connect(self._lab_controls)
+        self._lab_controls()
         analytics = self._tab(pages, "Analytics")
         analytics.addLayout(self._buttons(("Compare latest task attempts", self.show_comparison),))
         self.comparison = self._text(analytics)
@@ -1487,6 +1487,15 @@ class Desktop(QMainWindow):
         if self._confirm("Check local model inventory", "Query the approved Ollama loopback inventory?"):
             self._job(lambda _: model_connection(True), self._lab_inventory)
 
+    def _lab_controls(self):
+        active = self.lab_cancel is not None
+        ready = bool(self.lab_models.currentText() and self.lab_prompt.toPlainText().strip())
+        self.lab_launch.setEnabled(ready and not active)
+        self.lab_cancel_button.setEnabled(active)
+        self.lab_hint.setText("Local request running." if active else
+                              "Review the exact request before sending." if ready else
+                              "Select a local model and enter a prompt to continue.")
+
     def _lab_inventory(self, inventory):
         self.lab_models.clear()
         self.lab_models.addItems([model.name for model in inventory.models])
@@ -1512,6 +1521,7 @@ class Desktop(QMainWindow):
                          f"\n{preview.prompt}\n\nBudget {preview.tokens} tokens, timeout {preview.timeout} s"
                          f"\nApproval {digest}") and exact():
             self.lab_cancel = Event()
+            self._lab_controls()
             cancel = self.lab_cancel
             self._job(lambda _: self.laboratory.run(preview, digest, cancel), self._lab_complete,
                       self._lab_finished)
@@ -1526,6 +1536,7 @@ class Desktop(QMainWindow):
 
     def _lab_finished(self, reason=None):
         self.lab_cancel = None
+        self._lab_controls()
 
     def lab_stop(self):
         if self.lab_cancel is not None:
