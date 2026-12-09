@@ -1,0 +1,103 @@
+import base64
+import json
+import shutil
+from importlib import import_module
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("pydantic")
+development = import_module("agentforge.development_session")
+runner = import_module("agentforge.session_runner")
+packages = import_module("test_development_package")
+settings = import_module("agentforge.workspace_settings")
+engine = import_module("agentforge.gate_engine")
+worktrees = import_module("agentforge.worktree")
+runtime = import_module("agentforge.runtime")
+adapter = import_module("agentforge.docker_adapter")
+codec = import_module("agentforge.workspace_bundle")
+
+
+@pytest.fixture
+def session_factory(tmp_path, monkeypatch):
+    mock_docker = tmp_path / "docker.exe"
+    mock_docker.write_bytes(b"fixture")
+    tool = settings.Tool.inspect(str(mock_docker))
+    git = settings.Tool.inspect(str(Path(shutil.which("git")).resolve(strict=True)))
+    folders = [tmp_path / name for name in ("source", "git", "project-default", "controls", "sessions", "probe")]
+    for folder in folders:
+        folder.mkdir()
+    root, git_state, projects, controls, sessions, probe = folders
+    manager = worktrees.Worktrees(git_state)
+    manager._git(root, "init", "-b", "fixture")
+    (root / "README.md").write_bytes(b"# Controlled project\n")
+    manager._git(root, "add", "--", "README.md")
+    manager._git(root, "commit", "-m", "Fixture baseline")
+    baseline = manager._git(root, "rev-parse", "HEAD").stdout.decode().strip()
+    image = settings.CodingImage(id="sha256:" + "1" * 64, description="Fixture", opencode="2.4.3",
+                                 binary_digest="2" * 64)
+    reviewed = settings.DesktopSettings(
+        operator="Fixture operator", projects=str(projects), controls=str(controls),
+        git=git, docker=tool, ollama=None, ollama_version="fixture", coding=image, chain=("fast", "strong"),
+    )
+    trace, responses = [], []
+
+    def identify(endpoint, model):
+        return development.LocalIdentity(endpoint=endpoint, version="fixture", model=model,
+                                         digest=("d" if model == "fast" else "e") * 64, size=1, context_length=8192)
+
+    monkeypatch.setattr(adapter, "observe_identity", identify)
+
+    class ControlledDocker(runner.DockerBackend):
+        def discover(self):
+            return True
+
+        def supports_workspace_bundle(self, selected):
+            return selected == image.id
+
+        def toolchain(self, selected):
+            return image.opencode, image.binary_digest
+
+        def run_workspace(self, run_id, selected, argv, *, identity, timeout, limit, cancel, persist, seed, progress):
+            assert (self.state / (run_id + ".consumed")).is_file()
+            material = json.loads(seed)
+            prompt = json.loads(material["prompt"])
+            payload = codec.decode(json.dumps(material["files"]).encode())
+            trace.append((identity.model, prompt, tuple(material["writes"]), dict(payload)))
+            for name in material["writes"]:
+                payload[name] = responses.pop(0)
+            assert "verification" not in repr(payload)
+            event = base64.b64encode(b'{"type":"step_finish","part":{}}')
+            observation = engine.ProcessResult("EXITED", 0, stderr=b"AF03_EVENT " + event, process_state="COMPLETED")
+            return {"evidence": persist(observation, codec.encode(payload)), "resources_removed": True}
+
+    monkeypatch.setattr(runner, "DockerBackend", ControlledDocker)
+
+    def factory(tasks=1, **options):
+        package_root = packages.write_package(tmp_path / "package", baseline=baseline, tasks=tasks,
+                                              mutate=options.pop("mutate", None))
+        package = packages.package.load_package(package_root)
+        preview = development.make_preview(root, package, reviewed, ControlledDocker(mock_docker, probe),
+                                           max_seconds=3600, identify=identify, **options)
+        files = development.SessionFiles(sessions, preview.id)
+        human = runtime.Review(reviewer=reviewed.operator, reference="exact-session-approval")
+        authorization = files.authorize(preview, package, settings.fingerprint(preview), human)
+        return files, authorization, package, trace, responses
+
+    return factory
+
+
+def test_serial_runner_uses_exact_session_approval_and_authenticates_pass(session_factory):
+    files, authorization, package, trace, responses = session_factory()
+    responses.append(b"VALUE = 1\n")
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "RUNNING", outcome
+    store = runtime.RuntimeStore(files.root / "runtime.sqlite")
+    accepted = store.view().tasks["T01"].acceptance
+    assert accepted.decision.source == "machine-verification"
+    assert accepted.decision.parent_authorization == settings.fingerprint(authorization)
+    assert len(trace) == 1 and trace[0][0] == "fast"
+    assert {row["source"] for row in trace[0][1]["context"]} >= {
+        "af-package/ARCHITECTURE.md", "af-package/ACCEPTANCE.md", "af-package/tasks/T01.md",
+    }
+    assert development.source_snapshot(Path(authorization.preview.source), package).tree == authorization.preview.source_tree

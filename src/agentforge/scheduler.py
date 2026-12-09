@@ -63,6 +63,7 @@ class Schedule(TrustedModel):
     excerpts: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     coding_image: str | None = None
     task_profiles: dict[str, Profiles] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    reviewed_context: dict[str, dict[str, str]] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class RunRecord(TrustedModel):
@@ -175,6 +176,7 @@ class Scheduler:
                 "profiles": schedule.task_profiles[task], "task_profiles": {},
                 "gates": {task: schedule.gates[task]}, "priorities": {task: schedule.priorities.get(task, 0)},
                 "excerpts": {task: schedule.excerpts.get(task, ())},
+                "reviewed_context": {task: schedule.reviewed_context[task]} if task in schedule.reviewed_context else {},
             })
         material = [fingerprint(schedule), str(self.runtime.path.absolute()), str(self.worktrees.directory),
                     str(self.evidence.directory), backends]
@@ -467,11 +469,26 @@ class Scheduler:
                     raise GateError("Prompt excerpt requires exact repository-read approval")
                 relative_path(name)
                 excerpts.append(read_excerpt(observed.worktree, name))
+            mandatory = {}
+            for name, digest in self.schedule.reviewed_context.get(chosen.id, {}).items():
+                if (approval.decision.source != "session-policy" or not name.startswith("af-package/")
+                        or "af-package" not in approval.protected):
+                    raise GateError("Mandatory prompt documents require a protected session approval")
+                excerpt = read_excerpt(observed.worktree, name)
+                if excerpt.truncated or hashlib.sha256(excerpt.text.encode()).hexdigest() != digest:
+                    raise GateError("The reviewed context document differs from its approval")
+                excerpts.append(excerpt)
+                mandatory[name] = digest
             manifest = build_prompt(
                 prompt_mode, chosen, binding, limit=profile.limits.context_bytes, excerpts=tuple(excerpts),
                 prior_attempts=tuple(item.result for item in history[-5:] if item.result is not None),
                 evidence_store=self.evidence, failures=previous.failures if previous else (),
             )
+            if mandatory:
+                context = json.loads(manifest.prompt)["context"]
+                complete = {item["source"]: item["sha256"] for item in context if not item["truncated"]}
+                if any(complete.get(source) != digest for source, digest in mandatory.items()):
+                    raise GateError("Mandatory approved documents exceed the complete prompt budget")
             request = AgentRequest(
                 project_id=view.project_id, task_id=chosen.id, attempt_version=attempt, candidate=candidate,
                 dependencies=binding.dependencies, owned=owned, scope=approval.scope, profile=profile,

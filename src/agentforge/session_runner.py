@@ -1,0 +1,277 @@
+"""Serial AF05 controller over the existing Scheduler and AF02 verifier."""
+
+import hashlib
+import os
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Event
+
+from .acceptance import GateApproval
+from .agent_profiles import Chain, ProfileEntry, Profiles
+from .agents import CapabilityApproval, CapabilityGrant
+from .development_package import FileCheck
+from .development_session import (
+    LOCAL_RELAY,
+    invocation,
+    preparation_inputs,
+    source_snapshot,
+)
+from .docker_backend import DockerBackend
+from .gate_engine import EvidenceStore, redact
+from .gate_spec import (
+    CommandGate,
+    ExecutionPolicy,
+    FileGate,
+    GateError,
+    TrustedModel,
+    fingerprint,
+)
+from .local_approval import Digest, GitSha, RunId
+from .repository import _directory, _entry
+from .runtime import RuntimeStore, gate_digest
+from .scheduler import Schedule, Scheduler, _lock
+from .worktree import Worktrees
+
+PROTECTED = ("verification", "af-package", "tests")
+
+
+class AttemptGrant(TrustedModel):
+    session: Digest
+    run: RunId
+    request: Digest
+    launch: Digest
+    approval: Digest
+    snapshot: GitSha
+
+
+def trusted_gates(checks, preview):
+    gates, commands = [], []
+    for item in checks:
+        common = {"id": item.id, "required": True, "declaration_digest": gate_digest(item.declaration()),
+                  "timeout": preview.gate_seconds, "max_output": preview.output_bytes}
+        if isinstance(item, FileCheck):
+            gate = FileGate(**common, path=item.path, predicate="sha256", max_bytes=131_072,
+                            sha256=hashlib.sha256(item.text.encode()).hexdigest())
+        else:
+            command = invocation(item, preview.settings.verifier, preview.settings.docker.digest)
+            commands.append(command)
+            gate = CommandGate(**common, invocation=command)
+        gates.append(gate)
+    return tuple(gates), ExecutionPolicy(commands=tuple(commands), max_timeout=preview.gate_seconds,
+                                         max_output=preview.output_bytes)
+
+
+def _schedule(authorization, package, baseline):
+    preview = authorization.preview
+    scoped, gates, documents = {}, {}, {}
+    names = tuple(f"local-{index}" for index in range(1, len(preview.workers) + 1))
+    for row in preview.source_limits:
+        definitions, policy = trusted_gates(package.inventory.tasks[row.task].gates, preview)
+        gates[row.task] = GateApproval(
+            project_id=preview.id, subject="task", identifier=row.task, revision=package.plan.revision,
+            baseline_sha=baseline, scope=row.writes, protected=PROTECTED, gates=definitions, policy=policy,
+            decision=authorization.derive("gates", row.task),
+        )
+        grants = (
+            *(CapabilityGrant(capability="repository_read", scope=path) for path in row.reads),
+            *(CapabilityGrant(capability="repository_write", scope=path) for path in row.writes),
+            CapabilityGrant(capability="shell_network", scope=LOCAL_RELAY),
+        )
+        decision = authorization.derive("capabilities", row.task)
+        profiles = {name: ProfileEntry(
+            provider="opencode", model="ollama/" + worker.identity.model, max_attempts=worker.attempts,
+            timeout_seconds=preview.attempt_seconds, output_bytes=preview.output_bytes, context_bytes=preview.context_bytes,
+            requested=grants, approvals=tuple(CapabilityApproval(grant=grant, decision_ref=decision.reference)
+                                              for grant in grants),
+        ) for name, worker in zip(names, preview.workers, strict=True)}
+        scoped[row.task] = Profiles(profiles=profiles, chains={"session": Chain(profiles=names)})
+        task = next(item for item in package.plan.tasks if item.id == row.task)
+        documents[row.task] = {f"af-package/{path}": hashlib.sha256(package.files[path]).hexdigest()
+                               for path in ("ARCHITECTURE.md", "ACCEPTANCE.md", task.spec)}
+    return Schedule(profiles=scoped[package.order[0]], task_profiles=scoped, chain="session", gates=gates,
+                    coding_image=preview.settings.coding.id, reviewed_context=documents)
+
+
+def _write_tree(root, contents):
+    for name, data in contents.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as file:
+            file.write(data)
+
+
+def _stage(manager, root, paths):
+    names = b"".join(name.encode("utf-8") + b"\x00" for name in paths)
+    if names:
+        manager._git(root, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul", input_data=names)
+
+
+def _prepare(files, authorization, package, progress, snapshot):
+    root = files.root / "repo"
+    trees = files.root / "trees"
+    if progress.preparation is None:
+        if root.exists():
+            raise GateError("Preparation interrupted before its immutable baseline was recorded")
+        for folder in (root, trees, files.root / "evidence", files.root / "coding", files.root / "verify"):
+            folder.mkdir(mode=0o700)
+        with (files.root / "evidence.key").open("xb") as file:
+            file.write(os.urandom(32))
+        manager = Worktrees(trees)
+        manager._git(root, "init", "-b", "preparation", "--template=")
+        manager._git(root, "config", "--local", "core.autocrlf", "false")
+        _write_tree(root, snapshot.files)
+        _stage(manager, root, snapshot.files)
+        if manager._git(root, "write-tree").stdout.decode().strip() != snapshot.tree:
+            raise GateError("Staging source bytes or Git modes differ from the approved original tree")
+        manager._git(root, "commit", "--allow-empty", "-m", "Materialize exact AF05 source tree")
+        staged_source = manager._git(root, "rev-parse", "HEAD").stdout.decode().strip()
+        inputs = preparation_inputs(package)
+        _write_tree(root, inputs)
+        _stage(manager, root, inputs)
+        manager._git(root, "commit", "-m", "Add reviewed AF05 verification and context inputs")
+        baseline = manager._git(root, "rev-parse", "HEAD").stdout.decode().strip()
+        progress = progress.model_copy(update={"preparation": baseline, "staged_source": staged_source})
+        files.save("progress.json", progress)
+    manager = Worktrees(trees, prepare=False)
+    if manager._git(root, "rev-parse", progress.staged_source + "^{tree}").stdout.decode().strip() != snapshot.tree:
+        raise GateError("Staged source snapshot no longer matches the original tree")
+    manager._require_ancestor(root, progress.staged_source, progress.preparation)
+    if tuple(sorted(path for item in manager._committed(root, progress.staged_source, progress.preparation)
+                    for path in item.paths())) != tuple(sorted(preparation_inputs(package))):
+        raise GateError("Preparation commit changed outside the reviewed fixture inventory")
+    for name, data in preparation_inputs(package).items():
+        if manager._git(root, "cat-file", "blob", f"{progress.preparation}:{name}").stdout != data:
+            raise GateError("Prepared verification or context bytes differ from the imported package")
+    runtime = RuntimeStore(files.root / "runtime.sqlite")
+    if _entry(runtime.path, directory=False, missing=True) is None:
+        runtime.initialize(authorization.preview.id, root, progress.preparation, package.plan)
+    view = runtime.view()
+    if (view.project_id, Path(view.repository), view.plan, view.baseline_sha) != (
+        authorization.preview.id, root, package.plan, progress.preparation,
+    ):
+        raise GateError("Session runtime plan or preparation baseline differs")
+    key = files.root / "evidence.key"
+    if _entry(key, directory=False).st_size != 32 or key.lstat().st_nlink != 1:
+        raise GateError("Invalid trusted verifier key")
+    executable = Path(authorization.preview.settings.docker.path)
+    scheduler = Scheduler(runtime, manager, EvidenceStore(files.root / "evidence", key.read_bytes()),
+                          _schedule(authorization, package, progress.preparation),
+                          DockerBackend(executable, _directory(files.root / "coding")),
+                          DockerBackend(executable, _directory(files.root / "verify")))
+    scheduler._root(view)
+    return scheduler, progress
+
+
+def _grant(authorization, run):
+    if run.stage != "prepared" or run.request is None or run.approval is None:
+        raise GateError("The scheduler did not prepare a complete local Docker attempt")
+    preview = authorization.preview
+    boundary = next(row for row in preview.source_limits if row.task == run.task)
+    if (run.approval.identity not in {row.identity for row in preview.workers}
+            or run.request.profile.model != "ollama/" + run.approval.identity.model
+            or run.approval.image != preview.settings.coding.id
+            or run.approval.opencode_version != preview.settings.coding.opencode
+            or run.approval.toolchain_digest != preview.settings.coding.binary_digest
+            or run.request.scope != boundary.writes):
+        raise GateError("Prepared model identity, image, toolchain or scope changed")
+    return AttemptGrant(session=fingerprint(authorization), run=run.id, request=fingerprint(run.request),
+                        launch=fingerprint(run.approval), approval=run.approval.gate_approval_digest,
+                        snapshot=run.request.candidate.sha)
+
+
+def _authenticate(files, scheduler, authorization, identifier, journal):
+    view = scheduler.runtime.view()
+    state = view.tasks[identifier]
+    accepted = state.acceptance
+    if (not view.is_accepted(identifier) or accepted is None
+            or accepted.decision.source != "machine-verification"
+            or accepted.decision.parent_authorization != fingerprint(authorization)):
+        raise GateError("Intermediate task lacks session-bound machine verification")
+    record = next((row for row in scheduler._history(journal, identifier, view.plan.revision)
+                   if row.candidate == accepted.candidate and row.request
+                   and row.request.attempt_version == accepted.execution.start_version), None)
+    if not record or record.classification != "verification_passed":
+        raise GateError("Processed attempt differs from the accepted runtime")
+    _check_saved_grant(files, authorization, record)
+    historical = replace(view, version=accepted.event_version - 1, tasks={
+        **view.tasks, identifier: state.model_copy(update={"state": "REVIEW_REQUIRED"}),
+    })
+    ticket = scheduler._service(record.request.owned).prepare_review_at(historical, scheduler._approval(view, identifier))
+    if ticket.digest != accepted.review_digest or accepted.decision != authorization.derive(
+        "verified", ticket.digest, machine=True,
+    ):
+        raise GateError("Intermediate review ticket or decision differs from the authenticated candidate")
+    return record
+
+
+def _check_saved_grant(files, authorization, run):
+    grant = _grant(authorization, run.model_copy(update={"stage": "prepared"}))
+    if files.read(f"a-{run.id}.json", AttemptGrant) != grant:
+        raise GateError("Stored execution approval differs from the actual attempt")
+    return grant
+
+
+def _loop(files, authorization, package, scheduler, cancel, emit):
+    journal = Path(scheduler.runtime.view().repository) / ".git" / "agentforge-scheduler"
+    frontier = None
+    for index, identifier in enumerate(package.order, 1):
+        view = scheduler.runtime.view()
+        if view.is_accepted(identifier):
+            frontier = _authenticate(files, scheduler, authorization, identifier, journal)
+            continue
+        if cancel.is_set():
+            return frontier, "CANCELLED", "Cancellation requested"
+        if datetime.now(UTC) >= authorization.deadline:
+            return frontier, "BUDGET_EXHAUSTED", "Session deadline reached"
+        active = scheduler.dry_run()["current"]
+        if active and active.stage != "stopped":
+            return frontier, "INTERRUPTED", "An unsettled attempt requires ownership reconciliation"
+        emit(f"[{index:02}/{len(package.order):02}] {view.task(identifier).title}")
+        if active and active.task == identifier and active.classification == "verification_passed":
+            record = active
+        else:
+            scheduler.authorize_task(identifier, authorization.derive("task", identifier))
+            window = scheduler.prepare("step", task=identifier)
+            if window.stage != "prepared":
+                return frontier, "BLOCKED", f"Attempt preparation stopped ({window.classification})"
+            if frontier and window.request.candidate != frontier.candidate:
+                raise GateError("Prepared candidate does not include the verified predecessor")
+            grant = _grant(authorization, window)
+            files.save(f"a-{window.id}.json", grant)
+            emit(f"{window.approval.identity.model} · {window.id}")
+            record = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
+        if record.classification != "verification_passed":
+            return frontier, "INTERRUPTED" if record.stage != "stopped" else "BLOCKED", (
+                f"Attempt stopped ({record.classification})"
+            )
+        _check_saved_grant(files, authorization, record)
+        ticket = scheduler.review(record.id)
+        scheduler.review(record.id, ticket=ticket,
+                         decision=authorization.derive("verified", ticket.digest, machine=True))
+        frontier = _authenticate(files, scheduler, authorization, identifier, journal)
+        emit(f"Verification PASS · {frontier.candidate.sha}")
+    return frontier, "RUNNING", "All task gates passed. Final verification is pending."
+
+
+def execute_session(files, *, cancel=None, emit=print):
+    cancel = cancel if cancel is not None else Event()
+    with files.lock():
+        authorization, package, progress = files.reopen()
+        if progress.outcome == "SUCCESS":
+            return progress
+        source = Path(authorization.preview.source)
+        lock_name = hashlib.sha256(os.path.normcase(str(source)).encode()).hexdigest()[:24]
+        with _lock(files.base / f"source-{lock_name}.lock"):
+            try:
+                authorization.preview.settings.check_tools()
+                snapshot = source_snapshot(source, package)
+                if snapshot.tree != authorization.preview.source_tree:
+                    raise GateError("Original source tree no longer matches the authorized baseline")
+                scheduler, progress = _prepare(files, authorization, package, progress, snapshot)
+                _, outcome, reason = _loop(files, authorization, package, scheduler, cancel, emit)
+            except (ValueError, OSError) as exc:
+                outcome, reason = "BLOCKED", redact(str(exc))[:512]
+            progress = progress.model_copy(update={"outcome": outcome, "reason": reason})
+            files.save("progress.json", progress)
+            return progress
