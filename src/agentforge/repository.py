@@ -92,6 +92,8 @@ def _check_git_metadata(metadata: Path) -> None:
 
 
 def _git(root: Path, *args: str, allowed=(0,), input_data=None) -> subprocess.CompletedProcess:
+    from .session_budget import bounded_timeout
+
     executable = "git.exe" if os.name == "nt" else "git"
     git = next(
         (candidate for entry in os.get_exec_path() if Path(entry).is_absolute()
@@ -110,7 +112,7 @@ def _git(root: Path, *args: str, allowed=(0,), input_data=None) -> subprocess.Co
     try:
         result = subprocess.run(
             [git, "-c", "core.fsmonitor=false", "-C", str(root), *args],
-            env=env, input=input_data, capture_output=True, timeout=15, check=False,
+            env=env, input=input_data, capture_output=True, timeout=bounded_timeout(15), check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise RepositoryError(f"Git {args[0]} timed out") from exc

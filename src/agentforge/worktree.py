@@ -84,6 +84,8 @@ class Worktrees:
         self.git = str(Path(executable).resolve(strict=True))
 
     def _git(self, root: Path, *args: str, accepted=(0,), input_data=None) -> subprocess.CompletedProcess:
+        from .session_budget import bounded_timeout
+
         _directory(self.hooks)
         if any(self.hooks.iterdir()):
             raise GateError("Git hook directory is not empty")
@@ -98,7 +100,7 @@ class Worktrees:
                  "-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "-c", "commit.gpgsign=false",
                  "-c", "user.name=AgentForge Orchestrator", "-c", "user.email=agentforge@localhost",
                  "-C", str(root), *args],
-                capture_output=True, check=False, env=env, input=input_data, timeout=30,
+                capture_output=True, check=False, env=env, input=input_data, timeout=bounded_timeout(30),
             )
         except subprocess.TimeoutExpired as exc:
             raise GateError(f"Git {args[0]} timed out") from exc

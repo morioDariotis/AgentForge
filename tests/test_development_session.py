@@ -119,3 +119,29 @@ def test_autonomous_repair_escalation_and_verified_predecessor(session_factory):
     assert view.tasks["T02"].execution.dependencies["T01"].candidate == view.tasks["T01"].candidate
     assert len(list(files.root.glob("a-*.json"))) == 4
     assert view.tasks["T02"].acceptance.decision.parent_authorization == settings.fingerprint(authorization)
+
+
+def test_restart_reuses_exact_unconsumed_prepared_attempt(session_factory, monkeypatch):
+    files, authorization, _, trace, responses = session_factory()
+    run = runner.Scheduler.run
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner.Scheduler, "run", interrupt)
+    assert runner.execute_session(files, emit=lambda _: None).outcome == "INTERRUPTED"
+    grants = set(files.root.glob("a-*.json"))
+    assert len(grants) == 1 and not trace
+    saved = files.read(next(iter(grants)).name, runner.AttemptGrant)
+    assert saved.session == settings.fingerprint(authorization)
+    monkeypatch.setattr(runner.Scheduler, "run", run)
+    responses.append(b"VALUE = 1\n")
+    assert runner.execute_session(files, emit=lambda _: None, resume=True).outcome == "RUNNING"
+    assert set(files.root.glob("a-*.json")) == grants and len(trace) == 1
+
+
+def test_cancel_before_preparation_never_launches_worker(session_factory):
+    files, _, _, trace, _ = session_factory()
+    (files.root / "cancel").touch()
+    assert runner.execute_session(files, emit=lambda _: None).outcome == "CANCELLED"
+    assert not trace and not (files.root / "repo").exists()

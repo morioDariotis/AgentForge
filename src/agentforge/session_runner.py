@@ -31,6 +31,7 @@ from .local_approval import Digest, GitSha, RunId
 from .repository import _directory, _entry
 from .runtime import RuntimeStore, gate_digest
 from .scheduler import Schedule, Scheduler, _lock
+from .session_budget import Budget, BudgetExhausted
 from .worktree import Worktrees
 
 PROTECTED = ("verification", "af-package", "tests")
@@ -224,20 +225,21 @@ def _failure(scheduler, record, cancel):
     return "BLOCKED", f"Attempt stopped ({category})"
 
 
-def _attempts(files, authorization, scheduler, task, frontier, active, cancel, emit):
+def _attempts(files, authorization, scheduler, task, frontier, active, budget, emit):
     root = Path(scheduler.runtime.view().repository)
     journal = root / ".git" / "agentforge-scheduler"
+    cancel = budget.cancel
     while True:
         if cancel.is_set():
             return None, "CANCELLED", "Cancellation requested"
         if datetime.now(UTC) >= authorization.deadline:
             return None, "BUDGET_EXHAUSTED", "Session deadline reached"
         prior = active if active and active.task == task else None
-        if active and active.stage != "stopped":
+        if active and active.stage not in ("stopped", "prepared"):
             return None, "INTERRUPTED", "An unsettled attempt requires ownership reconciliation"
         if prior and prior.classification == "verification_passed":
             return prior, None, None
-        if prior and prior.classification not in RETRY:
+        if prior and prior.stage == "stopped" and prior.classification not in RETRY:
             outcome, reason = _failure(scheduler, prior, cancel)
             return None, outcome, reason
         view = scheduler.runtime.view()
@@ -247,32 +249,49 @@ def _attempts(files, authorization, scheduler, task, frontier, active, cancel, e
             return None, "BLOCKED", "Approved implementation attempt budgets exhausted"
         repair = None
         start = None
-        if prior:
+        if prior and prior.stage == "stopped":
             _check_saved_grant(files, authorization, prior)
             start = prior.candidate.sha
             repair = authorization.derive("repair", fingerprint(prior))
             action = "Repairing" if selected.id == prior.request.profile.id else "Escalating"
             emit(f"{action} from {start} using {selected.model}")
-        scheduler.authorize_task(task, authorization.derive("task", task))
-        window = scheduler.prepare("step", task=task, start=start, repair=repair)
+        allowance = authorization.preview.attempt_seconds + len(scheduler.schedule.gates[task].gates) * 30 + 60
+        budget.admit(allowance)
+        if prior and prior.stage == "prepared":
+            window = prior
+            owner = window.approval.run_id if window.approval else window.id
+            if _entry(scheduler.coding.state / (owner + ".consumed"), directory=False, missing=True) is not None:
+                return None, "INTERRUPTED", "Prepared attempt already has a consumed launch marker"
+            if window.approval is None or window.approval.expires <= datetime.now(UTC):
+                return None, "INTERRUPTED", "Prepared attempt approval has expired"
+        else:
+            scheduler.authorize_task(task, authorization.derive("task", task))
+            window = scheduler.prepare("step", task=task, start=start, repair=repair)
         if window.stage != "prepared":
             return None, "BLOCKED", f"Attempt preparation stopped ({window.classification})"
-        if prior and window.request.candidate != prior.candidate:
+        if repair and window.request.candidate != prior.candidate:
             raise GateError("Repair was not prepared from the exact failed candidate")
         if frontier and (dict(window.request.dependencies)[frontier.task].candidate != frontier.candidate
                          or (not prior and window.request.candidate != frontier.candidate)):
             raise GateError("Prepared candidate does not include the verified predecessor")
         grant = _grant(authorization, window)
-        files.save(f"a-{window.id}.json", grant)
+        filename = f"a-{window.id}.json"
+        if _entry(files.root / filename, directory=False, missing=True):
+            _check_saved_grant(files, authorization, window)
+        else:
+            files.save(filename, grant)
         failures = sum(row.request is not None and row.request.profile.id == selected.id and row.classification in RETRY
                        for row in history)
         emit(f"{window.approval.identity.model} · attempt {failures + 1}/{selected.max_attempts} · {window.id}")
+        budget.admit(allowance - 30)
         active = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
+        if budget.expired() and active.stage == "stopped":
+            return None, "BUDGET_EXHAUSTED", "Session deadline reached during execution or verification"
         if active.classification in RETRY:
             emit("Verification FAIL · retained failed candidate")
 
 
-def _loop(files, authorization, package, scheduler, cancel, emit):
+def _loop(files, authorization, package, scheduler, budget, emit):
     journal = Path(scheduler.runtime.view().repository) / ".git" / "agentforge-scheduler"
     frontier = None
     for index, identifier in enumerate(package.order, 1):
@@ -282,7 +301,7 @@ def _loop(files, authorization, package, scheduler, cancel, emit):
             continue
         active = scheduler.dry_run()["current"]
         emit(f"[{index:02}/{len(package.order):02}] {view.task(identifier).title}")
-        record, outcome, reason = _attempts(files, authorization, scheduler, identifier, frontier, active, cancel, emit)
+        record, outcome, reason = _attempts(files, authorization, scheduler, identifier, frontier, active, budget, emit)
         if record is None:
             return frontier, outcome, reason
         _check_saved_grant(files, authorization, record)
@@ -294,24 +313,46 @@ def _loop(files, authorization, package, scheduler, cancel, emit):
     return frontier, "RUNNING", "All task gates passed. Final verification is pending."
 
 
-def execute_session(files, *, cancel=None, emit=print):
+def execute_session(files, *, cancel=None, emit=print, resume=False):
     cancel = cancel if cancel is not None else Event()
     with files.lock():
         authorization, package, progress = files.reopen()
-        if progress.outcome == "SUCCESS":
+        if progress.outcome in ("SUCCESS", "CANCELLED", "BUDGET_EXHAUSTED", "PARTIAL_SUCCESS"):
+            return progress
+        if progress.outcome != "AUTHORIZED" and not resume:
             return progress
         source = Path(authorization.preview.source)
         lock_name = hashlib.sha256(os.path.normcase(str(source)).encode()).hexdigest()[:24]
         with _lock(files.base / f"source-{lock_name}.lock"):
+            budget = Budget(authorization, files, cancel)
             try:
-                authorization.preview.settings.check_tools()
-                snapshot = source_snapshot(source, package)
-                if snapshot.tree != authorization.preview.source_tree:
-                    raise GateError("Original source tree no longer matches the authorized baseline")
-                scheduler, progress = _prepare(files, authorization, package, progress, snapshot)
-                _, outcome, reason = _loop(files, authorization, package, scheduler, cancel, emit)
+                with budget.active():
+                    if cancel.is_set() or _entry(files.root / "cancel", directory=False, missing=True):
+                        outcome, reason = "CANCELLED", "Cancellation requested before preparation"
+                    else:
+                        budget.admit(60)
+                        progress = progress.model_copy(update={"outcome": "RUNNING", "reason": "Session running"})
+                        files.save("progress.json", progress)
+                        authorization.preview.settings.check_tools()
+                        snapshot = source_snapshot(source, package)
+                        if snapshot.tree != authorization.preview.source_tree:
+                            raise GateError("Original source tree no longer matches the authorized baseline")
+                        scheduler, progress = _prepare(files, authorization, package, progress, snapshot)
+                        active = scheduler.dry_run()["current"]
+                        if resume and active and active.stage not in ("prepared", "stopped"):
+                            try:
+                                scheduler.recover(active.id, authorization.derive("recovery", active.id))
+                            except (OSError, ValueError) as exc:
+                                raise InterruptedError(str(exc)) from exc
+                        _, outcome, reason = _loop(files, authorization, package, scheduler, budget, emit)
+            except BudgetExhausted as exc:
+                outcome, reason = "BUDGET_EXHAUSTED", str(exc)
+            except (InterruptedError, KeyboardInterrupt) as exc:
+                outcome, reason = "INTERRUPTED", redact(str(exc))[:512] or "Controller interrupted"
             except (ValueError, OSError) as exc:
-                outcome, reason = "BLOCKED", redact(str(exc))[:512]
+                outcome = "BUDGET_EXHAUSTED" if budget.expired() else "BLOCKED"
+                reason = redact(str(exc))[:512]
+            _, _, progress = files.reopen()
             progress = progress.model_copy(update={"outcome": outcome, "reason": reason})
             files.save("progress.json", progress)
             return progress
