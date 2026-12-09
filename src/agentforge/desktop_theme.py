@@ -1,5 +1,6 @@
 """Application palette for both native Qt roles and styled controls."""
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 
 BACKGROUND = "#17191D"
@@ -17,6 +18,7 @@ def apply_theme(app):
     if app.property("agentForgeDark"):
         return
     app.setProperty("agentForgeDark", True)
+    app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     app.setStyle("Fusion")
     palette = QPalette()
     role = QPalette.ColorRole
