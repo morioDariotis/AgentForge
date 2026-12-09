@@ -204,6 +204,8 @@ def parse(files: dict[str, bytes]) -> DevelopmentPackage:
     if not fixtures <= approved_fixture_inputs:
         raise GateError("Every package verification file must be an explicit command input")
     _checks(inventory.final, fixtures, cumulative | set().union(*(set(row.reads) for row in inventory.tasks.values())))
+    if len(cumulative) > 24:
+        raise GateError("Package exceeds the 24 distinct cumulative writable file limit")
     paths_checked(sorted(cumulative | {path for row in inventory.tasks.values() for path in row.reads} | fixtures))
     digest = hashlib.sha256(json.dumps({**hashes, "manifest.toml": hashlib.sha256(files["manifest.toml"]).hexdigest()},
                                       sort_keys=True, separators=(",", ":")).encode()).hexdigest()

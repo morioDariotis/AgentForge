@@ -314,6 +314,8 @@ def _loop(files, authorization, package, scheduler, budget, emit):
 
 
 def execute_session(files, *, cancel=None, emit=print, resume=False):
+    from .session_results import final_gates, publish_local, report
+
     cancel = cancel if cancel is not None else Event()
     with files.lock():
         authorization, package, progress = files.reopen()
@@ -325,6 +327,7 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
         lock_name = hashlib.sha256(os.path.normcase(str(source)).encode()).hexdigest()[:24]
         with _lock(files.base / f"source-{lock_name}.lock"):
             budget = Budget(authorization, files, cancel)
+            scheduler = None
             try:
                 with budget.active():
                     if cancel.is_set() or _entry(files.root / "cancel", directory=False, missing=True):
@@ -344,7 +347,22 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
                                 scheduler.recover(active.id, authorization.derive("recovery", active.id))
                             except (OSError, ValueError) as exc:
                                 raise InterruptedError(str(exc)) from exc
-                        _, outcome, reason = _loop(files, authorization, package, scheduler, budget, emit)
+                        frontier, outcome, reason = _loop(files, authorization, package, scheduler, budget, emit)
+                        if outcome == "RUNNING":
+                            progress, outcome, reason = final_gates(
+                                files, authorization, package, scheduler, progress, frontier, budget, emit,
+                            )
+                            if outcome == "SUCCESS":
+                                budget.admit(30)
+                                publish_local(files, authorization, package, scheduler, progress, frontier, partial=False)
+                                progress = progress.model_copy(update={"result": "result.json"})
+                                files.save("progress.json", progress)
+                        elif frontier and outcome == "BLOCKED" and not budget.cancel.is_set():
+                            budget.admit(30)
+                            publish_local(files, authorization, package, scheduler, progress, frontier, partial=True)
+                            progress = progress.model_copy(update={"result": "partial.json"})
+                            files.save("progress.json", progress)
+                            outcome = "PARTIAL_SUCCESS"
             except BudgetExhausted as exc:
                 outcome, reason = "BUDGET_EXHAUSTED", str(exc)
             except (InterruptedError, KeyboardInterrupt) as exc:
@@ -355,4 +373,7 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
             _, _, progress = files.reopen()
             progress = progress.model_copy(update={"outcome": outcome, "reason": reason})
             files.save("progress.json", progress)
+            text, data = report(files, authorization, package, progress, scheduler)
+            (files.root / "report.md").write_text(text, encoding="utf-8")
+            DockerBackend._store(files.root / "report.json", data)
             return progress

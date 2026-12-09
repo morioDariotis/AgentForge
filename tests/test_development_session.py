@@ -91,7 +91,7 @@ def test_serial_runner_uses_exact_session_approval_and_authenticates_pass(sessio
     files, authorization, package, trace, responses = session_factory()
     responses.append(b"VALUE = 1\n")
     outcome = runner.execute_session(files, emit=lambda _: None)
-    assert outcome.outcome == "RUNNING", outcome
+    assert outcome.outcome == "SUCCESS", outcome
     store = runtime.RuntimeStore(files.root / "runtime.sqlite")
     accepted = store.view().tasks["T01"].acceptance
     assert accepted.decision.source == "machine-verification"
@@ -107,7 +107,7 @@ def test_autonomous_repair_escalation_and_verified_predecessor(session_factory):
     files, authorization, _, trace, responses = session_factory(tasks=2)
     responses.extend((b"VALUE = 1\n", b"VALUE = -2\n", b"VALUE = -3\n", b"VALUE = 2\n"))
     outcome = runner.execute_session(files, emit=lambda _: None)
-    assert outcome.outcome == "RUNNING", outcome
+    assert outcome.outcome == "SUCCESS", outcome
     assert [row[0] for row in trace] == ["fast", "fast", "fast", "strong"]
     assert [row[1]["mode"] for row in trace] == ["initial", "initial", "repair", "escalation"]
     assert trace[1][3] == {"src/mod1.py": b"VALUE = 1\n"}
@@ -136,7 +136,7 @@ def test_restart_reuses_exact_unconsumed_prepared_attempt(session_factory, monke
     assert saved.session == settings.fingerprint(authorization)
     monkeypatch.setattr(runner.Scheduler, "run", run)
     responses.append(b"VALUE = 1\n")
-    assert runner.execute_session(files, emit=lambda _: None, resume=True).outcome == "RUNNING"
+    assert runner.execute_session(files, emit=lambda _: None, resume=True).outcome == "SUCCESS"
     assert set(files.root.glob("a-*.json")) == grants and len(trace) == 1
 
 
@@ -145,3 +145,31 @@ def test_cancel_before_preparation_never_launches_worker(session_factory):
     (files.root / "cancel").touch()
     assert runner.execute_session(files, emit=lambda _: None).outcome == "CANCELLED"
     assert not trace and not (files.root / "repo").exists()
+
+
+def test_final_gate_failure_retains_frontier_without_result_branch(session_factory):
+    def reject_final(files, plan, inventory):
+        inventory["final"] = [{"id": "final", "kind": "file", "path": "src/mod1.py", "text": "wrong\n"}]
+
+    files, _, _, _, responses = session_factory(mutate=reject_final)
+    responses.append(b"VALUE = 1\n")
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "BLOCKED" and "Final gate final reported FAIL" in outcome.reason
+    assert outcome.result is None and not (files.root / "result.patch").exists()
+    view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    assert view.is_accepted("T01")
+    assert json.loads((files.root / "report.json").read_bytes())["final_gates"][0]["outcome"] == "FAIL"
+
+
+def test_partial_result_contains_only_verified_frontier(session_factory):
+    files, authorization, _, trace, responses = session_factory(tasks=2, attempts=(1, 1))
+    responses.extend((b"VALUE = 1\n", b"VALUE = -2\n", b"VALUE = -3\n"))
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "PARTIAL_SUCCESS", outcome
+    result = import_module("agentforge.session_results")
+    published = files.read("partial.json", result.PublishedResult)
+    assert published.partial and published.branch.startswith("af-result/partial-")
+    patch = (files.root / "partial.patch").read_bytes()
+    assert b"+VALUE = 1" in patch and b"mod2.py" not in patch
+    assert not (Path(authorization.preview.source) / "src").exists()
+    assert len(trace) == 3
