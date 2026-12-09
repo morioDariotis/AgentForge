@@ -38,6 +38,7 @@ from .workspace_bundle import (
     MAX_BUNDLE,
     MAX_FILE,
     MAX_FILES,
+    SESSION_WRITE_MAX,
     decode,
     encode,
     paths_checked,
@@ -263,6 +264,10 @@ class DockerAdapter:
         changes = sorted(name for name in previous.keys() | proposed.keys() if previous.get(name) != proposed.get(name))
         if any(name not in writes for name in changes):
             raise ExportRejected("Stopped export changes a file outside the approved writable projection")
+        if self.gates.decision.source == "session-policy" and any(
+            len(proposed.get(name, b"")) > SESSION_WRITE_MAX for name in changes
+        ):
+            raise ExportRejected("Stopped export exceeds the session's per-file write limit")
         if previous.keys() - proposed.keys() - set(self.approved.deletions):
             raise ExportRejected("Stopped export deletes a file without explicit deletion approval")
         if (

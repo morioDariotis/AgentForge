@@ -1,0 +1,22 @@
+{
+  "tasks": {
+    "T01": {
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "file",
+          "path": "src/arithmetic.py",
+          "text": "def add(a, b):\n    return a + b\n"
+        }
+      ]
+    }
+  },
+  "final": [
+    {
+      "id": "final-bytes",
+      "kind": "file",
+      "path": "src/arithmetic.py",
+      "text": "def add(a, b):\n    return a + b\n"
+    }
+  ]
+}

@@ -1,8 +1,12 @@
 import base64
 import json
+import os
 import shutil
 from importlib import import_module
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -16,13 +20,31 @@ worktrees = import_module("agentforge.worktree")
 runtime = import_module("agentforge.runtime")
 adapter = import_module("agentforge.docker_adapter")
 codec = import_module("agentforge.workspace_bundle")
+verifier = import_module("agentforge.isolated_verifier")
+session_cli = import_module("agentforge.session_cli")
+transport = import_module("agentforge.local_transport")
+
+MODULES = {
+    "src/records.py": b"from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Record:\n"
+                      b"    name: str\n    count: int\n",
+    "src/validation.py": b"from records import Record\n\n\ndef make_record(name, count):\n"
+                         b"    if not isinstance(name, str) or not name.strip() or type(count) is not int or count < 1:\n"
+                         b"        raise ValueError('invalid record')\n    return Record(name.strip(), count)\n",
+    "src/metrics.py": b"def totals(records):\n    counts = {}\n    for record in records:\n"
+                      b"        counts[record.name] = counts.get(record.name, 0) + record.count\n    return counts\n",
+    "src/report.py": b"def render(counts):\n    return ''.join(f'{name}: {counts[name]}\\n' for name in sorted(counts))\n",
+    "src/api.py": b"from metrics import totals\nfrom report import render\nfrom validation import make_record\n\n\n"
+                  b"def build_report(rows):\n    return render(totals(make_record(name, count) for name, count in rows))\n",
+}
 
 
 @pytest.fixture
 def session_factory(tmp_path, monkeypatch):
-    mock_docker = tmp_path / "docker.exe"
-    mock_docker.write_bytes(b"fixture")
-    tool = settings.Tool.inspect(str(mock_docker))
+    real_verifier = os.environ.get("AF05_VERIFY_REAL")
+    docker = Path(shutil.which("docker")).resolve(strict=True) if real_verifier else tmp_path / "docker.exe"
+    if not real_verifier:
+        docker.write_bytes(b"fixture")
+    tool = settings.Tool.inspect(str(docker))
     git = settings.Tool.inspect(str(Path(shutil.which("git")).resolve(strict=True)))
     folders = [tmp_path / name for name in ("source", "git", "project-default", "controls", "sessions", "probe")]
     for folder in folders:
@@ -39,6 +61,8 @@ def session_factory(tmp_path, monkeypatch):
     reviewed = settings.DesktopSettings(
         operator="Fixture operator", projects=str(projects), controls=str(controls),
         git=git, docker=tool, ollama=None, ollama_version="fixture", coding=image, chain=("fast", "strong"),
+        verifier=settings.VerifierImage(id=real_verifier or "sha256:" + "3" * 64, python="3.12.16",
+                                        pytest="9.2.0", ruff="0.17.6"),
     )
     trace, responses = [], []
 
@@ -58,27 +82,80 @@ def session_factory(tmp_path, monkeypatch):
         def toolchain(self, selected):
             return image.opencode, image.binary_digest
 
+        def _image_allowed(self, selected):
+            return selected == image.id or (super()._image_allowed(selected) if real_verifier
+                                           else selected == reviewed.verifier.id)
+
+        def run_offline(self, selected, argv, timeout, limit, cancel):
+            if real_verifier:
+                return super().run_offline(selected, argv, timeout, limit, cancel)
+            version = getattr(reviewed.verifier, argv[-1])
+            return engine.ProcessResult("EXITED", 0, stdout=f"3.12.16\n{version}\n".encode(), process_state="COMPLETED")
+
+        def run_verifier(self, run_id, selected, argv, inputs, timeout, limit, cancel):
+            if real_verifier:
+                return super().run_verifier(run_id, selected, argv, inputs, timeout, limit, cancel)
+            _, _, kind, _, _, nodes = json.loads(argv[-1])
+            paths = tuple(path for path in MODULES if (inputs / path).is_file())
+            passed = bool(paths) and all((inputs / path).read_bytes() == MODULES[path] for path in paths)
+            header = verifier._READY
+            if kind == "pytest":
+                reports = [[node, phase, "failed" if not passed and phase == "call" else "passed", False]
+                           for node in nodes for phase in ("setup", "call", "teardown")]
+                header += verifier._SUMMARY + json.dumps(
+                    {"collected": nodes, "reports": reports}, separators=(",", ":"),
+                ).encode() + b"\n"
+            return engine.ProcessResult("EXITED", 0 if passed else 1, stderr=header, process_state="COMPLETED")
+
         def run_workspace(self, run_id, selected, argv, *, identity, timeout, limit, cancel, persist, seed, progress):
             assert (self.state / (run_id + ".consumed")).is_file()
             material = json.loads(seed)
             prompt = json.loads(material["prompt"])
             payload = codec.decode(json.dumps(material["files"]).encode())
+            assert all(not name.startswith(("verification/", "af-package/")) for name in payload)
             trace.append((identity.model, prompt, tuple(material["writes"]), dict(payload)))
+            def cleanup_record():
+                owner = self.state / run_id
+                owner.mkdir()
+                self._store(owner / "workspace.json", {"run_id": run_id, "writer": run_id, "resources_removed": True})
+
             for name in material["writes"]:
-                payload[name] = responses.pop(0)
-            assert "verification" not in repr(payload)
+                response = responses.pop(0)
+                if isinstance(response, dict):
+                    payload.update(response)
+                elif isinstance(response, Exception):
+                    cleanup_record()
+                    raise response
+                else:
+                    payload[name] = response
             event = base64.b64encode(b'{"type":"step_finish","part":{}}')
             observation = engine.ProcessResult("EXITED", 0, stderr=b"AF03_EVENT " + event, process_state="COMPLETED")
-            return {"evidence": persist(observation, codec.encode(payload)), "resources_removed": True}
+            try:
+                return {"evidence": persist(observation, codec.encode(payload)), "resources_removed": True}
+            except adapter.ExportRejected:
+                cleanup_record()
+                raise
 
     monkeypatch.setattr(runner, "DockerBackend", ControlledDocker)
 
-    def factory(tasks=1, **options):
-        package_root = packages.write_package(tmp_path / "package", baseline=baseline, tasks=tasks,
-                                              mutate=options.pop("mutate", None))
+    def factory(tasks=1, *, realistic=False, **options):
+        if realistic:
+            package_root = tmp_path / "package"
+            template = Path(__file__).parents[1] / "examples/af05/report-pipeline"
+            for name, data in packages.package.scan(template).items():
+                if name == "manifest.toml":
+                    continue
+                path = package_root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            session_cli.seal_package(package_root, root, "realistic", "Controlled report pipeline", "1.0")
+        else:
+            package_root = packages.write_package(tmp_path / "package", baseline=baseline, tasks=tasks,
+                                                  mutate=options.pop("mutate", None))
         package = packages.package.load_package(package_root)
-        preview = development.make_preview(root, package, reviewed, ControlledDocker(mock_docker, probe),
-                                           max_seconds=3600, identify=identify, **options)
+        options.setdefault("max_seconds", 3600)
+        preview = development.make_preview(root, package, reviewed, ControlledDocker(docker, probe),
+                                           identify=identify, **options)
         files = development.SessionFiles(sessions, preview.id)
         human = runtime.Review(reviewer=reviewed.operator, reference="exact-session-approval")
         authorization = files.authorize(preview, package, settings.fingerprint(preview), human)
@@ -173,3 +250,130 @@ def test_partial_result_contains_only_verified_frontier(session_factory):
     assert b"+VALUE = 1" in patch and b"mod2.py" not in patch
     assert not (Path(authorization.preview.source) / "src").exists()
     assert len(trace) == 3
+
+
+def test_realistic_five_task_autonomous_acceptance(session_factory):
+    files, authorization, package, trace, responses = session_factory(realistic=True)
+    records, validation, metrics, report, api = MODULES.values()
+    responses.extend((records, b"def make_record(name, count):\n    return name\n",
+                      b"def make_record(name, count):\n    raise ValueError('invalid')\n",
+                      validation, metrics, report, api))
+    progress_messages = []
+    outcome = runner.execute_session(files, emit=progress_messages.append)
+    assert outcome.outcome == "SUCCESS", outcome
+    expected = ["fast", "fast", "fast", "strong", "fast", "fast", "fast"]
+    assert [row[0] for row in trace] == expected
+    assert [row[1]["mode"] for row in trace] == ["initial", "initial", "repair", "escalation",
+                                               "initial", "initial", "initial"]
+    assert trace[4][3]["src/validation.py"] == validation and trace[-1][3]["src/report.py"] == report
+    assert all(not name.startswith(("verification/", "af-package/")) for row in trace for name in row[3])
+    assert all(files.read(path.name, runner.AttemptGrant).session == settings.fingerprint(authorization)
+               for path in files.root.glob("a-*.json"))
+    assert len(list(files.root.glob("a-*.json"))) == 7
+    state = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    assert tuple(state.accepted_dependencies()) == package.order
+    assert all(row.acceptance.decision.source == "machine-verification" for row in state.tasks.values())
+    report_data = json.loads((files.root / "report.json").read_bytes())
+    assert [row["outcome"] for row in report_data["final_gates"]] == ["PASS", "PASS"]
+    assert report_data["results"][0]["application_paths"] == sorted(MODULES)
+    result = report_data["results"][0]
+    source = Path(authorization.preview.source)
+    assert list(source.glob("src/*")) == [] and list(source.glob("verification/*")) == []
+    assert development.source_snapshot(source, package).tree == authorization.preview.source_tree
+    manager = worktrees.Worktrees(files.root / "trees", prepare=False)
+    repo = files.root / "repo"
+    assert manager._git(repo, "rev-parse", result["branch"] + "^").stdout.decode().strip() == outcome.preparation
+    assert all(manager._git(repo, "cat-file", "blob", f"{result['commit']}:{name}").stdout == data
+               for name, data in MODULES.items())
+    assert b"return name\n" not in (files.root / "result.patch").read_bytes()
+    assert runner.execute_session(files, resume=True, emit=lambda _: None) == outcome
+    assert len(trace) == 7
+    if destination := os.environ.get("AF05_EVIDENCE_OUT"):
+        evidence = {"verifier": "Docker Desktop isolated pytest and Ruff" if os.environ.get("AF05_VERIFY_REAL")
+                    else "controlled verifier observations", "attempts": expected,
+                    "messages": progress_messages, "verified_tree": result["tree"], "result_commit": result["commit"],
+                    "application_paths": result["application_paths"], "final_gates": report_data["final_gates"],
+                    "source_unchanged": True, "outcome": outcome.outcome}
+        Path(destination).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("scenario", ["budget", "model"])
+def test_budget_or_unapproved_model_does_not_start_worker(session_factory, monkeypatch, scenario):
+    files, _, _, trace, _ = session_factory(max_seconds=60 if scenario == "budget" else 3600)
+    if scenario == "model":
+        def replaced(endpoint, name):
+            return development.LocalIdentity(endpoint=endpoint, version="fixture", model=name,
+                                             digest="f" * 64, size=1, context_length=8192)
+        monkeypatch.setattr(adapter, "observe_identity", replaced)
+    outcome = runner.execute_session(files, cancel=Event(), emit=lambda _: None)
+    assert outcome.outcome == ("BUDGET_EXHAUSTED" if scenario == "budget" else "BLOCKED")
+    assert not trace
+
+
+@pytest.mark.parametrize("scenario", ["scope", "false-success", "provider", "timeout"])
+def test_failed_observation_does_not_publish_candidate(session_factory, scenario):
+    files, _, _, trace, responses = session_factory(attempts=(1, 1))
+    backend = import_module("agentforge.docker_backend")
+    responses.extend({
+        "scope": [{"verification/test_unapproved.py": b"pass\n"}],
+        "false-success": [{}, {}],
+        "provider": [backend.DockerWriterFailure("unavailable", transport.AttachedResult(
+            "EXITED", 1, process_state="COMPLETED", inference={"completed": 0},
+        ))],
+        "timeout": [backend.DockerWriterFailure("timeout", engine.ProcessResult("TIMEOUT", process_state="COMPLETED"))],
+    }[scenario])
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "BLOCKED" and not outcome.result
+    view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    assert not view.is_accepted("T01") and len(trace) == (2 if scenario == "false-success" else 1)
+    if scenario != "false-success":
+        assert view.tasks["T01"].repairs == 0
+
+
+def test_changed_package_and_concurrent_runner_fail_before_launch(session_factory):
+    files, _, _, trace, _ = session_factory()
+    with files.lock(), pytest.raises(ValueError, match="Another frontend"):
+        runner.execute_session(files, emit=lambda _: None)
+    (files.package / "tasks/T01.md").write_bytes(b"Changed document")
+    with pytest.raises(ValueError, match="SHA-256"):
+        runner.execute_session(files, emit=lambda _: None)
+    assert not trace
+
+
+def test_changed_original_baseline_stops_without_a_worker(session_factory):
+    files, authorization, _, trace, _ = session_factory()
+    source = Path(authorization.preview.source)
+    (source / "README.md").write_bytes(b"# changed\n")
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "BLOCKED" and "baseline" in outcome.reason and not trace
+
+
+def test_resume_authenticates_existing_evidence_before_reporting_success(session_factory):
+    files, _, _, _, responses = session_factory()
+    responses.append(b"VALUE = 1\n")
+    assert runner.execute_session(files, emit=lambda _: None).outcome == "SUCCESS"
+    first = next((files.root / "evidence").glob("*/manifest"))
+    first.write_bytes(first.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="authentication"):
+        runner.execute_session(files, resume=True, emit=lambda _: None)
+
+
+def test_cli_requires_one_exact_confirmation_then_reports_result(session_factory, monkeypatch, capsys):
+    files, authorization, _, trace, responses = session_factory()
+    cli = import_module("agentforge.cli")
+    preview = authorization.preview.model_copy(update={"id": uuid4().hex})
+    saved = settings.SettingsRecord(settings=preview.settings, digest=preview.settings_digest,
+                                    decision=authorization.decision)
+    monkeypatch.setattr(session_cli.SettingsStore, "load", lambda _: saved)
+    monkeypatch.setattr(session_cli, "make_preview", lambda *args, **kwargs: preview)
+    prompts = []
+    monkeypatch.setattr(session_cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda question: prompts.append(question) or settings.fingerprint(preview))
+    responses.append(b"VALUE = 1\n")
+    assert cli.main(["package", "validate", str(files.package)]) == 0
+    assert cli.main(["run", "--repo", preview.source, "--package", str(files.package),
+                     "--state", str(files.base), "--unattended"]) == 0
+    assert len(prompts) == len(trace) == 1
+    assert cli.main(["session", "--state", str(files.base), "report", preview.id]) == 0
+    output = capsys.readouterr().out
+    assert "SUCCESS" in output and "Local branch af-result/" in output

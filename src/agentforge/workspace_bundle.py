@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 MAX_BUNDLE = 524_288
 MAX_FILES = 128
 MAX_FILE = 131_072
+SESSION_WRITE_MAX = 32_768
 
 
 def paths_checked(paths) -> None:

@@ -1,7 +1,9 @@
 """AF05 version-one directory packages. Import reads data only."""
 
+import ast
 import hashlib
 import json
+import os
 import stat
 import tomllib
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
+from .gate_engine import redact
 from .gate_spec import GateError, IsolatedInvocation, TrustedModel
 from .local_approval import Digest, GitSha
 from .portable import GateSpec, PortablePlan
@@ -111,6 +114,10 @@ def scan(root: Path) -> dict[str, bytes]:
             if len(files) >= MAX_FILES or info.st_nlink != 1 or info.st_size > MAX_MEMBER:
                 raise GateError(f"Unsupported development package member: {path}")
             with item.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                current = _entry(item, directory=False)
+                if (opened.st_dev, opened.st_ino, current.st_ino) != (info.st_dev, info.st_ino, info.st_ino):
+                    raise GateError(f"Development package member changed before reading: {path}")
                 data = stream.read(MAX_MEMBER + 1)
             current = _entry(item, directory=False)
             if len(data) != info.st_size or (current.st_ino, current.st_mtime_ns) != (info.st_ino, info.st_mtime_ns):
@@ -172,6 +179,11 @@ def parse(files: dict[str, bytes]) -> DevelopmentPackage:
     fixtures = {name for name in files if name.startswith("verification/")}
     if any(not name.endswith(".py") or name.rsplit("/", 1)[-1] in ("conftest.py", "__init__.py") for name in fixtures):
         raise GateError("Only explicitly selected Python test fixtures are supported")
+    for path in fixtures:
+        try:
+            ast.parse(files[path].decode("utf-8"), filename=path)
+        except (SyntaxError, UnicodeError) as exc:
+            raise GateError(f"Trusted verification fixture is not valid UTF-8 Python: {path}") from exc
     cumulative = set()
     by_id = {task.id: task for task in plan.tasks}
     for index, name in enumerate(order):
@@ -194,7 +206,8 @@ def parse(files: dict[str, bytes]) -> DevelopmentPackage:
         required.add(task.spec)
     for path in required - {"manifest.toml", "plan.json", "gates.json"}:
         data = files.get(path, b"")
-        if not data.decode("utf-8").strip() or len(data) > MAX_DOC or b"\x00" in data:
+        text = data.decode("utf-8")
+        if not text.strip() or len(data) > MAX_DOC or redact(text) != text:
             raise GateError(f"Required document is missing, invalid, or exceeds {MAX_DOC} bytes: {path}")
     if set(files) != required | fixtures:
         raise GateError("Package contains files outside its supported document and fixture inventory")

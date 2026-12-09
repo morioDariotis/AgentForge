@@ -175,6 +175,23 @@ def publish_local(files, authorization, package, scheduler, progress, frontier, 
     return result
 
 
+def verify_published(files, scheduler, progress):
+    if progress.result not in ("result.json", "partial.json"):
+        raise GateError("Terminal session is missing its exact result record")
+    result = files.read(progress.result, PublishedResult)
+    root = scheduler._root(scheduler.runtime.view())
+    git = scheduler.worktrees._git
+    head = git(root, "rev-parse", "--verify", f"refs/heads/{result.branch}").stdout.decode().strip()
+    tree = git(root, "rev-parse", "--verify", result.commit + "^{tree}").stdout.decode().strip()
+    patch = _patch(root, git, progress.staged_source, tree)
+    path = files.root / ("partial.patch" if result.partial else "result.patch")
+    info = _entry(path, directory=False)
+    if (head != result.commit or tree != result.tree or hashlib.sha256(patch).hexdigest() != result.patch
+            or info.st_nlink != 1 or info.st_size != len(patch) or path.read_bytes() != patch):
+        raise GateError("Published result or patch no longer identifies the verified tree")
+    return result
+
+
 def report(files, authorization, package, progress, scheduler=None):
     tasks, final, operations = [], [], []
     if scheduler:
@@ -182,7 +199,7 @@ def report(files, authorization, package, progress, scheduler=None):
         journal = Path(view.repository) / ".git" / "agentforge-scheduler"
         for task in package.order:
             state = view.tasks[task]
-            row = {"id": task, "title": view.task(task).title, "objective": view.task(task).objective,
+            row = {"id": task, "title": redact(view.task(task).title), "objective": redact(view.task(task).objective),
                    "state": state.state, "verified_candidate": state.acceptance.candidate.sha if state.acceptance else None,
                    "attempts": []}
             for record in scheduler._history(journal, task, view.plan.revision) if journal.is_dir() else ():
@@ -215,6 +232,8 @@ def report(files, authorization, package, progress, scheduler=None):
             "package": package.manifest.package_id, "package_digest": package.digest,
             "source": authorization.preview.source, "source_baseline": authorization.preview.baseline,
             "preparation": progress.preparation, "outcome": progress.outcome, "reason": progress.reason,
+            "deadline": authorization.deadline.isoformat(), "max_seconds": authorization.preview.max_seconds,
+            "stop_policy": authorization.preview.infrastructure,
             "tasks": tasks, "final_gates": final, "results": operations}
     lines = [f"# AgentForge session {data['session']}", "", f"{progress.outcome} · {progress.reason}", "",
              f"Package {data['package']} · {data['package_digest']}", f"Source {data['source']} at {data['source_baseline']}",

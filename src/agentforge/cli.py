@@ -25,6 +25,35 @@ def project_plan(repo: Path) -> Path:
     return path
 
 
+def configure_sessions(sub):
+    packages = sub.add_parser("package", help="validate or seal a directory development package")
+    commands = packages.add_subparsers(dest="package_command", required=True)
+    commands.add_parser("validate").add_argument("path", type=Path)
+    commands.add_parser("schema")
+    seal = commands.add_parser("seal")
+    seal.add_argument("path", type=Path)
+    seal.add_argument("--source", required=True, type=Path)
+    seal.add_argument("--id", required=True)
+    seal.add_argument("--name", required=True)
+    seal.add_argument("--version", default="1.0")
+    run = sub.add_parser("run", help="review once and execute an autonomous local development session")
+    run.add_argument("--repo", type=Path, dest="run_repo")
+    run.add_argument("--package", type=Path, required=True)
+    run.add_argument("--strategy", choices=("local-balanced",), default="local-balanced")
+    run.add_argument("--max-hours", type=float, default=8)
+    run.add_argument("--attempt-seconds", type=int, default=120)
+    run.add_argument("--attempts", help="Comma-separated implementation attempt budget for each reviewed local model")
+    run.add_argument("--unattended", action="store_true", help="run without questions after the exact session approval")
+    run.add_argument("--preview-only", action="store_true")
+    run.add_argument("--settings-state", type=Path)
+    run.add_argument("--state", type=Path)
+    sessions = sub.add_parser("session", help="inspect, resume, cancel or read an existing approved session")
+    sessions.add_argument("--state", type=Path)
+    actions = sessions.add_subparsers(dest="session_command", required=True)
+    for action in ("status", "resume", "cancel", "report"):
+        actions.add_parser(action).add_argument("session")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="af", description="AgentForge bootstrap and repository onboarding")
@@ -83,6 +112,7 @@ def main(argv=None):
     repo_init = repo_sub.add_parser("init")
     repo_init.add_argument("--confirm", action="store_true")
     try:
+        configure_sessions(sub)
         if "scheduler" in argv:
             from .scheduler_cli import configure_parser, run_scheduler
 
@@ -90,6 +120,10 @@ def main(argv=None):
         else:
             sub.add_parser("scheduler", help="schedule authorized local tasks (requires core extra)")
         args = parser.parse_args(argv)
+        if args.command in ("package", "run", "session"):
+            from .session_cli import run_sessions
+
+            return run_sessions(args)
         if args.command == "scheduler":
             return run_scheduler(args)
         if args.command == "gui":
@@ -157,5 +191,5 @@ def main(argv=None):
     except ModuleNotFoundError as exc:
         if exc.name not in ("pydantic", "pydantic_core"):
             raise
-        print("ERROR: Scheduler commands require uv sync --locked --extra core", file=sys.stderr)
+        print("ERROR: This command requires uv sync --locked --extra core", file=sys.stderr)
         return 2

@@ -190,6 +190,11 @@ def _authenticate(files, scheduler, authorization, identifier, journal):
             or accepted.decision.source != "machine-verification"
             or accepted.decision.parent_authorization != fingerprint(authorization)):
         raise GateError("Intermediate task lacks session-bound machine verification")
+    event = next(((kind, data) for seq, kind, data in scheduler.runtime.events() if seq == accepted.event_version),
+                 None)
+    if (event is None or event[0] != "accept" or identifier not in event[1].tasks
+            or event[1].tasks[identifier].acceptance != accepted or accepted.evidence != state.gates):
+        raise GateError("The exact acceptance event or gate inventory changed")
     record = next((row for row in scheduler._history(journal, identifier, view.plan.revision)
                    if row.candidate == accepted.candidate and row.request
                    and row.request.attempt_version == accepted.execution.start_version), None)
@@ -314,12 +319,40 @@ def _loop(files, authorization, package, scheduler, budget, emit):
 
 
 def execute_session(files, *, cancel=None, emit=print, resume=False):
-    from .session_results import final_gates, publish_local, report
+    from .session_results import final_gates, publish_local, report, verify_published
 
     cancel = cancel if cancel is not None else Event()
     with files.lock():
         authorization, package, progress = files.reopen()
-        if progress.outcome in ("SUCCESS", "CANCELLED", "BUDGET_EXHAUSTED", "PARTIAL_SUCCESS"):
+        if progress.outcome in ("SUCCESS", "PARTIAL_SUCCESS"):
+            if resume:
+                root = Path(authorization.preview.source)
+                authorization.preview.settings.check_tools()
+                if _entry(files.root / "runtime.sqlite", directory=False, missing=True) is None:
+                    raise GateError("Published runtime is missing")
+                snapshot = source_snapshot(root, package)
+                if snapshot.tree != authorization.preview.source_tree:
+                    raise GateError("Published result no longer identifies the original source")
+                scheduler, _ = _prepare(files, authorization, package, progress, snapshot)
+                view = scheduler.runtime.view()
+                journal = Path(view.repository) / ".git" / "agentforge-scheduler"
+                frontier = None
+                for task in package.order:
+                    if not view.is_accepted(task):
+                        break
+                    frontier = _authenticate(files, scheduler, authorization, task, journal)
+                result = verify_published(files, scheduler, progress)
+                if frontier is None or result.attempted != frontier.candidate.sha:
+                    raise GateError("Published result differs from the verified task frontier")
+                if progress.outcome == "SUCCESS":
+                    if len(progress.final_runs) != len(package.inventory.final) or progress.final_pending:
+                        raise GateError("Successful session has an incomplete cumulative receipt set")
+                    _, audited, _ = final_gates(files, authorization, package, scheduler, progress, frontier,
+                                                Budget(authorization, files, cancel), emit)
+                    if audited != "SUCCESS":
+                        raise GateError("The published cumulative verification no longer passes")
+            return progress
+        if progress.outcome in ("CANCELLED", "BUDGET_EXHAUSTED"):
             return progress
         if progress.outcome != "AUTHORIZED" and not resume:
             return progress
@@ -371,6 +404,10 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
                 outcome = "BUDGET_EXHAUSTED" if budget.expired() else "BLOCKED"
                 reason = redact(str(exc))[:512]
             _, _, progress = files.reopen()
+            if scheduler and outcome in ("BLOCKED", "BUDGET_EXHAUSTED", "CANCELLED"):
+                current = scheduler.dry_run()["current"]
+                if current and current.stage in ("running", "reconcile"):
+                    outcome, reason = "INTERRUPTED", "The current attempt still requires ownership reconciliation"
             progress = progress.model_copy(update={"outcome": outcome, "reason": reason})
             files.save("progress.json", progress)
             text, data = report(files, authorization, package, progress, scheduler)

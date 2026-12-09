@@ -1,0 +1,14 @@
+schema_version = 1
+package_id = "minimal"
+name = "minimal development package"
+version = "1.0"
+repository = "AF05-minimal-source"
+baseline = "da78fc0d4c5ae4c392470cc6a34fb3485c9cc603"
+integration = "local-result-branch"
+
+[files]
+"ACCEPTANCE.md" = "e23f2fcc87e2465db0528c0fb37f63c5d66cfa87a7d7fd4a611ae604842e6be0"
+"ARCHITECTURE.md" = "0d9ab9451bbeba7c2f139577046c3743a2091689667158c8de36ce4e635c31cb"
+"gates.json" = "66e39bcbfb8821ffb0b95c941d28b8d582f7a69858290fb1ffa416970abbe0c4"
+"plan.json" = "283a3b810c66defce1fd33a8a828c8f8b3810cd11fad644f1087117ca6ec7db8"
+"tasks/T01.md" = "f1590b8d11d17f1dbab362989ffbd18be96f0b0e7624d56f55178e884d010d63"

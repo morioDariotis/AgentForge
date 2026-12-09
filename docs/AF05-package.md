@@ -8,7 +8,7 @@ The manifest contains integer `schema_version = 1`, `package_id`, `name`, `versi
 
 `gates.json` has an object `tasks` keyed by task ID and a nonempty array `final`. Each task entry has optional `reads` and nonempty `gates`. A file gate has `id`, `kind: "file"`, `path`, and `text`. The latter represents exact UTF-8 bytes, including any explicit `\n`. Its portable declaration is `{"id":"NAME","type":"file"}`. The runner computes the predicate digest from those bytes. A command gate has `id`, `kind` of `pytest` or `ruff`, and exact `inputs` and `targets`. Its portable declaration uses `type: "command"` and `argv: ["pytest"]` or `["ruff"]`. For pytest, targets must be package-supplied trusted Python tests and `required_tests` must enumerate exact pytest node IDs. Do not supply conftest, package initializers, plugins or import roots. Tests must invoke candidate code through the reviewed subprocess contract. A final gate uses the same inventory shape and applies to the complete checkpoint.
 
-Only visible, portable ASCII paths are supported. The importer rejects links, reparse points, hard-linked files, path collisions, duplicate JSON and TOML keys, unlisted files and oversized packages. Limits are 96 files, 512 KiB total, 64 KiB per member and 2 KiB per required Markdown document. Keep task metadata and documents short enough for the reviewed worker prompt. The source and execution boundary can impose stricter limits during preflight.
+Only visible, portable ASCII package paths are supported. The importer rejects links, reparse points, hard-linked files, path collisions, duplicate JSON and TOML keys, unlisted files and oversized packages. Limits are 96 files, 512 KiB total, 64 KiB per member and 2 KiB per required Markdown document. Use UTF-8 and LF so the required context stays byte-exact. The source import supports 512 non-executable regular Git blobs totaling at most 4 MiB and rejects Git attribute files. A package can write at most 24 distinct files, and session-generated files are capped at 32 KiB each so later coding and verifier projections remain bounded without enlarging the container limits.
 
 ## Authoring for independent review
 
@@ -18,3 +18,5 @@ Only visible, portable ASCII paths are supported. The importer rejects links, re
 4. Compute the manifest hashes from the finished files or use the package preparation command. Validate the package and review all material before approving the session. Any changed byte calls for a new preview and authorization.
 
 The Python models `Manifest` and `GateInventory` expose JSON Schema through Pydantic. The portable plan schema remains the existing AgentForge format.
+
+The complete [minimal file-gate example](../examples/af05/minimal/manifest.toml) and [five-task report pipeline](../examples/af05/report-pipeline/manifest.toml) include their exact manifest hashes. [PowerShell setup and authorization](AF05-operator.md)

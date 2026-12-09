@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "milestones": [
+    {
+      "id": "DEV",
+      "title": "Local development"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T01",
+      "milestone": "DEV",
+      "title": "Domain records",
+      "objective": "Provide Record with name and positive integer count fields",
+      "spec": "tasks/T01.md",
+      "depends_on": [],
+      "scope": [
+        "src/records.py"
+      ],
+      "acceptance": [
+        "Pass the independent contract for this component."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T02",
+      "milestone": "DEV",
+      "title": "Input validation",
+      "objective": "Convert raw name and count to a validated Record",
+      "spec": "tasks/T02.md",
+      "depends_on": [
+        "T01"
+      ],
+      "scope": [
+        "src/validation.py"
+      ],
+      "acceptance": [
+        "Pass the independent contract for this component."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T03",
+      "milestone": "DEV",
+      "title": "Metrics aggregation",
+      "objective": "Aggregate validated record counts by name",
+      "spec": "tasks/T03.md",
+      "depends_on": [
+        "T02"
+      ],
+      "scope": [
+        "src/metrics.py"
+      ],
+      "acceptance": [
+        "Pass the independent contract for this component."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T04",
+      "milestone": "DEV",
+      "title": "Text reporting",
+      "objective": "Render deterministic output sorted by category",
+      "spec": "tasks/T04.md",
+      "depends_on": [
+        "T03"
+      ],
+      "scope": [
+        "src/report.py"
+      ],
+      "acceptance": [
+        "Pass the independent contract for this component."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T05",
+      "milestone": "DEV",
+      "title": "Report API",
+      "objective": "Expose a single endpoint for raw tuples of names and counts",
+      "spec": "tasks/T05.md",
+      "depends_on": [
+        "T04"
+      ],
+      "scope": [
+        "src/api.py"
+      ],
+      "acceptance": [
+        "Pass the independent contract for this component."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        }
+      ]
+    }
+  ]
+}

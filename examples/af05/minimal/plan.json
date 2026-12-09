@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "milestones": [
+    {
+      "id": "DEV",
+      "title": "Local development"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T01",
+      "milestone": "DEV",
+      "title": "Add arithmetic helper",
+      "objective": "Create the exact reviewed addition function",
+      "spec": "tasks/T01.md",
+      "depends_on": [],
+      "scope": [
+        "src/arithmetic.py"
+      ],
+      "acceptance": [
+        "Pass the independent contract for this component."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "file"
+        }
+      ]
+    }
+  ]
+}

@@ -18,11 +18,11 @@ from .gate_spec import GateError, TrustedModel, canonical_bytes, fingerprint
 from .laboratory import ENDPOINT
 from .local_approval import Digest, GitSha, RunId
 from .local_model_identity import LocalIdentity, observe_identity
-from .prompt_builder import _sensitive
+from .prompt_builder import Excerpt, PromptBinding, _sensitive, build_prompt
 from .repository import _directory, _entry, _git, inspect_repository
-from .runtime import Review
+from .runtime import Candidate, DependencyAcceptance, Review
 from .scheduler import _lock
-from .workspace_bundle import MAX_BUNDLE, MAX_FILE, paths_checked
+from .workspace_bundle import MAX_BUNDLE, MAX_FILE, SESSION_WRITE_MAX, paths_checked
 from .workspace_settings import DesktopSettings, VerifierImage
 from .worktree import _safe_paths
 
@@ -60,6 +60,7 @@ class SessionPreview(TrustedModel):
     gate_seconds: Literal[30] = 30
     output_bytes: Literal[16384] = 16384
     context_bytes: Literal[16384] = 16384
+    write_bytes: Literal[32768] = SESSION_WRITE_MAX
     infrastructure: Literal["stop"] = "stop"
     expires: datetime
 
@@ -155,12 +156,42 @@ def _boundaries(package, snapshot):
             sum(known.get(path, 0) for path in reads) * 4 // 3 + 32_768 > MAX_BUNDLE
         ):
             raise GateError(f"Task {identifier} exceeds the bounded coding projection")
+        _check_prompt(package, task, inputs)
         boundaries.append(TaskBoundary(task=identifier, reads=reads, writes=tuple(task.scope)))
-        known.update({name: MAX_FILE for name in task.scope})
+        known.update({name: SESSION_WRITE_MAX for name in task.scope})
         for gate in info.gates:
             if gate.kind == "file":
                 known[gate.path] = len(gate.text.encode("utf-8"))
+        for gate in info.gates:
+            if isinstance(gate, CommandCheck):
+                _verifier_projection(gate, inputs, known)
+    for gate in package.inventory.final:
+        if isinstance(gate, CommandCheck):
+            _verifier_projection(gate, inputs, known)
     return tuple(boundaries)
+
+
+def _check_prompt(package, task, inputs):
+    baseline = package.manifest.baseline
+    candidate = Candidate(sha=baseline, baseline_sha=baseline, plan_revision=package.plan.revision)
+    dependencies = tuple((name, DependencyAcceptance(candidate=candidate, event_version=1)) for name in task.depends_on)
+    binding = PromptBinding(project_id="0" * 32, attempt_version=10_000, candidate=candidate,
+                            dependencies=dependencies, write_scope=tuple(task.scope),
+                            protected=("verification", "af-package", "tests"), remaining_attempts=3)
+    documents = tuple(Excerpt(origin="repository", source=f"af-package/{name}",
+                              text=inputs[f"af-package/{name}"].decode("utf-8"))
+                      for name in ("ARCHITECTURE.md", "ACCEPTANCE.md", task.spec))
+    preview = build_prompt("initial", task, binding, limit=16_384, excerpts=documents)
+    if preview.omitted or preview.truncated:
+        raise GateError(f"Task {task.id} cannot carry all reviewed documents within the prompt limit")
+
+
+def _verifier_projection(gate, fixtures, known):
+    sizes = {path: len(fixtures[path]) if path in fixtures else known.get(path) for path in gate.inputs}
+    if any(size is None or size > MAX_FILE for size in sizes.values()) or (
+        sum(sizes.values()) > MAX_BUNDLE
+    ):
+        raise GateError(f"Gate {gate.id} exceeds the approved verifier input projection")
 
 
 def all_checks(package):
