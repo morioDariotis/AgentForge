@@ -101,3 +101,21 @@ def test_serial_runner_uses_exact_session_approval_and_authenticates_pass(sessio
         "af-package/ARCHITECTURE.md", "af-package/ACCEPTANCE.md", "af-package/tasks/T01.md",
     }
     assert development.source_snapshot(Path(authorization.preview.source), package).tree == authorization.preview.source_tree
+
+
+def test_autonomous_repair_escalation_and_verified_predecessor(session_factory):
+    files, authorization, _, trace, responses = session_factory(tasks=2)
+    responses.extend((b"VALUE = 1\n", b"VALUE = -2\n", b"VALUE = -3\n", b"VALUE = 2\n"))
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "RUNNING", outcome
+    assert [row[0] for row in trace] == ["fast", "fast", "fast", "strong"]
+    assert [row[1]["mode"] for row in trace] == ["initial", "initial", "repair", "escalation"]
+    assert trace[1][3] == {"src/mod1.py": b"VALUE = 1\n"}
+    assert trace[2][3]["src/mod2.py"] == b"VALUE = -2\n"
+    assert trace[3][3]["src/mod2.py"] == b"VALUE = -3\n"
+    assert any("FAIL" in row["text"] for row in trace[3][1]["context"] if row["source"].startswith("gate:"))
+    view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    assert view.is_accepted("T01") and view.is_accepted("T02")
+    assert view.tasks["T02"].execution.dependencies["T01"].candidate == view.tasks["T01"].candidate
+    assert len(list(files.root.glob("a-*.json"))) == 4
+    assert view.tasks["T02"].acceptance.decision.parent_authorization == settings.fingerprint(authorization)

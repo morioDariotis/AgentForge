@@ -34,6 +34,7 @@ from .scheduler import Schedule, Scheduler, _lock
 from .worktree import Worktrees
 
 PROTECTED = ("verification", "af-package", "tests")
+RETRY = {"implementation_failure", "candidate_failure"}
 
 
 class AttemptGrant(TrustedModel):
@@ -212,6 +213,65 @@ def _check_saved_grant(files, authorization, run):
     return grant
 
 
+def _failure(scheduler, record, cancel):
+    if record.stage != "stopped" or record.classification == "uncertain":
+        return "INTERRUPTED", "Process ownership or termination requires reconciliation"
+    if cancel.is_set() or record.classification == "cancelled":
+        return "CANCELLED", "Cancellation requested"
+    diagnostic = scheduler.diagnostics(record.id)
+    description = diagnostic.get("category") if diagnostic.get("provider_diagnostics") == "available" else None
+    category = description or record.classification
+    return "BLOCKED", f"Attempt stopped ({category})"
+
+
+def _attempts(files, authorization, scheduler, task, frontier, active, cancel, emit):
+    root = Path(scheduler.runtime.view().repository)
+    journal = root / ".git" / "agentforge-scheduler"
+    while True:
+        if cancel.is_set():
+            return None, "CANCELLED", "Cancellation requested"
+        if datetime.now(UTC) >= authorization.deadline:
+            return None, "BUDGET_EXHAUSTED", "Session deadline reached"
+        prior = active if active and active.task == task else None
+        if active and active.stage != "stopped":
+            return None, "INTERRUPTED", "An unsettled attempt requires ownership reconciliation"
+        if prior and prior.classification == "verification_passed":
+            return prior, None, None
+        if prior and prior.classification not in RETRY:
+            outcome, reason = _failure(scheduler, prior, cancel)
+            return None, outcome, reason
+        view = scheduler.runtime.view()
+        history = scheduler._history(journal, task, view.plan.revision) if journal.is_dir() else ()
+        selected = scheduler._profile(history, task)
+        if selected is None:
+            return None, "BLOCKED", "Approved implementation attempt budgets exhausted"
+        repair = None
+        start = None
+        if prior:
+            _check_saved_grant(files, authorization, prior)
+            start = prior.candidate.sha
+            repair = authorization.derive("repair", fingerprint(prior))
+            action = "Repairing" if selected.id == prior.request.profile.id else "Escalating"
+            emit(f"{action} from {start} using {selected.model}")
+        scheduler.authorize_task(task, authorization.derive("task", task))
+        window = scheduler.prepare("step", task=task, start=start, repair=repair)
+        if window.stage != "prepared":
+            return None, "BLOCKED", f"Attempt preparation stopped ({window.classification})"
+        if prior and window.request.candidate != prior.candidate:
+            raise GateError("Repair was not prepared from the exact failed candidate")
+        if frontier and (dict(window.request.dependencies)[frontier.task].candidate != frontier.candidate
+                         or (not prior and window.request.candidate != frontier.candidate)):
+            raise GateError("Prepared candidate does not include the verified predecessor")
+        grant = _grant(authorization, window)
+        files.save(f"a-{window.id}.json", grant)
+        failures = sum(row.request is not None and row.request.profile.id == selected.id and row.classification in RETRY
+                       for row in history)
+        emit(f"{window.approval.identity.model} · attempt {failures + 1}/{selected.max_attempts} · {window.id}")
+        active = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
+        if active.classification in RETRY:
+            emit("Verification FAIL · retained failed candidate")
+
+
 def _loop(files, authorization, package, scheduler, cancel, emit):
     journal = Path(scheduler.runtime.view().repository) / ".git" / "agentforge-scheduler"
     frontier = None
@@ -220,31 +280,11 @@ def _loop(files, authorization, package, scheduler, cancel, emit):
         if view.is_accepted(identifier):
             frontier = _authenticate(files, scheduler, authorization, identifier, journal)
             continue
-        if cancel.is_set():
-            return frontier, "CANCELLED", "Cancellation requested"
-        if datetime.now(UTC) >= authorization.deadline:
-            return frontier, "BUDGET_EXHAUSTED", "Session deadline reached"
         active = scheduler.dry_run()["current"]
-        if active and active.stage != "stopped":
-            return frontier, "INTERRUPTED", "An unsettled attempt requires ownership reconciliation"
         emit(f"[{index:02}/{len(package.order):02}] {view.task(identifier).title}")
-        if active and active.task == identifier and active.classification == "verification_passed":
-            record = active
-        else:
-            scheduler.authorize_task(identifier, authorization.derive("task", identifier))
-            window = scheduler.prepare("step", task=identifier)
-            if window.stage != "prepared":
-                return frontier, "BLOCKED", f"Attempt preparation stopped ({window.classification})"
-            if frontier and window.request.candidate != frontier.candidate:
-                raise GateError("Prepared candidate does not include the verified predecessor")
-            grant = _grant(authorization, window)
-            files.save(f"a-{window.id}.json", grant)
-            emit(f"{window.approval.identity.model} · {window.id}")
-            record = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
-        if record.classification != "verification_passed":
-            return frontier, "INTERRUPTED" if record.stage != "stopped" else "BLOCKED", (
-                f"Attempt stopped ({record.classification})"
-            )
+        record, outcome, reason = _attempts(files, authorization, scheduler, identifier, frontier, active, cancel, emit)
+        if record is None:
+            return frontier, outcome, reason
         _check_saved_grant(files, authorization, record)
         ticket = scheduler.review(record.id)
         scheduler.review(record.id, ticket=ticket,
