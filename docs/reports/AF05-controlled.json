@@ -1,0 +1,62 @@
+{
+  "verifier": "Docker Desktop isolated pytest and Ruff",
+  "attempts": [
+    "fast",
+    "fast",
+    "fast",
+    "strong",
+    "fast",
+    "fast",
+    "fast"
+  ],
+  "messages": [
+    "[01/05] Domain records",
+    "fast \u00b7 attempt 1/2 \u00b7 a96e69a2ccc84615afdddc3390e5805e",
+    "Verification PASS \u00b7 289dd831e490cd6ff1c4f5222eb342acb0f9a2e2",
+    "[02/05] Input validation",
+    "fast \u00b7 attempt 1/2 \u00b7 02fbff6765f44d8d8903f56cea9ddbb7",
+    "Verification FAIL \u00b7 retained failed candidate",
+    "Repairing from 79c49e6d41dddd673782980bf3b2f7a0b3719128 using ollama/fast",
+    "fast \u00b7 attempt 2/2 \u00b7 e8416942abbf4419ba8e21f22f1ec813",
+    "Verification FAIL \u00b7 retained failed candidate",
+    "Escalating from f73465a4fbaa7c1bda24c3e50df980168ab1ac57 using ollama/strong",
+    "strong \u00b7 attempt 1/1 \u00b7 948f02be4a094e20bc3782e846dc021b",
+    "Verification PASS \u00b7 f0e51908271f9ff3c075042259effa1989490a14",
+    "[03/05] Metrics aggregation",
+    "fast \u00b7 attempt 1/2 \u00b7 209f72b5e61e46f9a7f3b81fa9ce2139",
+    "Verification PASS \u00b7 9e4d0fb085e3f335273d1edfd13341f73d6d83b9",
+    "[04/05] Text reporting",
+    "fast \u00b7 attempt 1/2 \u00b7 04cbb9e25a8e49c9990997c08bd60ea6",
+    "Verification PASS \u00b7 23c562082adf360d439e97443380b2d85f6af811",
+    "[05/05] Report API",
+    "fast \u00b7 attempt 1/2 \u00b7 b1f3159bd8f141c381cd7622830025f8",
+    "Verification PASS \u00b7 e9c175d34913882732386d80a95b6e023d2e146d",
+    "Final gate integration \u00b7 PASS",
+    "Final gate lint \u00b7 PASS"
+  ],
+  "verified_tree": "2c1177359c61180fcbff8c36a50d39879778a900",
+  "result_commit": "9fdb9d10862ea6e6ff368596625ea2ed7ee17752",
+  "application_paths": [
+    "src/api.py",
+    "src/metrics.py",
+    "src/records.py",
+    "src/report.py",
+    "src/validation.py"
+  ],
+  "final_gates": [
+    {
+      "digest": "3ddefa74ef3242f0edfcf90be7f0e10c82974f09541b561fab745b52733c8e0d",
+      "gate": "integration",
+      "outcome": "PASS",
+      "seconds": 3.1719999999986612
+    },
+    {
+      "digest": "7df25aa4aa850ebb63fe621bb528ebba960dd7e386eaf66eff6283b1ec2ee634",
+      "gate": "lint",
+      "outcome": "PASS",
+      "seconds": 2.82799999999952
+    }
+  ],
+  "source_unchanged": true,
+  "outcome": "SUCCESS"
+}
