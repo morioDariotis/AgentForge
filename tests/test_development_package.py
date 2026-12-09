@@ -58,3 +58,13 @@ def test_directory_package_loads_linear_chain_and_detects_changed_bytes(tmp_path
 def test_package_rejects_unsupported_input(tmp_path, mutate, message):
     with pytest.raises(ValueError, match=message):
         package.load_package(write_package(tmp_path / "invalid", tasks=2, mutate=mutate))
+
+
+def test_review_provenance_preserves_historical_payload():
+    runtime = import_module("agentforge.runtime")
+    previous = {"reviewer": "Operator", "reference": "recorded"}
+    assert runtime.Review.model_validate(previous).model_dump() == previous
+    with pytest.raises(ValueError, match="parent authorization"):
+        runtime.Review(**previous, source="machine-verification")
+    derived = runtime.Review(**previous, source="machine-verification", parent_authorization="a" * 64)
+    assert runtime.Review.model_validate_json(derived.model_dump_json()) == derived

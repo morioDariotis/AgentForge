@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .portable import GateSpec, PlanSnapshot, PortablePlan, Task, Text
 
@@ -38,6 +38,16 @@ class Record(BaseModel):
 class Review(Record):
     reviewer: Text
     reference: Text
+    source: Literal["session-policy", "machine-verification"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    parent_authorization: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_provenance(self):
+        if (self.source is None) != (self.parent_authorization is None):
+            raise ValueError("Derived decisions require exact parent authorization")
+        return self
 
 
 class BlockingReason(Record):

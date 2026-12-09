@@ -1,0 +1,284 @@
+"""AF05 immutable authorization and durable local session records."""
+
+import hmac
+import json
+import os
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from pydantic import Field
+
+from .development_package import CommandCheck, DevelopmentPackage, load_package
+from .docker_backend import DockerBackend
+from .gate_engine import redact
+from .gate_spec import GateError, TrustedModel, canonical_bytes, fingerprint
+from .laboratory import ENDPOINT
+from .local_approval import Digest, GitSha, RunId
+from .local_model_identity import LocalIdentity, observe_identity
+from .prompt_builder import _sensitive
+from .repository import _directory, _entry, _git, inspect_repository
+from .runtime import Review
+from .scheduler import _lock
+from .workspace_bundle import MAX_BUNDLE, MAX_FILE, paths_checked
+from .workspace_settings import DesktopSettings, VerifierImage
+from .worktree import _safe_paths
+
+STATE_LIMIT = 1_048_576
+SOURCE_LIMIT = 4_194_304
+MAX_TREE_FILES = 512
+LOCAL_RELAY = ENDPOINT
+Outcome = Literal["AUTHORIZED", "RUNNING", "SUCCESS", "PARTIAL_SUCCESS", "BLOCKED", "CANCELLED",
+                  "INTERRUPTED", "BUDGET_EXHAUSTED"]
+
+
+class Worker(TrustedModel):
+    identity: LocalIdentity
+    attempts: Annotated[int, Field(ge=1, le=4)]
+
+
+class TaskBoundary(TrustedModel):
+    task: str
+    reads: tuple[str, ...]
+    writes: tuple[str, ...]
+
+
+class SessionPreview(TrustedModel):
+    id: RunId
+    source: str
+    baseline: GitSha
+    source_tree: GitSha
+    package_digest: Digest
+    settings_digest: Digest
+    settings: DesktopSettings
+    workers: Annotated[tuple[Worker, ...], Field(min_length=1, max_length=4)]
+    source_limits: tuple[TaskBoundary, ...]
+    max_seconds: Annotated[int, Field(ge=60, le=86400)]
+    attempt_seconds: Annotated[int, Field(ge=10, le=300)]
+    gate_seconds: Literal[30] = 30
+    output_bytes: Literal[16384] = 16384
+    context_bytes: Literal[16384] = 16384
+    infrastructure: Literal["stop"] = "stop"
+    expires: datetime
+
+
+class SessionAuthorization(TrustedModel):
+    preview: SessionPreview
+    preview_digest: Digest
+    decision: Review
+    started: datetime
+    deadline: datetime
+
+    def derive(self, action, binding, *, machine=False):
+        return Review(reviewer="AgentForge verified gates" if machine else "AgentForge session policy",
+                      reference=f"session/{action}/{binding}", parent_authorization=fingerprint(self),
+                      source="machine-verification" if machine else "session-policy")
+
+
+class SessionProgress(TrustedModel):
+    outcome: Outcome = "AUTHORIZED"
+    reason: str = "Ready"
+    preparation: GitSha | None = None
+    staged_source: GitSha | None = None
+    # These are cursors and report references. RuntimeStore owns task acceptance.
+    final_runs: tuple[tuple[str, str, str], ...] = ()
+    final_pending: str | None = None
+    result: str | None = None
+
+
+@dataclass(frozen=True)
+class SourceSnapshot:
+    tree: str
+    files: dict[str, bytes]
+
+
+def source_snapshot(root: Path, package: DevelopmentPackage) -> SourceSnapshot:
+    root = _directory(root)
+    observed = inspect_repository(root)
+    if (not observed.valid or observed.error or observed.dirty is not False or Path(observed.git_root) != root
+            or observed.head != package.manifest.baseline or root.name != package.manifest.repository):
+        raise GateError("Source repository name, cleanliness or exact baseline does not match the package")
+    head = observed.head
+    tree = _git(root, "--no-replace-objects", "rev-parse", head + "^{tree}").stdout.decode().strip()
+    listing = _git(root, "--no-replace-objects", "ls-tree", "-r", "-l", "-z", head).stdout
+    rows = listing.split(b"\x00")[:-1]
+    files, sizes, total = {}, [], 0
+    for row in rows:
+        metadata, raw_path = row.split(b"\t", 1)
+        name = raw_path.decode("utf-8")
+        mode, kind, oid, size = metadata.split()
+        if (mode, kind) != (b"100644", b"blob") or Path(name).name.casefold() == ".gitattributes":
+            raise GateError("AF05 source supports regular non-executable Git blobs without attribute files")
+        length = int(size)
+        sizes.append((name, oid, length))
+        total += length
+    if len(rows) > MAX_TREE_FILES or total > SOURCE_LIMIT:
+        raise GateError("Source baseline exceeds the AF05 import limit")
+    _safe_paths(tuple(name for name, _, _ in sizes))
+    for name, oid, length in sizes:
+        data = _git(root, "--no-replace-objects", "cat-file", "blob", oid.decode("ascii")).stdout
+        if len(data) != length:
+            raise GateError("Source Git blob changed during inspection")
+        files[name] = data
+    if _git(root, "rev-parse", "HEAD").stdout.decode().strip() != head:
+        raise GateError("Source HEAD changed during inspection")
+    return SourceSnapshot(tree, files)
+
+
+def preparation_inputs(package):
+    return {path if path.startswith("verification/") else f"af-package/{path}": data
+            for path, data in package.files.items() if path.endswith(".md") or path.startswith("verification/")}
+
+
+def _boundaries(package, snapshot):
+    inputs = preparation_inputs(package)
+    if set(inputs) & snapshot.files.keys() or any(
+        item.casefold().split("/")[0] in ("verification", "af-package") for item in snapshot.files
+    ):
+        raise GateError("Preparation inputs would overwrite an existing source path")
+    _safe_paths(tuple(set(snapshot.files) | set(inputs)))
+    known = {name: len(blob) for name, blob in snapshot.files.items()}
+    tasks = {item.id: item for item in package.plan.tasks}
+    boundaries = []
+    for identifier in package.order:
+        task = tasks[identifier]
+        info = package.inventory.tasks[identifier]
+        reads = tuple(sorted(set(info.reads) | set(task.scope)))
+        if (set(info.reads) - known.keys() - set(task.scope)
+                or any(_sensitive(path) or Path(path).name.casefold() in ("opencode.json", "opencode.jsonc", "agents.md")
+                       for path in reads)):
+            raise GateError("Task reads must reference supported source paths or exact writable paths")
+        paths_checked(reads)
+        if any(known.get(path, 0) > MAX_FILE for path in reads) or (
+            sum(known.get(path, 0) for path in reads) * 4 // 3 + 32_768 > MAX_BUNDLE
+        ):
+            raise GateError(f"Task {identifier} exceeds the bounded coding projection")
+        boundaries.append(TaskBoundary(task=identifier, reads=reads, writes=tuple(task.scope)))
+        known.update({name: MAX_FILE for name in task.scope})
+        for gate in info.gates:
+            if gate.kind == "file":
+                known[gate.path] = len(gate.text.encode("utf-8"))
+    return tuple(boundaries)
+
+
+def all_checks(package):
+    return (*package.inventory.final, *(gate for row in package.inventory.tasks.values() for gate in row.gates))
+
+
+def invocation(check: CommandCheck, verifier: VerifierImage, digest):
+    return check.invocation(verifier.id, digest, verifier.python, getattr(verifier, check.kind))
+
+
+def make_preview(source, package, settings, backend, *, max_seconds, attempt_seconds=120, attempts=None,
+                 identify=observe_identity):
+    from .isolated_verifier import DockerVerifier
+
+    settings.validate_paths()
+    settings.check_tools()
+    snapshot = source_snapshot(source, package)
+    boundaries = _boundaries(package, snapshot)
+    if not backend.discover() or not backend.supports_workspace_bundle(settings.coding.id):
+        raise GateError("Approved local coding image or Docker Desktop Linux engine is unavailable")
+    if backend.toolchain(settings.coding.id) != (settings.coding.opencode, settings.coding.binary_digest):
+        raise GateError("Coding image toolchain differs from the reviewed settings")
+    commands = []
+    for check in all_checks(package):
+        if isinstance(check, CommandCheck):
+            if settings.verifier is None:
+                raise GateError("Package command gates require a reviewed offline verifier image")
+            spec = invocation(check, settings.verifier, settings.docker.digest)
+            if not any((old.image, old.tool, old.tool_version) == (spec.image, spec.tool, spec.tool_version)
+                       for old in commands):
+                if not DockerVerifier.tools_available(backend, spec):
+                    raise GateError(f"Approved offline {check.kind} verifier or toolchain is unavailable")
+                commands.append(spec)
+    limits = attempts if attempts is not None else (2, *(1 for _ in settings.chain[1:]))
+    workers = tuple(Worker(identity=identify(LOCAL_RELAY, model), attempts=limit)
+                    for model, limit in zip(settings.chain, limits, strict=True))
+    if any((row.identity.model, row.identity.endpoint) != (model, LOCAL_RELAY)
+           for row, model in zip(workers, settings.chain, strict=True)):
+        raise GateError("Model observation differs from the approved local model name or endpoint")
+    return SessionPreview(id=uuid4().hex, source=str(_directory(source)), baseline=package.manifest.baseline,
+                          source_tree=snapshot.tree, package_digest=package.digest, settings_digest=fingerprint(settings),
+                          settings=settings, workers=workers, source_limits=boundaries,
+                          max_seconds=max_seconds, attempt_seconds=attempt_seconds,
+                          expires=datetime.now(UTC) + timedelta(minutes=15))
+
+
+class SessionFiles:
+    def __init__(self, base: Path, identifier: str):
+        if len(identifier) != 32 or any(char not in "0123456789abcdef" for char in identifier):
+            raise GateError("Invalid session identifier")
+        self.base = _directory(base)
+        self.root = self.base / identifier[:16]
+        self.identifier = identifier
+
+    @property
+    def package(self):
+        return self.root / "package"
+
+    def lock(self):
+        return _lock(_directory(self.root) / "session.lock")
+
+    def _key(self):
+        path = _directory(self.root) / "key"
+        if _entry(path, directory=False).st_size != 32 or path.lstat().st_nlink != 1:
+            raise GateError("Session authentication key is invalid")
+        return path.read_bytes()
+
+    def save(self, name, model):
+        body = canonical_bytes(model)
+        if len(body) > STATE_LIMIT // 2:
+            raise GateError("Session record exceeds its durable size bound")
+        digest = hmac.digest(self._key(), body, "sha256").hex()
+        DockerBackend._store(self.root / name, {"body": body.decode(), "hmac": digest})
+
+    def read(self, name, cls):
+        path = _directory(self.root) / name
+        info = _entry(path, directory=False)
+        if info.st_nlink != 1 or info.st_size > STATE_LIMIT:
+            raise GateError("Session record exceeds its safe read boundary")
+        stored = json.loads(path.read_bytes())
+        body = stored["body"].encode()
+        if not hmac.compare_digest(stored["hmac"], hmac.digest(self._key(), body, "sha256").hex()):
+            raise GateError("Session record authentication failed")
+        return cls.model_validate_json(body)
+
+    def authorize(self, preview, package, digest, decision):
+        now = datetime.now(UTC)
+        if (self.identifier != preview.id or now >= preview.expires or preview.expires > now + timedelta(minutes=15)
+                or preview.package_digest != package.digest or digest != fingerprint(preview)
+                or preview.settings_digest != fingerprint(preview.settings) or decision.source is not None
+                or any(redact(text) != text for text in (decision.reviewer, decision.reference))):
+            raise GateError("Session approval must identify the exact current preview and imported bytes")
+        source = Path(preview.source)
+        if self.base.is_relative_to(source) or source.is_relative_to(self.base):
+            raise GateError("Session storage must be separate from the source repository")
+        snapshot = source_snapshot(source, package)
+        if snapshot.tree != preview.source_tree or _boundaries(package, snapshot) != preview.source_limits:
+            raise GateError("Source identity or approved projection changed")
+        self.root.mkdir(mode=0o700)
+        with (self.root / "key").open("xb") as stream:
+            stream.write(os.urandom(32))
+        for name, data in package.files.items():
+            path = self.package / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(data)
+        authorization = SessionAuthorization(preview=preview, preview_digest=digest, decision=decision, started=now,
+                                             deadline=now + timedelta(seconds=preview.max_seconds))
+        self.save("authorization.json", authorization)
+        self.save("progress.json", SessionProgress())
+        return authorization
+
+    def reopen(self):
+        authorization = self.read("authorization.json", SessionAuthorization)
+        preview = authorization.preview
+        package = load_package(self.package)
+        if (preview.id != self.identifier or authorization.preview_digest != fingerprint(preview)
+                or preview.package_digest != package.digest or preview.settings_digest != fingerprint(preview.settings)
+                or authorization.deadline != authorization.started + timedelta(seconds=preview.max_seconds)):
+            raise GateError("Authorized session identity, package or deadline changed")
+        return authorization, package, self.read("progress.json", SessionProgress)
