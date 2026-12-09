@@ -62,8 +62,10 @@ class ProjectLibrary:
         return self.entries()
 
 
-def draft(project: ProjectRuntime, item: Task | Milestone) -> Proposal:
+def draft(project: ProjectRuntime, item: Task | Milestone, *, expected: int | None = None) -> Proposal:
     view = project.view()
+    if expected is not None and view.version != expected:
+        raise GateError("The project changed while validating the form. Review the current plan.")
     document = json.loads(view.plan.to_json())
     group = "tasks" if isinstance(item, Task) else "milestones"
     document[group] = [row for row in document[group] if row["id"] != item.id]

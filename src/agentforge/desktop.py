@@ -14,7 +14,7 @@ from .gate_spec import GateError, fingerprint
 from .guided_experiment import TASK, ExperimentDecisions, setup_experiment
 from .laboratory import TIMEOUT, TOKENS, Laboratory, desktop_state, model_connection
 from .local_model_identity import observe_identity
-from .portable import Milestone, Task
+from .portable import Milestone
 from .project_workspace import (
     ProjectLibrary,
     configure,
@@ -22,10 +22,12 @@ from .project_workspace import (
     draft,
     gate_declarations,
 )
+from .readiness import next_task, progress, readiness
 from .repository import initialize_repository, inspect_repository
 from .result_integration import integrate_result, preview_integration
 from .runtime import Review
 from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
+from .task_form import TaskFormError, task_from_form
 from .workspace_settings import DesktopSettings, SettingsStore, discover_environment
 
 # Load the core models before Qt installs its import hooks.
@@ -127,6 +129,8 @@ class Desktop(QMainWindow):
         self.guided_settings = None
         self.experiment_dialog = None
         self.form_drafts = {}
+        self.editing_task = None
+        self.preferred_milestone = None
 
         pages = QTabWidget()
         self.pages = pages
@@ -211,8 +215,12 @@ class Desktop(QMainWindow):
         self.task_details = QLabel()
         self.task_details.setWordWrap(True)
         task_layout.addWidget(self.task_details)
+        self.plan_notice = QLabel()
+        self.plan_notice.setWordWrap(True)
+        task_layout.addWidget(self.plan_notice)
         task_layout.addLayout(self._buttons(("Refresh", self.refresh), ("Approve selected task", self.ready),
-                                            ("Draft milestone", self.draft_milestone), ("Draft task", self.draft_task)))
+                                            ("Draft milestone", self.draft_milestone), ("Draft task", self.draft_task),
+                                            ("Edit selected task", self.edit_task)))
 
         profile_layout = self._tab(pages, "Agents", scroll=True)
         profile_layout.addLayout(self._buttons(
@@ -570,7 +578,9 @@ class Desktop(QMainWindow):
         self._invalidate_preview()
         self.snapshot = None
         self.task_milestones = {}
+        self.preferred_milestone = None
         self.tasks.setRowCount(0)
+        self.plan_notice.clear()
         self.provider_report = None
         self.provider_details.clear()
         self.gate_details.clear()
@@ -644,8 +654,17 @@ class Desktop(QMainWindow):
         self._job(lambda _: inspect_repository(root), lambda result: self._show(self.project_status, result))
 
     def _fields(self, title, labels):
+        authoring = title in ("Draft task", "Edit task")
+        view = ProjectRuntime(self._paths()[0]).view() if authoring else None
+        if view:
+            milestones = tuple(item.id for item in view.plan.milestones)
+            labels = tuple((key, label, tuple(dict.fromkeys((default, *milestones)))
+                            if default in milestones else (("", *milestones) if len(milestones) > 1 else milestones))
+                           if key == "milestone"
+                           else (key, label, default) for key, label, default in labels)
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
+        dialog.resize(640, 450)
         form = QFormLayout(dialog)
         widgets = {}
         draft_key = (self._paths(), title)
@@ -659,17 +678,42 @@ class Desktop(QMainWindow):
             else:
                 widget = QLineEdit(previous.get(key, default), dialog)
             widgets[key] = widget
+            widget.setObjectName(key)
+            if title == "Edit task" and key == "id":
+                widget.setReadOnly(True)
             form.addRow(label, widget)
+        error = QLabel()
+        error.setObjectName("fieldErrors")
+        error.setProperty("formError", True)
+        error.setWordWrap(True)
+        form.addRow(error)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
+        def values():
+            return {key: (widget.currentText() if isinstance(widget, QComboBox) else widget.text().strip())
+                    for key, widget in widgets.items()}
+
+        def validate():
+            if view:
+                try:
+                    task_from_form(values(), view, self.editing_task)
+                except TaskFormError as exc:
+                    error.setText(str(exc))
+                    for key, widget in widgets.items():
+                        widget.setProperty("invalid", key in exc.fields)
+                        widget.style().unpolish(widget)
+                        widget.style().polish(widget)
+                    if first := next((widgets[key] for key in exc.fields if key in widgets), None):
+                        first.setFocus()
+                    return
+            dialog.accept()
+
+        buttons.accepted.connect(validate)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
-        values = {key: (widget.currentText() if isinstance(widget, QComboBox) else widget.text().strip())
-                  for key, widget in widgets.items()}
-        self.form_drafts[draft_key] = values
-        return values
+        self.form_drafts[draft_key] = values()
+        return self.form_drafts[draft_key]
 
     def _projects_list(self, rows):
         self.saved_projects.clear()
@@ -789,29 +833,66 @@ class Desktop(QMainWindow):
             return
         values = self._fields("Draft milestone", (("id", "Milestone ID", ""), ("title", "Title", "")))
         if values and self._available(origin):
-            self._draft(lambda: Milestone(**values))
+            self._draft(lambda view=None: Milestone(**values))
 
     def draft_task(self):
+        self._task_form()
+
+    def edit_task(self):
+        if not self._available(self._paths()):
+            return
+        item = self.tasks.item(self.tasks.currentRow(), 0)
+        if item is None:
+            self.plan_notice.setText("Select the task to edit.")
+            return
+        try:
+            task = ProjectRuntime(self._paths()[0]).view().task(item.text())
+        except (ValueError, OSError) as exc:
+            self.plan_notice.setText("Open the current project plan and select a task.")
+            self.events.appendPlainText(redact(str(exc))[:1024])
+            return
+        self._task_form(task)
+
+    def _task_form(self, existing=None):
         origin = self._paths()
         if not self._available(origin):
             return
-        values = self._fields("Draft task", (
+        styles = ("File digest", "Ruff", "Pytest and Ruff")
+        title = "Edit task" if existing else "Draft task"
+        if existing:
+            style = next((name for name in styles if gate_declarations(name) == existing.gates), None)
+            if not style or len(existing.acceptance) != 1:
+                self.plan_notice.setText("This task has custom gates or multiple criteria. Use the reviewed plan editor.")
+                return
+            styles = (style, *(name for name in styles if name != style))
+            if self.form_drafts.get((origin, title), {}).get("id") != existing.id:
+                self.form_drafts.pop((origin, title), None)
+        labels = (
             ("id", "Task ID", ""), ("milestone", "Milestone ID", self.milestones.currentText()),
             ("title", "Title", ""), ("objective", "Objective", ""), ("spec", "Specification reference", "AGENTS.md"),
             ("depends_on", "Prerequisite IDs, comma separated", ""),
             ("scope", "Exact file write scope, comma separated", "note.txt"),
             ("acceptance", "Acceptance criterion", ""),
-            ("style", "Machine gate declarations", ("File digest", "Ruff", "Pytest and Ruff")),
-        ))
+            ("style", "Machine gate declarations", styles),
+        )
+        if existing:
+            defaults = existing.model_dump()
+            defaults.update({key: ", ".join(defaults[key]) for key in ("scope", "depends_on", "acceptance")})
+            labels = tuple((key, label, defaults.get(key, default)) for key, label, default in labels)
+        self.editing_task = existing
+        try:
+            values = self._fields(title, labels)
+        except (ValueError, OSError) as exc:
+            self.plan_notice.setText("Open an initialized project before authoring a task.")
+            self.events.appendPlainText(redact(str(exc))[:1024])
+            return
+        finally:
+            self.editing_task = None
         if values and self._available(origin):
-            def authored():
-                data = dict(values)
-                style = data.pop("style")
-                for key in ("depends_on", "scope"):
-                    data[key] = [item.strip() for item in data[key].split(",") if item.strip()]
-                data["acceptance"] = [data["acceptance"]]
-                return Task(**data, gates=gate_declarations(style))
-
+            def authored(view=None):
+                if view and existing and view.task(existing.id) != existing:
+                    raise GateError("The selected task changed while editing.")
+                return task_from_form(values, view, existing)
             self._draft(authored)
 
     def _draft(self, build):
@@ -822,10 +903,18 @@ class Desktop(QMainWindow):
 
         def preview(_):
             project = ProjectRuntime(root)
-            proposal = draft(project, build())
+            view = project.view()
+            proposal = draft(project, build(view), expected=view.version)
             return proposal, project.preview(proposal)
 
-        self._job(preview, lambda result: self._approve_plan(origin, *result))
+        self._job(preview, lambda result: self._approve_plan(origin, *result),
+                  lambda reason: self._plan_failed(origin, reason))
+
+    def _plan_failed(self, origin, reason):
+        if self._available(origin):
+            message = ("Check prerequisites for a dependency cycle." if "Dependency cycle" in reason else
+                       reason.split("\n", 1)[0][:220])
+            self.plan_notice.setText(f"Plan change could not be saved. {message} Reopen the form to correct the draft.")
 
     def _approve_plan(self, origin, proposal, preview):
         if not self._available(origin):
@@ -846,16 +935,22 @@ class Desktop(QMainWindow):
                 def complete(revision):
                     if not self._available(origin):
                         return
-                    for title in ("Draft milestone", "Draft task"):
+                    for title in ("Draft milestone", "Draft task", "Edit task"):
                         self.form_drafts.pop((origin, title), None)
-                    self.project_status.setPlainText(f"Approved and recorded plan event {revision}. "
-                                                     "Review gate approvals for the new plan.")
+                    message = (f"Plan revision {proposal.plan.revision} approved and recorded (event {revision}). "
+                               "In Projects, configure the task's gates. Then approve the task in Plan and open Execution.")
+                    self.project_status.setPlainText(message)
+                    self.plan_notice.setText(message)
                     self.statusBar().showMessage("Plan recorded. Review gate approvals for this revision.")
-                    if self.configuration.text():
-                        self.refresh()
+                    if changed_ids:
+                        self.preferred_milestone = next(task.milestone for task in proposal.plan.tasks
+                                                        if task.id in changed_ids)
+                    self.refresh()
                 self._job(lambda _: ProjectRuntime(root).apply(
                     proposal, confirmed=True, digest=preview["digest"], decision=decision,
-                ).version, complete)
+                ).version, complete, lambda reason: self._plan_failed(origin, reason))
+        else:
+            self.plan_notice.setText("Plan approval declined. Reopen the form to review the retained draft.")
 
     def configure_project(self):
         origin = self._paths()
@@ -940,15 +1035,18 @@ class Desktop(QMainWindow):
             self._job(initialize, lambda result: self._show(self.project_status, result))
 
     def refresh(self):
-        def collect(service, _):
-            view = service.runtime.view()
+        def summarize(view, snapshot):
             states = {key: state.model_dump(mode="json") for key, state in view.tasks.items()}
             graph = {task.id: (task.milestone, task.depends_on, task.title, task.objective) for task in view.plan.tasks}
-            return service.dry_run(), graph, states
+            return snapshot, graph, states
+
+        def collect(service, _):
+            return summarize(service.runtime.view(), service.dry_run())
 
         def render(result):
             self.snapshot, self.task_milestones, self.task_states = result
-            selected = self.milestones.currentText()
+            selected = self.preferred_milestone or self.milestones.currentText()
+            self.preferred_milestone = None
             self.milestones.clear()
             self.milestones.addItems([item.milestone_id for item in self.snapshot["milestones"]])
             if selected:
@@ -964,7 +1062,18 @@ class Desktop(QMainWindow):
                                                 f"Candidate folder: {current.request.owned.root}\n"
                                                 "The original branch remains at its baseline.")
 
-        self._service_job(collect, render)
+        if self.configuration.text():
+            self._service_job(collect, render)
+        else:
+            origin = self._paths()
+
+            def read_plan(_):
+                view = ProjectRuntime(origin[0]).view()
+                return summarize(view, {"project": view.project_id, "revision": view.plan.revision,
+                                        "baseline": view.baseline_sha, "next": next_task(view),
+                                        "tasks": readiness(view), "milestones": progress(view)})
+
+            self._job(read_plan, lambda result: render(result) if origin == self._paths() else None)
 
     def render_tasks(self):
         if self.snapshot is None:
