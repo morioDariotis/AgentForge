@@ -165,6 +165,8 @@ def persisted_provider_errors(errors):
         code = MODEL_ERROR_NAMES.get(item.get("name"), code)
         if code in ERROR_MESSAGES:
             summary.update(code=code, message=ERROR_MESSAGES[code])
+        elif item.get("message") == "[withheld]":
+            summary["message"] = "[withheld]"
         elif item["capture"] in ("captured", "truncated"):
             summary["message"] = "Provider reported an unclassified error"
         result.append(summary)
