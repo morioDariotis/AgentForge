@@ -144,7 +144,6 @@ class Workspace:
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)
-        self.reads = self.reads | {name}
         return {"bytes": len(value)}
 
     @staticmethod

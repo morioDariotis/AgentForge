@@ -19,6 +19,8 @@ from .gate_spec import GateError, TrustedModel, canonical_bytes, fingerprint
 from .laboratory import ENDPOINT
 from .local_approval import Digest, GitSha, ImageId, RunId
 from .local_model_identity import LocalIdentity, observe_identity
+from .native_limits import request_budget
+from .native_worker import initial_messages, request_bytes
 from .prompt_builder import Excerpt, PromptBinding, _sensitive, build_prompt
 from .repository import _directory, _entry, _git, inspect_repository
 from .runtime import Candidate, DependencyAcceptance, Review
@@ -222,6 +224,7 @@ def _check_prompt(package, task, inputs):
     preview = build_prompt("initial", task, binding, limit=16_384, excerpts=documents)
     if preview.omitted or preview.truncated:
         raise GateError(f"Task {task.id} cannot carry all reviewed documents within the prompt limit")
+    return preview.prompt
 
 
 def _verifier_projection(gate, fixtures, known):
@@ -241,16 +244,24 @@ def invocation(check: CommandCheck, verifier: VerifierImage, digest):
 
 
 def make_preview(source, package, settings, backend, *, max_seconds, attempt_seconds=120, attempts=None,
-                 infrastructure: InfrastructurePolicy = "stop", identify=observe_identity):
+                 infrastructure: InfrastructurePolicy = "stop", executor: Executor = "opencode",
+                 native_image: str | None = None, identify=observe_identity):
     from .isolated_verifier import DockerVerifier
 
     settings.validate_paths()
     settings.check_tools()
     snapshot = source_snapshot(source, package)
     boundaries = _boundaries(package, snapshot)
-    if not backend.discover() or not backend.supports_workspace_bundle(settings.coding.id):
+    if (executor == "native") != (native_image is not None):
+        raise GateError("Select a native image exactly when requesting native execution")
+    image = native_image or settings.coding.id
+    if not backend.discover() or not backend.supports_workspace_bundle(image):
         raise GateError("Approved local coding image or Docker Desktop Linux engine is unavailable")
-    if backend.toolchain(settings.coding.id) != (settings.coding.opencode, settings.coding.binary_digest):
+    native = None
+    if executor == "native":
+        version, digest = backend.native_toolchain(image)
+        native = NativeImage(id=image, version=version, digest=digest)
+    elif backend.toolchain(image) != (settings.coding.opencode, settings.coding.binary_digest):
         raise GateError("Coding image toolchain differs from the reviewed settings")
     commands = []
     for check in all_checks(package):
@@ -269,11 +280,19 @@ def make_preview(source, package, settings, backend, *, max_seconds, attempt_sec
     if any((row.identity.model, row.identity.endpoint) != (model, LOCAL_RELAY)
            for row, model in zip(workers, settings.chain, strict=True)):
         raise GateError("Model observation differs from the approved local model name or endpoint")
+    if native:
+        inputs = preparation_inputs(package)
+        for boundary in boundaries:
+            task = next(item for item in package.plan.tasks if item.id == boundary.task)
+            messages = initial_messages(_check_prompt(package, task, inputs), boundary.reads, boundary.writes)
+            if any(len(request_bytes(worker.identity.model, messages)) > request_budget(worker.identity.context_length)
+                   for worker in workers):
+                raise GateError(f"Task {task.id} cannot carry its reviewed specification within native model context")
     return SessionPreview(id=uuid4().hex, source=str(_directory(source)), baseline=package.manifest.baseline,
                           source_tree=snapshot.tree, package_digest=package.digest, settings_digest=fingerprint(settings),
                           settings=settings, workers=workers, source_limits=boundaries,
                           max_seconds=max_seconds, attempt_seconds=attempt_seconds, infrastructure=infrastructure,
-                          expires=datetime.now(UTC) + timedelta(minutes=15))
+                          expires=datetime.now(UTC) + timedelta(minutes=15), executor=executor, native_image=native)
 
 
 class SessionFiles:

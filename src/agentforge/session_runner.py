@@ -87,7 +87,7 @@ def _schedule(authorization, package, baseline):
         )
         decision = authorization.derive("capabilities", row.task)
         profiles = {name: ProfileEntry(
-            provider="opencode", model="ollama/" + worker.identity.model, max_attempts=worker.attempts,
+            provider=preview.executor, model="ollama/" + worker.identity.model, max_attempts=worker.attempts,
             timeout_seconds=preview.attempt_seconds, output_bytes=preview.output_bytes, context_bytes=preview.context_bytes,
             requested=grants, approvals=tuple(CapabilityApproval(grant=grant, decision_ref=decision.reference)
                                               for grant in grants),
@@ -97,7 +97,7 @@ def _schedule(authorization, package, baseline):
         documents[row.task] = {f"af-package/{path}": hashlib.sha256(package.files[path]).hexdigest()
                                for path in ("ARCHITECTURE.md", "ACCEPTANCE.md", task.spec)}
     return Schedule(profiles=scoped[package.order[0]], task_profiles=scoped, chain="session", gates=gates,
-                    coding_image=preview.settings.coding.id, reviewed_context=documents)
+                    coding_image=preview.coding_image, reviewed_context=documents)
 
 
 def _write_tree(root, contents):
@@ -175,11 +175,14 @@ def _grant(authorization, run):
         raise GateError("The scheduler did not prepare a complete local Docker attempt")
     preview = authorization.preview
     boundary = next(row for row in preview.source_limits if row.task == run.task)
+    expected_version = preview.native_image.version if preview.native_image else preview.settings.coding.opencode
+    expected_digest = preview.native_image.digest if preview.native_image else preview.settings.coding.binary_digest
     if (run.approval.identity not in {row.identity for row in preview.workers}
             or run.request.profile.model != "ollama/" + run.approval.identity.model
-            or run.approval.image != preview.settings.coding.id
-            or run.approval.opencode_version != preview.settings.coding.opencode
-            or run.approval.toolchain_digest != preview.settings.coding.binary_digest
+            or run.request.profile.provider != preview.executor or run.approval.executor != preview.executor
+            or run.approval.image != preview.coding_image
+            or (run.approval.native_version or run.approval.opencode_version) != expected_version
+            or run.approval.toolchain_digest != expected_digest
             or run.request.scope != boundary.writes):
         raise GateError("Prepared model identity, image, toolchain or scope changed")
     return AttemptGrant(session=fingerprint(authorization), run=run.id, request=fingerprint(run.request),
@@ -389,7 +392,8 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             files.save(filename, grant)
         failures = sum(row.request is not None and row.request.profile.id == selected.id and row.classification in RETRY
                        for row in history)
-        emit(f"{window.approval.identity.model} · attempt {failures + 1}/{selected.max_attempts} · {window.id}")
+        label = "native · " if window.approval.executor == "native" else ""
+        emit(f"{label}{window.approval.identity.model} · attempt {failures + 1}/{selected.max_attempts} · {window.id}")
         budget.admit(allowance - 30)
         active = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
         if budget.expired() and active.stage == "stopped":

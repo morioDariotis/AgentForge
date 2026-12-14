@@ -5,7 +5,7 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from .agents import AgentResult
+from .agents import DOCKER_EXECUTORS, AgentResult
 from .docker_backend import RUN_ID
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
@@ -129,7 +129,7 @@ def recover(scheduler, run_id: str, decision: Review, *, upstream_stopped: bool 
                 or state.execution.dependencies != dict(request.dependencies)
                 or not view.matches_dependencies(view.task(attempt.task))):
             raise GateError("Runtime ownership or dependency binding changed")
-        if request.profile.provider == "opencode" and attempt.stage in ("running", "reconcile"):
+        if request.profile.provider in DOCKER_EXECUTORS and attempt.stage in ("running", "reconcile"):
             _coding_cleanup(scheduler, attempt, upstream_stopped)
         approval = scheduler._approval(view, attempt.task)
         service = scheduler._service(request.owned)

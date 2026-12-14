@@ -132,7 +132,11 @@ def preflight(
         if "cloud" not in capabilities or capabilities & CODEX_FORBIDDEN_CAPABILITIES:
             return Preflight(status="missing_capability", detail="Codex requires cloud approval and restricted shell access")
     else:
-        if not cli.version.startswith("opencode v2.") or not {"--standalone", "--format", "--model"}.issubset(cli.flags):
+        if profile.provider == "native" and (not cli.version.startswith("native v1.") or "duplex" not in cli.flags):
+            return Preflight(status="unsupported", detail="Native worker requires the supported duplex toolchain")
+        if profile.provider == "opencode" and (
+            not cli.version.startswith("opencode v2.") or not {"--standalone", "--format", "--model"}.issubset(cli.flags)
+        ):
             return Preflight(status="unsupported", detail="OpenCode lacks the supported standalone JSON interface")
         if ollama is None or ollama.problem or not ollama.version:
             return Preflight(status="unavailable", detail="Approved Ollama loopback inventory is unavailable")
@@ -142,7 +146,7 @@ def preflight(
         if profile.role == "worker" and "tools" not in model.capabilities:
             return Preflight(status="unsupported", detail="The local worker model does not advertise tool use")
         if not local_network_allowed(requested, ollama.endpoint.rstrip("/")):
-            return Preflight(status="missing_capability", detail="OpenCode requires exact loopback-only network approval")
+            return Preflight(status="missing_capability", detail="The local executor requires exact loopback relay approval")
     granted = {(item.grant.capability, item.grant.scope) for item in effective
                if item.effective == "allowed" and item.probe_ref}
     if not effective or requested - granted:

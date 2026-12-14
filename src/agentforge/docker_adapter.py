@@ -10,10 +10,13 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
+from typing import ClassVar
+
+from pydantic import Field, model_validator
 
 from .acceptance import AcceptanceService, GateApproval
 from .agent_profiles import preflight
-from .agents import AgentBlock, AgentRequest, AgentResult, EventSink
+from .agents import AgentBlock, AgentRequest, AgentResult, EventSink, Executor
 from .diagnostics import (
     action,
     attached_events,
@@ -36,6 +39,8 @@ from .gate_spec import (
 from .isolated_verifier import DockerVerifier
 from .local_approval import reserve_approval
 from .local_model_identity import LocalIdentity, observe_identity
+from .native_limits import MAX_CONTEXT_TOKENS, request_budget
+from .native_worker import MODEL_FAILURES, initial_messages, request_bytes
 from .ollama_relay import RelayError
 from .prompt_builder import PromptBinding, _sensitive
 from .providers import CliProbe, LocalModel, OllamaProbe, normalize
@@ -60,12 +65,22 @@ class HandoffApproval(TrustedModel):
     composition_digest: str
     seed_digest: str
     image: str
-    opencode_version: str
+    opencode_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
     toolchain_digest: str
     identity: LocalIdentity
     expires: datetime
     deletions: tuple[str, ...] = ()
     host_policy_digest: str
+    executor: Executor = Field(default="opencode", exclude_if=lambda value: value == "opencode")
+    native_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_executor(self):
+        if self.executor == "native" and (not self.native_version or self.opencode_version is not None):
+            raise ValueError("Native handoff requires an exclusive native toolchain binding")
+        if self.executor == "opencode" and (not self.opencode_version or self.native_version is not None):
+            raise ValueError("OpenCode handoff requires an exclusive OpenCode toolchain binding")
+        return self
 
 
 class ExportRejected(GateError):
@@ -84,6 +99,7 @@ def _host_policy_digest() -> str:
         "container_bridge.py", "ollama_relay.py", "local_model_identity.py", "local_approval.py",
         "worktree.py", "acceptance.py", "agent_profiles.py", "gate_engine.py", "providers.py",
         "gate_spec.py", "isolated_verifier.py", "diagnostics.py",
+        "native_limits.py", "native_worker.py", "native_tools.py",
     ):
         digest.update((directory / name).read_bytes())
     return digest.hexdigest()
@@ -91,6 +107,7 @@ def _host_policy_digest() -> str:
 
 @dataclass(frozen=True)
 class DockerAdapter:
+    executor: ClassVar[Executor] = "opencode"
     backend: DockerBackend
     service: AcceptanceService
     gates: GateApproval
@@ -157,9 +174,9 @@ class DockerAdapter:
         ):
             raise GateError("Prompt manifest does not describe this exact task, snapshot, and scope")
         profile = request.profile
-        if (profile.provider != "opencode" or profile.role != "worker" or profile.model is None
+        if (profile.provider != self.executor or profile.role != "worker" or profile.model is None
                 or not profile.model.startswith("ollama/") or profile.limits.timeout > 300):
-            raise GateError("A bounded local OpenCode worker profile is required")
+            raise GateError("A bounded profile matching the local executor is required")
         grants = {(grant.capability, grant.scope) for grant in profile.requested}
         if grants != {(item.grant.capability, item.grant.scope) for item in profile.approvals}:
             raise GateError("The exact local capability grants require approval")
@@ -208,13 +225,23 @@ class DockerAdapter:
         return view, state, root, files, writes, endpoints[0], observed.composition_digest
 
     @staticmethod
-    def _seed(files, prompt, writes) -> bytes:
-        seed = json.dumps({
-            "files": json.loads(encode(files)), "prompt": prompt.decode("utf-8"), "writes": writes,
-        }, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    def _seed(files, prompt, writes, reads=None) -> bytes:
+        data = {"files": json.loads(encode(files)), "prompt": prompt.decode("utf-8"), "writes": writes}
+        if reads is not None:
+            data["reads"] = reads
+        seed = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii")
         if len(seed) > MAX_BUNDLE:
             raise GateError("Approved prompt and workspace exceed the seed byte bound")
         return seed
+
+    def _approved_seed(self, request, files, prompt, writes):
+        if self.executor == "native":
+            return self._seed(files, prompt, writes, self._native_reads(request))
+        return self._seed(files, prompt, writes)
+
+    @staticmethod
+    def _native_reads(request):
+        return tuple(sorted(item.scope for item in request.profile.requested if item.capability == "repository_read"))
 
     def preview(self, request: AgentRequest, prompt: bytes, image: str, expires: datetime, *,
                 deletions: tuple[str, ...] = ()) -> HandoffApproval:
@@ -231,7 +258,8 @@ class DockerAdapter:
             raise UnsupportedOperation(
                 "An existing file must be removed to pass the gate. Explicit deletion approval is required",
             )
-        if deletions and not self.backend.supports_workspace_deletion(image, request.profile.model):
+        if deletions and (self.executor == "native"
+                          or not self.backend.supports_workspace_deletion(image, request.profile.model)):
             raise UnsupportedOperation("Scoped file deletion has not been verified for this provider")
         if not self.backend.discover() or not self.backend.supports_workspace_bundle(image):
             raise DockerBoundaryError("Provisioned generic Docker image or Linux engine is unavailable")
@@ -239,11 +267,19 @@ class DockerAdapter:
         for gate in self.gates.gates:
             if isinstance(gate, CommandGate) and not verifier.tools_available(verifier.backend, gate.invocation):
                 raise DockerBoundaryError("Pinned offline verifier toolchain is missing or could not be verified")
-        version, toolchain = self.backend.toolchain(image)
+        version, toolchain = (self.backend.native_toolchain(image) if self.executor == "native"
+                              else self.backend.toolchain(image))
         identity = observe_identity(endpoint, request.profile.model.removeprefix("ollama/"))
+        if self.executor == "native":
+            content = initial_messages(prompt, self._native_reads(request), writes)
+            if len(request_bytes(identity.model, content)) > request_budget(identity.context_length):
+                raise UnsupportedOperation("Bound native task and repair context does not fit the approved model")
+            cli = CliProbe(executable="/opt/agentforge/native_worker.py", version=f"native v{version}", flags=("duplex",))
+        else:
+            cli = CliProbe(executable="/usr/local/bin/opencode", version=f"opencode v{version}",
+                           flags=("--standalone", "--format", "--model"))
         eligibility = preflight(
-            request.profile, cli=CliProbe(executable="/usr/local/bin/opencode", version=f"opencode v{version}",
-                                         flags=("--standalone", "--format", "--model")),
+            request.profile, cli=cli,
             ollama=OllamaProbe(executable=None, endpoint=endpoint, version=identity.version, models=(
                 LocalModel(name=identity.model, capabilities=("completion", "tools"),
                            context_length=identity.context_length),
@@ -257,8 +293,11 @@ class DockerAdapter:
         ]).encode()).hexdigest()[:32]
         return HandoffApproval(
             run_id=run_id, request_digest=fingerprint(request), gate_approval_digest=fingerprint(self.gates),
-            composition_digest=composition, seed_digest=hashlib.sha256(self._seed(files, prompt, writes)).hexdigest(),
-            image=image, opencode_version=version, toolchain_digest=toolchain, identity=identity, expires=expires,
+            composition_digest=composition,
+            seed_digest=hashlib.sha256(self._approved_seed(request, files, prompt, writes)).hexdigest(),
+            image=image, opencode_version=version if self.executor == "opencode" else None,
+            native_version=version if self.executor == "native" else None, executor=self.executor,
+            toolchain_digest=toolchain, identity=identity, expires=expires,
             deletions=tuple(sorted(deletions)), host_policy_digest=_host_policy_digest(),
         )
 
@@ -280,13 +319,10 @@ class DockerAdapter:
         if (
             cancel.is_set() or observation.process_state != "COMPLETED" or observation.status != "EXITED"
             or observation.exit_code != 0 or self.approved.composition_digest != composition
-            or self.approved.seed_digest != hashlib.sha256(self._seed(previous, prompt, writes)).hexdigest()
+            or self.approved.seed_digest != hashlib.sha256(self._approved_seed(request, previous, prompt, writes)).hexdigest()
         ):
             raise ExportRejected("Stopped export does not match the approved execution and workspace")
-        rows = [base64.b64decode(line[11:], validate=True)
-                for line in observation.stderr.splitlines() if line.startswith(b"AF03_EVENT ")]
-        result = normalize("opencode", replace(observation, stdout=b"\n".join(rows), stderr=b""),
-                           request.profile.limits.output_bytes, sink)
+        result = self._observe_result(request, observation, sink)
         if result.outcome != "EXITED" or not changes:
             return {"result": (result if result.outcome != "EXITED" else
                                AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed")).model_dump(mode="json")}
@@ -325,6 +361,16 @@ class DockerAdapter:
                 break
         return {"result": result.model_copy(update={"claimed_paths": tuple(changes)}).model_dump(mode="json"),
                 "candidate": checkpoint, "receipts": receipts}
+
+    def _observe_result(self, request, observation, sink):
+        rows = [base64.b64decode(line[11:], validate=True)
+                for line in observation.stderr.splitlines() if line.startswith(b"AF03_EVENT ")]
+        return normalize("opencode", replace(observation, stdout=b"\n".join(rows), stderr=b""),
+                         request.profile.limits.output_bytes, sink)
+
+    def _command(self, approval):
+        return ("/usr/local/bin/python", "/opt/agentforge/generic_workspace.py", approval.identity.model,
+                str(min(approval.identity.context_length, 8192)))
 
     def run(self, request: AgentRequest, prompt: bytes, emit, cancel: Event) -> AgentResult:
         sink = EventSink(request.profile.limits.output_bytes, emit)
@@ -366,11 +412,10 @@ class DockerAdapter:
         sink.send("startup")
         try:
             execution = self.backend.run_workspace(
-                current.run_id, current.image,
-                ("/usr/local/bin/python", "/opt/agentforge/generic_workspace.py", current.identity.model,
-                 str(min(current.identity.context_length, 8192))),
+                current.run_id, current.image, self._command(current),
                 identity=current.identity, timeout=request.profile.limits.timeout,
-                limit=request.profile.limits.output_bytes, cancel=cancel, seed=self._seed(files, prompt, writes),
+                limit=request.profile.limits.output_bytes, cancel=cancel,
+                seed=self._approved_seed(request, files, prompt, writes),
                 persist=lambda result, archive: self._import(request, prompt, result, archive, sink, cancel),
                 **({"progress": lambda received, completed: sink.send(
                     "progress", f"Local inference requests: {completed} completed, {received} received",
@@ -394,6 +439,8 @@ class DockerAdapter:
             if exc.result.status in ("TIMEOUT", "INTERRUPTED"):
                 return AgentResult(outcome="TIMEOUT" if exc.result.status == "TIMEOUT" else "CANCELLED",
                                    process="completed")
+            if self.executor == "native":
+                return self._observe_result(request, exc.result, sink)
             if hasattr(exc.result, "inference"):
                 recoverable = provider_connection_fault(exc.result, errors, bridge_events(exc.result.stderr), provider_exit)
                 return AgentResult(outcome="BLOCKED_EXTERNAL" if not recoverable and not exc.result.inference.get("completed")
@@ -424,3 +471,31 @@ class DockerAdapter:
             return record.get("resources_removed") is True
         except (OSError, ValueError, AttributeError):
             return False
+
+
+class NativeLocalAdapter(DockerAdapter):
+    """Native provider observations with the common Docker and AF02 lifecycle."""
+
+    executor = "native"
+
+    def _command(self, approval):
+        return ("/usr/local/bin/python", "/opt/agentforge/generic_workspace.py", "native", approval.identity.model,
+                str(min(approval.identity.context_length, MAX_CONTEXT_TOKENS)))
+
+    def _observe_result(self, request, observation, sink):
+        terminals = []
+        for line in observation.stderr.splitlines():
+            if line.startswith(b"AF058_NATIVE ") and len(line) <= 512:
+                try:
+                    item = json.loads(line[13:])
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.keys() == {"terminal"} and isinstance(item["terminal"], str):
+                    terminals.append(item["terminal"])
+        reason = terminals[0] if len(terminals) == 1 else None
+        if (observation.status, observation.exit_code, reason) == ("EXITED", 0, "finished"):
+            sink.send("completion")
+            return AgentResult(outcome="EXITED", process="completed", exit_code=0)
+        if observation.status == "EXITED" and observation.exit_code == 20 and reason in MODEL_FAILURES:
+            return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20)
+        return AgentResult(outcome="INFRA_ERROR", process="completed", exit_code=observation.exit_code)

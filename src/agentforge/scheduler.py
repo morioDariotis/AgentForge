@@ -16,9 +16,21 @@ from pydantic import Field
 
 from .acceptance import AcceptanceService, GateApproval, ReviewTicket, _receipt
 from .agent_profiles import AttemptObservation, Profiles, preflight, select_profile
-from .agents import AgentEvent, AgentProfile, AgentRequest, AgentResult, FakeAdapter
+from .agents import (
+    DOCKER_EXECUTORS,
+    AgentEvent,
+    AgentProfile,
+    AgentRequest,
+    AgentResult,
+    FakeAdapter,
+)
 from .diagnostics import action, public_diagnostics, read_record
-from .docker_adapter import DockerAdapter, HandoffApproval, UnsupportedOperation
+from .docker_adapter import (
+    DockerAdapter,
+    HandoffApproval,
+    NativeLocalAdapter,
+    UnsupportedOperation,
+)
 from .docker_backend import RUN_ID, DockerBackend, DockerBoundaryError
 from .gate_engine import EvidenceStore, GateEngine, Receipt, redact
 from .gate_spec import (
@@ -322,7 +334,7 @@ class Scheduler:
             return {**result, "status": "exhausted"}
         if profile.provider == "fake":
             return {**result, "status": preflight(profile).status if self.fixture_adapter else "unsupported"}
-        if (profile.provider != "opencode" or profile.role != "worker" or not profile.model
+        if (profile.provider not in DOCKER_EXECUTORS or profile.role != "worker" or not profile.model
                 or not profile.model.startswith("ollama/")):
             return {**result, "status": "unsupported"}
         requested = {(grant.capability, grant.scope) for grant in profile.requested}
@@ -340,11 +352,12 @@ class Scheduler:
             if invocations and (self.verifying is None or not self.verifying.discover()
                                 or not all(DockerVerifier.tools_available(self.verifying, item) for item in invocations)):
                 return {**result, "status": "unavailable", "reason": "Provision the pinned offline verifier toolchain."}
-            version, toolchain = self.coding.toolchain(self.schedule.coding_image)
+            inspect_toolchain = self.coding.native_toolchain if profile.provider == "native" else self.coding.toolchain
+            version, toolchain = inspect_toolchain(self.schedule.coding_image)
             identity = observe_identity(endpoints[0], profile.model.removeprefix("ollama/"))
         except (DockerBoundaryError, RelayError, OSError, GateError) as exc:
             return {**result, "status": "unavailable", "reason": redact(str(exc))[:512]}
-        return {**result, "status": "preview_required", "opencode": version, "toolchain": toolchain,
+        return {**result, "status": "preview_required", profile.provider: version, "toolchain": toolchain,
                 "model": identity, "verifier_images": sorted({item.image for item in invocations})}
 
     def _service(self, owned: OwnedWorktree) -> AcceptanceService:
@@ -406,13 +419,13 @@ class Scheduler:
             profile = self._profile(history, chosen.id)
             if profile is None:
                 raise GateError("Local attempt budget exhausted; independent human review required")
-            if profile.role != "worker" or profile.provider not in ("fake", "opencode"):
+            if profile.role != "worker" or profile.provider not in (*DOCKER_EXECUTORS, "fake"):
                 raise GateError("Scheduler requires a local worker profile")
             if profile.provider == "fake" and (
                 not self.fixture_adapter or preflight(profile).status != "available"
             ):
                 raise GateError("Fake profiles require a trusted controlled fixture")
-            if profile.provider == "opencode" and (not self.coding or not self.schedule.coding_image):
+            if profile.provider in DOCKER_EXECUTORS and (not self.coding or not self.schedule.coding_image):
                 raise GateError("Local Docker backend or pinned coding image is unavailable")
             dependencies = {item: view.accepted_dependencies()[item] for item in chosen.depends_on}
             commits = sorted({item.candidate.sha for item in dependencies.values()})
@@ -497,8 +510,9 @@ class Scheduler:
             record = self._update(journal, record, request=request, prompt=manifest.prompt.decode())
             self.runtime.start(chosen.id, record.id, expected=view.version)
             handoff = None
-            if profile.provider == "opencode":
-                adapter = DockerAdapter(self.coding, self._service(owned), approval)
+            if profile.provider in DOCKER_EXECUTORS:
+                adapter_type = NativeLocalAdapter if profile.provider == "native" else DockerAdapter
+                adapter = adapter_type(self.coding, self._service(owned), approval)
                 try:
                     handoff = adapter.preview(
                         request, manifest.prompt, self.schedule.coding_image, datetime.now(UTC) + timedelta(minutes=10),
@@ -544,10 +558,11 @@ class Scheduler:
             self.worktrees.observe(request.owned, request.candidate, request.scope, protected=approval.protected,
                                    prerequisites=tuple(dep.candidate.sha for _, dep in request.dependencies))
             service = self._service(request.owned)
-            if request.profile.provider == "opencode":
+            if request.profile.provider in DOCKER_EXECUTORS:
                 if record.approval is None or digest != fingerprint(record.approval):
                     raise GateError("Approval must match the exact Docker preview")
-                adapter = DockerAdapter(self.coding, service, approval, record.approval, digest, report_progress=True)
+                adapter_type = NativeLocalAdapter if request.profile.provider == "native" else DockerAdapter
+                adapter = adapter_type(self.coding, service, approval, record.approval, digest, report_progress=True)
             else:
                 adapter = self.fixture_adapter(request)
                 if not isinstance(adapter, FakeAdapter):

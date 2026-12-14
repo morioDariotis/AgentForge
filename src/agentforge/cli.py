@@ -49,6 +49,8 @@ def configure_sessions(sub):
     run.add_argument("--unattended", action="store_true", help="run without questions after the exact session approval")
     run.add_argument("--preview-only", action="store_true")
     run.add_argument("--settings-state", type=Path)
+    run.add_argument("--executor", choices=("opencode", "native"), default="opencode")
+    run.add_argument("--native-image", help="Exact immutable local native coding image ID")
     run.add_argument("--state", type=Path)
     sessions = sub.add_parser("session", help="inspect, resume, cancel or read an existing approved session")
     sessions.add_argument("--state", type=Path)

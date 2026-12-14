@@ -22,6 +22,7 @@ from .diagnostics import (
 from .gate_engine import LocalExecutor, ProcessResult
 from .local_model_identity import LocalIdentity, observe_identity
 from .local_transport import AttachedResult, describe_failure, supervise
+from .native_limits import VERSION as NATIVE_VERSION
 from .ollama_relay import RelayError
 from .providers import redact
 
@@ -31,6 +32,25 @@ VOLUME_OPTIONS = "size=8388608,uid=65532,gid=65532,mode=0700,noexec,nosuid,nodev
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
+NATIVE_FILES = ("container_bridge.py", "generic_workspace.py", "native_limits.py", "native_tools.py",
+                "native_worker.py", "probe_workspace.py", "workspace_bundle.py")
+NATIVE_PROBE = """
+import hashlib, os, stat, sys
+from pathlib import Path
+root = Path('/opt/agentforge')
+assert os.geteuid() == os.getegid() == 65532
+assert stat.S_IMODE(root.stat().st_mode) == 0o555
+digest = hashlib.sha256()
+digest.update(('.'.join(map(str, sys.version_info[:3])) + '\\n').encode('ascii'))
+for name in sys.argv[1:]:
+    path = root / name
+    entry = path.lstat()
+    assert stat.S_ISREG(entry.st_mode) and stat.S_IMODE(entry.st_mode) == 0o444
+    digest.update(name.encode('ascii') + b'\\0' + hashlib.sha256(path.read_bytes()).digest())
+sys.path.insert(0, str(root))
+from native_limits import VERSION
+print(VERSION, digest.hexdigest())
+"""
 
 
 class DockerBoundaryError(ValueError):
@@ -52,6 +72,7 @@ class DockerBackend:
         self.executable = executable
         self.state = state
         self.executor = executor or LocalExecutor()
+        self._native_images: dict[str, tuple[str, str]] = {}
 
     def _docker(self, argv, *, timeout=10, limit=8192, cancel=None):
         return self.executor.run(
@@ -86,6 +107,24 @@ class DockerBackend:
         label = '{{index .Config.Labels "org.agentforge.workspace.bundle"}}'
         result = self._docker(("image", "inspect", "--format", label, image))
         return result.status == "EXITED" and result.exit_code == 0 and result.stdout.strip() == b"1"
+
+    def native_toolchain(self, image: str) -> tuple[str, str]:
+        if image in self._native_images:
+            return self._native_images[image]
+        if not self.supports_workspace_bundle(image):
+            raise DockerBoundaryError("The approved native workspace image is unavailable")
+        label = '{{index .Config.Labels "org.agentforge.native.version"}}'
+        descriptor = self._docker(("image", "inspect", "--format", label, image))
+        if descriptor.exit_code != 0 or descriptor.stdout.strip() != NATIVE_VERSION.encode("ascii"):
+            raise DockerBoundaryError("Image does not declare the supported native worker")
+        observed = self.run_offline(image, ("/usr/local/bin/python", "-IB", "-c", NATIVE_PROBE, *NATIVE_FILES),
+                                    10, 1024, Event())
+        fields = observed.stdout.decode("ascii", errors="replace").split()
+        if ((observed.status, observed.exit_code, observed.process_state) != ("EXITED", 0, "COMPLETED")
+                or len(fields) != 2 or fields[0] != NATIVE_VERSION or not re.fullmatch(r"[a-f0-9]{64}", fields[1])):
+            raise DockerBoundaryError("Embedded native worker toolchain could not be verified")
+        self._native_images[image] = (fields[0], fields[1])
+        return self._native_images[image]
 
     def supports_workspace_deletion(self, image: str, model: str) -> bool:
         """No scoped unlink tool has been verified for the production runner."""

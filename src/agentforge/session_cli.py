@@ -15,6 +15,9 @@ from .docker_backend import DockerBackend
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
 from .laboratory import desktop_state
+from .local_transport import DIAGNOSTIC_WIRE_BYTES
+from .native_limits import MAX_TURNS, OUTPUT_TOKENS, RESPONSE_BYTES, request_budget
+from .native_tools import TOOL_BYTES
 from .repository import _directory, _entry, inspect_repository
 from .runtime import Review, RuntimeStore
 from .session_runner import execute_session
@@ -63,11 +66,19 @@ def _display(preview, package):
     if preview.infrastructure in ("retry-provider", "retry-provider-and-pipe"):
         print("Provider recovery allows one replacement per task and at most two per session after"
               " a proven settled local connection failure. The exact model and starting snapshot remain bound.")
-    print(f"Coding image {preview.settings.coding.id} · OpenCode {preview.settings.coding.opencode}")
+    if preview.native_image:
+        print(f"Executor native {preview.native_image.version} · {preview.coding_image} · {preview.native_image.digest}")
+        print(f"Native limits · {MAX_TURNS} requests · {OUTPUT_TOKENS} output tokens per request · "
+              f"{RESPONSE_BYTES} response bytes · {TOOL_BYTES} tool response bytes")
+    else:
+        print(f"Executor OpenCode {preview.settings.coding.opencode} · {preview.coding_image}")
+    print(f"Diagnostic limits · {DIAGNOSTIC_WIRE_BYTES} wire bytes · {preview.output_bytes} compact bytes")
     if preview.settings.verifier:
         print(f"Verifier image {preview.settings.verifier.id}")
     for worker in preview.workers:
         print(f"  {worker.identity.model} · {worker.attempts} attempts per task · {worker.identity.digest}")
+        if preview.native_image:
+            print(f"    Native request and conversation limit {request_budget(worker.identity.context_length)} bytes")
     for boundary in preview.source_limits:
         row = package.inventory.tasks[boundary.task]
         print(f"  {boundary.task} · write {', '.join(boundary.writes)}")
@@ -120,7 +131,7 @@ def run_sessions(args):
             backend = DockerBackend(Path(chosen.settings.docker.path), Path(scratch))
             preview = make_preview(source, package, chosen.settings, backend, max_seconds=round(args.max_hours * 3600),
                                    attempt_seconds=args.attempt_seconds, attempts=attempts,
-                                   infrastructure=args.infrastructure)
+                                   infrastructure=args.infrastructure, executor=args.executor, native_image=args.native_image)
         print(f"Package directory {_directory(args.package)}")
         _display(preview, package)
         if args.preview_only:
