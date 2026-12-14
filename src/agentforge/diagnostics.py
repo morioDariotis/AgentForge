@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .gate_engine import redact
 from .gate_spec import GateError
+from .native_diagnostics import native_summary
 from .repository import _directory, _entry
 
 _PRIVATE = re.compile(r"(?i)authorization|cookie|headers?|request.?body|password|credential|bearer|"
@@ -346,4 +347,7 @@ def public_diagnostics(value):
         "bridge_events": [event for item in bridge_history if (event := _bridge_event(item)) is not None],
         "bridge": value.get("bridge") if value.get("bridge") in ("ready", "failed", "unknown") else None,
         "provider_connection_fault": refusal if refusal in ("host-relay-refused", "local-bridge-unavailable") else None,
+        "native": native_summary(value.get("native_events")),
+        **{key: value[key] for key in ("diagnostic_wire_bytes", "diagnostic_omitted")
+           if type(value.get(key)) is int and 0 <= value[key] <= 1_048_576},
     }

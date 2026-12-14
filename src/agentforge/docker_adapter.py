@@ -16,7 +16,7 @@ from pydantic import Field, model_validator
 
 from .acceptance import AcceptanceService, GateApproval
 from .agent_profiles import preflight
-from .agents import AgentBlock, AgentRequest, AgentResult, EventSink, Executor
+from .agents import AgentBlock, AgentRequest, AgentResult, EventSink, Executor, Usage
 from .diagnostics import (
     action,
     attached_events,
@@ -39,6 +39,7 @@ from .gate_spec import (
 from .isolated_verifier import DockerVerifier
 from .local_approval import reserve_approval
 from .local_model_identity import LocalIdentity, observe_identity
+from .native_diagnostics import native_events, native_summary
 from .native_limits import MAX_CONTEXT_TOKENS, request_budget
 from .native_worker import MODEL_FAILURES, initial_messages, request_bytes
 from .ollama_relay import RelayError
@@ -99,7 +100,7 @@ def _host_policy_digest() -> str:
         "container_bridge.py", "ollama_relay.py", "local_model_identity.py", "local_approval.py",
         "worktree.py", "acceptance.py", "agent_profiles.py", "gate_engine.py", "providers.py",
         "gate_spec.py", "isolated_verifier.py", "diagnostics.py",
-        "native_limits.py", "native_worker.py", "native_tools.py",
+        "native_limits.py", "native_worker.py", "native_tools.py", "native_diagnostics.py",
     ):
         digest.update((directory / name).read_bytes())
     return digest.hexdigest()
@@ -483,19 +484,22 @@ class NativeLocalAdapter(DockerAdapter):
                 str(min(approval.identity.context_length, MAX_CONTEXT_TOKENS)))
 
     def _observe_result(self, request, observation, sink):
-        terminals = []
-        for line in observation.stderr.splitlines():
-            if line.startswith(b"AF058_NATIVE ") and len(line) <= 512:
-                try:
-                    item = json.loads(line[13:])
-                except ValueError:
-                    continue
-                if isinstance(item, dict) and item.keys() == {"terminal"} and isinstance(item["terminal"], str):
-                    terminals.append(item["terminal"])
-        reason = terminals[0] if len(terminals) == 1 else None
-        if (observation.status, observation.exit_code, reason) == ("EXITED", 0, "finished"):
+        summary = native_summary(native_events(observation.stderr))
+        reason = summary["terminal"] if summary else None
+        usage = None
+        if summary:
+            if summary["prompt_tokens"] is not None or summary["completion_tokens"] is not None:
+                usage = Usage(input_tokens=summary["prompt_tokens"], output_tokens=summary["completion_tokens"])
+            for entry in summary["events"]:
+                if entry.get("tool"):
+                    result = f" · {entry['error']}" if entry.get("error") else ""
+                    with suppress(Exception):
+                        sink.send("progress", f"Turn {entry['turn']} · {entry['tool']}{result}")
+        if ((observation.status, observation.exit_code, reason) == ("EXITED", 0, "finished")
+                and summary["calls"].get("finish") == 1
+                and getattr(observation, "inference", {}).get("completed") == len(summary["events"]) - 1):
             sink.send("completion")
-            return AgentResult(outcome="EXITED", process="completed", exit_code=0)
+            return AgentResult(outcome="EXITED", process="completed", exit_code=0, usage=usage)
         if observation.status == "EXITED" and observation.exit_code == 20 and reason in MODEL_FAILURES:
-            return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20)
-        return AgentResult(outcome="INFRA_ERROR", process="completed", exit_code=observation.exit_code)
+            return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20, usage=usage)
+        return AgentResult(outcome="INFRA_ERROR", process="completed", exit_code=observation.exit_code, usage=usage)

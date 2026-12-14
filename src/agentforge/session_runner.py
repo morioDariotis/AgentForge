@@ -395,7 +395,11 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
         label = "native · " if window.approval.executor == "native" else ""
         emit(f"{label}{window.approval.identity.model} · attempt {failures + 1}/{selected.max_attempts} · {window.id}")
         budget.admit(allowance - 30)
-        active = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
+        if window.approval.executor == "native":
+            active = scheduler.run(window.id, digest=grant.launch, cancel=cancel,
+                                   emit=lambda event: emit(event.text) if event.kind == "progress" else None)
+        else:
+            active = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
         if budget.expired() and active.stage == "stopped":
             return None, "BUDGET_EXHAUSTED", "Session deadline reached during execution or verification"
         if active.classification in RETRY:

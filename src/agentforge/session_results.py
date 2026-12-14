@@ -216,6 +216,12 @@ def report(files, authorization, package, progress, scheduler=None):
                                   "seconds": data.duration, "diagnostic": data.diagnostic})
                 row["attempts"].append({
                     "id": record.id, "model": record.request.profile.model if record.request else None,
+                    "executor": record.approval.executor if record.approval else None,
+                    "implementation": ((record.approval.native_version or record.approval.opencode_version)
+                                       if record.approval else None),
+                    "model_digest": record.approval.identity.digest if record.approval else None,
+                    "modified_files": len(record.paths) if record.candidate and record.receipts else None,
+                    "verification_seconds": sum(gate["seconds"] for gate in gates) if gates else None,
                     "mode": json.loads(record.prompt)["mode"] if record.prompt else None,
                     "classification": record.classification, "coding_seconds": diagnostics.get("duration_seconds"),
                     "usage": record.result.usage.model_dump() if record.result and record.result.usage else None,
@@ -225,6 +231,7 @@ def report(files, authorization, package, progress, scheduler=None):
                         "frontend_exit", "provider_exit", "transport", "cleanup", "inference", "upstream_state",
                         "upstream_finished", "transport_failures", "pipe_cleanup", "cleanup_failure",
                         "bridge", "bridge_events", "provider_connection_fault",
+                        "native", "diagnostic_wire_bytes", "diagnostic_omitted",
                     ) if key in diagnostics},
                 })
             tasks.append(row)
@@ -242,6 +249,7 @@ def report(files, authorization, package, progress, scheduler=None):
     data = {"session": authorization.preview.id, "authorization": fingerprint(authorization),
             "package": package.manifest.package_id, "package_digest": package.digest,
             "source": authorization.preview.source, "source_baseline": authorization.preview.baseline,
+            "executor": authorization.preview.executor, "coding_image": authorization.preview.coding_image,
             "preparation": progress.preparation, "outcome": progress.outcome, "reason": progress.reason,
             "deadline": authorization.deadline.isoformat(), "max_seconds": authorization.preview.max_seconds,
             "stop_policy": authorization.preview.infrastructure,
@@ -251,6 +259,7 @@ def report(files, authorization, package, progress, scheduler=None):
             "tasks": tasks, "final_gates": final, "results": operations}
     lines = [f"# AgentForge session {data['session']}", "", f"{progress.outcome} · {progress.reason}", "",
              f"Package {data['package']} · {data['package_digest']}", f"Source {data['source']} at {data['source_baseline']}",
+             f"Executor {data['executor']} · {data['coding_image']}",
              f"Preparation {progress.preparation or 'unavailable'}", ""]
     if retry:
         lines += [f"Infrastructure retry allowance 1/1 reserved after attempt {retry.failed_run}.", ""]
@@ -266,6 +275,10 @@ def report(files, authorization, package, progress, scheduler=None):
                          f"coding {attempt['coding_seconds'] if attempt['coding_seconds'] is not None else 'unknown'} s · "
                          f"tokens {'unknown' if not usage else str(usage)}")
             transport = attempt["transport_evidence"]
+            if native := transport.get("native"):
+                lines.append(f"  - Native {attempt['implementation']} · {native['terminal'] or 'termination unknown'} · "
+                             f"tools {native['calls']} · failures {native['failures']} · "
+                             f"model ms {native['model_ms']} · tool ms {native['tool_ms']}")
             for error in attempt["provider_errors"]:
                 description = " · ".join(str(error[field]) for field in ("code", "name", "routing", "http_status", "message")
                                          if field in error)

@@ -22,6 +22,7 @@ from .diagnostics import (
 from .gate_engine import LocalExecutor, ProcessResult
 from .local_model_identity import LocalIdentity, observe_identity
 from .local_transport import AttachedResult, describe_failure, supervise
+from .native_diagnostics import native_events
 from .native_limits import VERSION as NATIVE_VERSION
 from .ollama_relay import RelayError
 from .providers import redact
@@ -430,6 +431,7 @@ class DockerBackend:
             "transport_state": result.process_state, "cleanup": cleanup,
             "diagnostic_wire_bytes": getattr(result, "diagnostic_wire_bytes", None),
             "diagnostic_omitted": getattr(result, "diagnostic_omitted", None),
+            "native_events": native_events(result.stderr),
             "transport_failures": list(getattr(result, "failures", ())),
             "pipe_cleanup": getattr(result, "pipe_cleanup", {}),
             "upstream_state": getattr(result, "upstream_state", None),
