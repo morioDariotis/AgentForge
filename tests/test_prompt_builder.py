@@ -56,6 +56,16 @@ def test_modes_scope_and_sensitive_sources(prompt_input, tmp_path):
     assert len(names) == 4
 
 
+@pytest.mark.parametrize("mode", ["repair", "escalation"])
+def test_protocol_feedback_is_distinct_from_gate_failures(prompt_input, mode):
+    task, binding = prompt_input
+    attempt = builder.AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20,
+                                  protocol_failure="invalid_call_count")
+    prompt = json.loads(builder.build_prompt(mode, task, binding, limit=2048, prior_attempts=(attempt,)).prompt)
+    assert prompt["protocol_feedback"] == {"rule": "invalid_call_count", "correction": "Return exactly one tool call."}
+    assert "gate failures" not in prompt["purpose"]
+
+
 def test_repair_context_requires_current_authenticated_gate_failure(prompt_input, tmp_path):
     task, binding = prompt_input
     (tmp_path / "fixture.txt").write_text("bad", encoding="utf-8")

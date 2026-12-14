@@ -41,7 +41,7 @@ from .local_approval import reserve_approval
 from .local_model_identity import LocalIdentity, observe_identity
 from .native_diagnostics import native_events, native_summary
 from .native_limits import MAX_CONTEXT_TOKENS, request_budget
-from .native_worker import MODEL_FAILURES, initial_messages, request_bytes
+from .native_worker import CORRECTIONS, MODEL_FAILURES, initial_messages, request_bytes
 from .ollama_relay import RelayError
 from .prompt_builder import PromptBinding, _sensitive
 from .providers import CliProbe, LocalModel, OllamaProbe, normalize
@@ -501,5 +501,6 @@ class NativeLocalAdapter(DockerAdapter):
             sink.send("completion")
             return AgentResult(outcome="EXITED", process="completed", exit_code=0, usage=usage)
         if observation.status == "EXITED" and observation.exit_code == 20 and reason in MODEL_FAILURES:
-            return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20, usage=usage)
+            return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20, usage=usage,
+                               protocol_failure=reason if reason in CORRECTIONS else None)
         return AgentResult(outcome="INFRA_ERROR", process="completed", exit_code=observation.exit_code, usage=usage)

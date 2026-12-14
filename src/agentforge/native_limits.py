@@ -1,6 +1,6 @@
 """Native worker limits shared by host preflight and the offline image."""
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 MAX_TURNS = 12
 REQUEST_BYTES = 16_384
 RESPONSE_BYTES = 65_536

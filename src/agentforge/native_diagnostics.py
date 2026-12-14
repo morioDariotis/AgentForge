@@ -4,7 +4,7 @@ import json
 
 from .native_limits import MAX_TURNS
 from .native_tools import SCHEMAS
-from .native_worker import MODEL_FAILURES
+from .native_worker import CORRECTIONS, MODEL_FAILURES
 
 PREFIX = b"AF058_NATIVE "
 TERMINALS = MODEL_FAILURES | {
@@ -26,9 +26,13 @@ def _event(item):
         reason = item["terminal"]
         return item if isinstance(reason, str) and reason in TERMINALS else None
     turn, tool, error = (item.get(key) for key in ("turn", "tool", "error"))
-    if (item.keys() - {"turn", "tool", "error", *NUMBERS} or type(turn) is not int or not 1 <= turn <= MAX_TURNS
+    if (item.keys() - {"turn", "tool", "error", "protocol", *NUMBERS}
+            or type(turn) is not int or not 1 <= turn <= MAX_TURNS
             or tool is not None and (not isinstance(tool, str) or tool not in (*SCHEMAS, "unknown"))
             or error is not None and (not isinstance(error, str) or error not in TOOL_ERRORS)):
+        return None
+    if "protocol" in item and (not isinstance(item["protocol"], str) or item["protocol"] not in CORRECTIONS
+                               or "tool" in item or "error" in item):
         return None
     if any(type(value) is not int or not 0 <= value <= NUMBERS[key]
            for key, value in item.items() if key in NUMBERS):

@@ -108,7 +108,10 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
                 else:
                     name, args = "finish", {}
                 calls.append((task_id, model, name))
-                output = native_fixture.answer(index + 1, name, args, model=model)
+                tool_response = native_fixture.ollama_answer(index + 1, name, args, model=model)
+                if index == 1:
+                    tool_response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = args
+                output = json.dumps(tool_response).encode()
             except (AssertionError, KeyError, ValueError, TypeError) as exc:
                 problems.append(type(exc).__name__)
                 self.send_error(400)

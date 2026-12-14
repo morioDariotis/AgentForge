@@ -11,6 +11,7 @@ from pydantic import Field
 from .agents import AgentResult, CapabilityEvidence
 from .gate_engine import EvidenceStore, Receipt, redact
 from .gate_spec import GateError, TrustedModel, inside, path_matches, relative_path
+from .native_worker import CORRECTIONS
 from .portable import Task
 from .runtime import Candidate, DependencyAcceptance
 
@@ -150,6 +151,12 @@ def build_prompt(
         "binding": _sanitize(binding.model_dump(mode="json")),
         "context": [], "omitted": len(context),
     }
+    if mode in ("repair", "escalation") and prior_attempts:
+        rule = prior_attempts[-1].protocol_failure
+        if rule in CORRECTIONS:
+            if not failures:
+                header["purpose"] = "Correct the previous model protocol failure and implement the approved task."
+            header["protocol_feedback"] = {"rule": rule, "correction": CORRECTIONS[rule]}
     if len(_encode(header)) > limit:
         raise GateError("Mandatory prompt binding exceeds the byte budget")
     for item in context:

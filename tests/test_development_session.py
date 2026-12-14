@@ -24,6 +24,17 @@ verifier = import_module("agentforge.isolated_verifier")
 session_cli = import_module("agentforge.session_cli")
 transport = import_module("agentforge.local_transport")
 
+
+def test_model_protocol_progress_does_not_invent_verification():
+    record = SimpleNamespace(classification="implementation_failure",
+                             result=SimpleNamespace(protocol_failure="invalid_call_count"))
+    assert runner._failure_progress(record) == "Model protocol FAIL · invalid_call_count · no candidate exported"
+    record.result.protocol_failure = "arbitrary text"
+    assert runner._failure_progress(record) == "Implementation FAIL · no independent verification"
+    record.classification = "candidate_failure"
+    assert runner._failure_progress(record) == "Verification FAIL · retained failed candidate"
+
+
 MODULES = {
     "src/records.py": b"from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Record:\n"
                       b"    name: str\n    count: int\n",

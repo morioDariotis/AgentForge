@@ -110,15 +110,18 @@ def run_worker(workspace, responses, *, context=16_384):
 
 
 def test_native_loop_pairs_tool_ids_and_corrects_unknown_and_invalid_calls(workspace):
-    responses = [answer(1, "unknown", {}), answer(2, "read_file", "{"),
+    responses = [answer(1, "unknown", {}), answer(2, "read_file", {"path": "absent"}),
                  answer(3, "read_file", {"path": "readonly.py"}), answer(4, "finish", {}, usage=False)]
     code, events, requests = run_worker(workspace, responses)
     assert code == 0 and events[-1] == {"terminal": "finished"}
-    assert [row["error"] for row in events[:-1]] == ["unknown_tool", "invalid_arguments", None, None]
+    assert events[0]["protocol"] == "unsupported_tool"
+    assert events[0]["prompt_tokens"] == 30
+    assert [row["error"] for row in events[1:-1]] == ["scope", None, None]
     assert "prompt_tokens" not in events[-2]
     final = requests[-1]["messages"]
-    assert [row["tool_call_id"] for row in final if row["role"] == "tool"] == ["tool_1", "tool_2", "tool_3"]
-    for i in range(2, len(final), 2):
+    assert final[2]["content"] == "Tool protocol unsupported_tool. Choose one tool from the supplied catalog."
+    assert [row["tool_call_id"] for row in final if row["role"] == "tool"] == ["tool_2", "tool_3"]
+    for i in range(3, len(final), 2):
         assert final[i]["tool_calls"][0]["id"] == final[i + 1]["tool_call_id"]
     assert "do not propagate reasoning" not in repr(requests)
 
@@ -127,7 +130,7 @@ def test_native_loop_pairs_tool_ids_and_corrects_unknown_and_invalid_calls(works
     ("syntax", "invalid_response", 1), ("model", "invalid_response", 1), ("claim", "missing_finish", 1),
     ("repeat", "repeated_call", 3), ("failures", "repeated_tool_failure", 3), ("budget", "request_limit", 12),
     ("context", "context_limit", 0), ("response", "response_limit", 1), ("incomplete", "relay_protocol", 1),
-    ("multiple", "invalid_tool_call", 1),
+    ("multiple", "unexpected_finish_combination", 2),
 ])
 def test_native_loop_stops_explicitly_without_a_finish(workspace, case, reason, count):
     cases = {
@@ -141,9 +144,68 @@ def test_native_loop_stops_explicitly_without_a_finish(workspace, case, reason, 
     if case == "multiple":
         payload = json.loads(cases[case][0])
         calls = payload["choices"][0]["message"]["tool_calls"]
-        calls.append({**calls[0], "id": "second"})
-        cases[case] = [json.dumps(payload).encode()]
+        calls.append({"id": "second", "type": "function", "function": {"name": "finish", "arguments": "{}"}})
+        cases[case] = [json.dumps(payload).encode()] * 2
     code, events, requests = run_worker(workspace, cases[case], context=1024 if case == "context" else 16_384)
     assert code in (20, 21) and events[-1] == {"terminal": reason}
     assert len(requests) == count
     assert (workspace.root / "output.py").read_bytes() == b"first\nold\nlast\n"
+
+
+def ollama_answer(turn, tool, args, *, model=MODEL):
+    result = json.loads(answer(turn, tool, args, model=model))
+    result.update(object="chat.completion", system_fingerprint="fp_ollama", created=1735689600)
+    choice = result["choices"][0]
+    choice.update(index=0, logprobs=None)
+    choice["message"]["tool_calls"][0]["index"] = 0
+    return result
+
+
+def test_native_normalizes_ollama_metadata_arguments_and_ids(workspace):
+    first = ollama_answer(1, "read_file", {})
+    call = first["choices"][0]["message"]["tool_calls"][0]
+    call.pop("id")
+    call["function"]["arguments"] = {"path": "readonly.py"}
+    second = ollama_answer(2, "write_file", {"path": "output.py", "content": "changed"})
+    second["choices"][0]["message"]["tool_calls"][0]["id"] = "af_native_1"
+    third = ollama_answer(3, "finish", {})
+    code, events, requests = run_worker(workspace, [json.dumps(item).encode() for item in (first, second, third)])
+    assert code == 0 and events[-1] == {"terminal": "finished"}
+    history = requests[-1]["messages"][2:]
+    assert [message["tool_call_id"] for message in history[1::2]] == ["af_native_1", "af_native_2"]
+    assert history[0]["tool_calls"] == [{"id": "af_native_1", "type": "function", "function": {
+        "name": "read_file", "arguments": '{"path":"readonly.py"}'}}]
+    assert (workspace.root / "output.py").read_text() == "changed"
+
+
+@pytest.mark.parametrize(("field", "value", "rule"), [
+    ("arguments", [], "invalid_arguments_type"), ("arguments", "{", "invalid_arguments_json"),
+    ("arguments", "x" * 8193, "arguments_too_large"), ("id", 1, "invalid_call_id"),
+    ("index", 1, "invalid_function_shape"), ("type", "other", "invalid_function_shape"),
+    ("finish_reason", "unrecognized", "invalid_finish_reason"),
+])
+def test_native_refuses_unsupported_shapes_and_repeats_once(workspace, field, value, rule):
+    result = ollama_answer(1, "write_file", {"path": "output.py", "content": "must not write"})
+    choice = result["choices"][0]
+    call = choice["message"]["tool_calls"][0]
+    target = choice if field == "finish_reason" else call["function"] if field == "arguments" else call
+    target[field] = value
+    code, events, requests = run_worker(workspace, [json.dumps(result).encode()] * 2)
+    assert code == 20 and events[-1] == {"terminal": rule}
+    assert [row["completion_tokens"] for row in events[:-1]] == [10, 10]
+    assert len(requests) == 2 and "must not write" not in repr(requests)
+    assert (workspace.root / "output.py").read_bytes() == b"first\nold\nlast\n"
+
+
+def test_compat_probe_reports_structure_without_values():
+    from agentforge.native_compat_probe import inspect
+
+    doc = ollama_answer(1, "write_file", {"path": "output.py", "content": "argument-value"})
+    message = doc["choices"][0]["message"]
+    message["arbitrary-private-field"] = "private-value"
+    report = inspect(json.dumps(doc).encode(), MODEL)
+    assert report["rule"] is None and report["call_count"] == 1
+    assert report["calls"][0]["call"]["fields"]["index"] == "int"
+    assert report["calls"][0]["function"]["fields"]["arguments"] == "str"
+    assert report["message"]["other_fields"] == 1
+    assert not any(value in repr(report) for value in ("argument-value", "arbitrary-private-field", "private-value"))

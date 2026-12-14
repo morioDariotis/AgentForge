@@ -33,6 +33,7 @@ from .gate_spec import (
     fingerprint,
 )
 from .local_approval import Digest, GitSha, RunId
+from .native_worker import CORRECTIONS
 from .repository import _directory, _entry
 from .runtime import RuntimeStore, gate_digest
 from .scheduler import Schedule, Scheduler, _lock
@@ -41,6 +42,17 @@ from .worktree import Worktrees
 
 PROTECTED = ("verification", "af-package", "tests")
 RETRY = {"implementation_failure", "candidate_failure"}
+
+
+def _failure_progress(record):
+    if record.classification == "candidate_failure":
+        return "Verification FAIL · retained failed candidate"
+    if record.classification == "implementation_failure":
+        rule = record.result.protocol_failure if record.result else None
+        if rule in CORRECTIONS:
+            return f"Model protocol FAIL · {rule} · no candidate exported"
+        return "Implementation FAIL · no independent verification"
+    return None
 
 
 class AttemptGrant(TrustedModel):
@@ -402,8 +414,8 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             active = scheduler.run(window.id, digest=grant.launch, cancel=cancel)
         if budget.expired() and active.stage == "stopped":
             return None, "BUDGET_EXHAUSTED", "Session deadline reached during execution or verification"
-        if active.classification in RETRY:
-            emit("Verification FAIL · retained failed candidate")
+        if message := _failure_progress(active):
+            emit(message)
 
 
 def _loop(files, authorization, package, scheduler, budget, emit):

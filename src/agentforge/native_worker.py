@@ -15,7 +15,7 @@ if __package__:
         RESPONSE_BYTES,
         request_budget,
     )
-    from .native_tools import TOOL_BYTES, TOOLS, ToolError, Workspace
+    from .native_tools import SCHEMAS, TOOL_BYTES, TOOLS, ToolError, Workspace
     from .workspace_bundle import _unique
 else:
     from container_bridge import ProtocolError, receive, send
@@ -27,7 +27,7 @@ else:
         RESPONSE_BYTES,
         request_budget,
     )
-    from native_tools import TOOL_BYTES, TOOLS, ToolError, Workspace
+    from native_tools import SCHEMAS, TOOL_BYTES, TOOLS, ToolError, Workspace
     from workspace_bundle import _unique
 
 SYSTEM = (
@@ -35,7 +35,19 @@ SYSTEM = (
     "Read prerequisites as needed. Only approved files are visible and writable. No shell, deletion, "
     "network, tests or Git. Call finish when edits are ready for independent verification."
 )
-MODEL_FAILURES = frozenset(("missing_finish", "repeated_tool_failure", "invalid_tool_call", "repeated_call", "request_limit"))
+CORRECTIONS = {
+    "invalid_call_count": "Return exactly one tool call.",
+    "unexpected_finish_combination": "Call finish alone, after completing all edits in separate turns.",
+    "invalid_call_id": "Use a unique string tool-call identifier.",
+    "invalid_function_shape": "Use a function tool call with a name and arguments.",
+    "invalid_arguments_type": "Provide a JSON object of named arguments.",
+    "invalid_arguments_json": "Provide valid JSON with unique argument keys.",
+    "arguments_too_large": "Send a smaller tool invocation within the argument limit.",
+    "unsupported_tool": "Choose one tool from the supplied catalog.",
+    "invalid_finish_reason": "Return a completed function call in the supported chat format.",
+}
+MODEL_FAILURES = frozenset((*CORRECTIONS, "missing_finish", "repeated_tool_failure", "invalid_tool_call",
+                            "repeated_call", "request_limit"))
 
 
 class WorkerStop(ValueError):
@@ -56,6 +68,8 @@ def strict_json(value):
 def initial_messages(prompt, reads, writes):
     manifest = strict_json(prompt)
     task = {name: manifest[name] for name in ("task", "objective", "acceptance", "purpose", "context")}
+    if "protocol_feedback" in manifest:
+        task["protocol_feedback"] = manifest["protocol_feedback"]
     task.update(read_paths=sorted(reads), write_paths=sorted(writes))
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": packed(task).decode("ascii")}]
 
@@ -94,7 +108,7 @@ def exchange(reader, writer, sequence, request):
             raise WorkerStop("relay_protocol")
 
 
-def completion(raw, model, used):
+def completion(raw, model):
     try:
         doc = strict_json(raw)
         choices = doc["choices"]
@@ -108,28 +122,62 @@ def completion(raw, model, used):
         usage = usage if isinstance(usage, dict) else {}
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise WorkerStop("invalid_response") from exc
-    if choice.get("finish_reason") == "length":
+    metrics = {name: count for name in ("prompt_tokens", "completion_tokens")
+               if type(count := usage.get(name)) is int and 0 <= count <= 1_000_000}
+    return choice, message, metrics
+
+
+def normalize(choice, message, used, turn):
+    finish = choice.get("finish_reason")
+    if finish == "length":
         raise WorkerStop("output_limit")
+    if finish not in (None, "stop", "tool_calls"):
+        raise WorkerStop("invalid_finish_reason")
     calls = message.get("tool_calls")
     if calls is None or calls == []:
         raise WorkerStop("missing_finish")
     if not isinstance(calls, list) or len(calls) != 1:
-        raise WorkerStop("invalid_tool_call")
+        mixed = isinstance(calls, list) and len(calls) > 1 and any(
+            isinstance(call, dict) and isinstance(call.get("function"), dict)
+            and call["function"].get("name") == "finish" for call in calls
+        )
+        raise WorkerStop("unexpected_finish_combination" if mixed else "invalid_call_count")
     call = calls[0]
+    if (not isinstance(call, dict) or call.keys() - {"id", "type", "function", "index"}
+            or call.get("type") != "function"
+            or "index" in call and (type(call["index"]) is not int or call["index"] != 0)):
+        raise WorkerStop("invalid_function_shape")
+    function = call.get("function")
+    if not isinstance(function, dict) or function.keys() != {"name", "arguments"}:
+        raise WorkerStop("invalid_function_shape")
+    tool, arguments = function["name"], function["arguments"]
+    if not isinstance(tool, str) or tool not in SCHEMAS:
+        raise WorkerStop("unsupported_tool")
+    identifier = call.get("id")
+    if identifier is not None and not isinstance(identifier, str):
+        raise WorkerStop("invalid_call_id")
+    if not identifier or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", identifier) or identifier in used:
+        identifier = f"af_native_{turn}"
+        while identifier in used:
+            identifier += "_"
+    if not isinstance(arguments, (str, dict)):
+        raise WorkerStop("invalid_arguments_type")
     try:
-        identifier, function = call["id"], call["function"]
-        tool, arguments = function["name"], function["arguments"]
-        if (call.keys() != {"id", "type", "function"} or call["type"] != "function"
-                or function.keys() != {"name", "arguments"} or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", identifier)
-                or identifier in used or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", tool)
-                or not isinstance(arguments, str) or len(arguments.encode("utf-8")) > ARGUMENT_BYTES):
-            raise ValueError("Invalid invocation shape")
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise WorkerStop("invalid_tool_call") from exc
+        if isinstance(arguments, str) and len(arguments.encode("utf-8")) > ARGUMENT_BYTES:
+            raise WorkerStop("arguments_too_large")
+        args = strict_json(arguments) if isinstance(arguments, str) else arguments
+        encoded = packed(args)
+    except WorkerStop:
+        raise
+    except (ValueError, RecursionError, UnicodeError) as exc:
+        raise WorkerStop("invalid_arguments_json") from exc
+    if not isinstance(args, dict):
+        raise WorkerStop("invalid_arguments_type")
+    if len(encoded) > ARGUMENT_BYTES:
+        raise WorkerStop("arguments_too_large")
     used.add(identifier)
-    metrics = {name: count if type(count) is int and 0 <= count <= 1_000_000 else None
-               for name in ("prompt_tokens", "completion_tokens") if (count := usage.get(name)) is not None}
-    return call, tool, arguments, metrics
+    clean = {"id": identifier, "type": "function", "function": {"name": tool, "arguments": encoded.decode("ascii")}}
+    return clean, tool, args
 
 
 def emit_event(event):
@@ -145,6 +193,7 @@ def run(model, context, prompt, root, reads, writes, *, reader=None, writer=None
     seen = set()
     previous = None
     repeated = failures = 0
+    corrected = False
     reason = "request_limit"
     try:
         for turn in range(1, MAX_TURNS + 1):
@@ -154,12 +203,20 @@ def run(model, context, prompt, root, reads, writes, *, reader=None, writer=None
             start = monotonic()
             raw = exchange(reader, writer, turn, request)
             model_ms = round((monotonic() - start) * 1000)
+            timing = {"turn": turn, "model_ms": model_ms}
             try:
-                call, tool, arguments, usage = completion(raw, model, seen)
-            except WorkerStop:
-                emit({"turn": turn, "model_ms": model_ms})
-                raise
-            signature = (tool, arguments)
+                choice, message, usage = completion(raw, model)
+                timing.update(usage)
+                call, tool, args = normalize(choice, message, seen, turn)
+            except WorkerStop as exc:
+                rule = str(exc)
+                emit({**timing, "protocol": rule} if rule in CORRECTIONS else timing)
+                if corrected or rule not in CORRECTIONS or turn == MAX_TURNS:
+                    raise
+                corrected = True
+                messages.append({"role": "user", "content": f"Tool protocol {rule}. {CORRECTIONS[rule]}"})
+                continue
+            signature = (tool, call["function"]["arguments"])
             repeated = repeated + 1 if signature == previous else 1
             previous = signature
             if repeated >= MAX_FAILURES:
@@ -168,19 +225,13 @@ def run(model, context, prompt, root, reads, writes, *, reader=None, writer=None
             start = monotonic()
             error = None
             try:
-                try:
-                    args = strict_json(arguments)
-                except (ValueError, RecursionError) as exc:
-                    raise ToolError("invalid_arguments") from exc
                 output = workspace.invoke(tool, args)
             except ToolError as exc:
                 error = str(exc)
                 output = {"error": error}
                 failures += 1
             tool_ms = round((monotonic() - start) * 1000)
-            known = any(item["function"]["name"] == tool for item in TOOLS)
-            emit({"turn": turn, "tool": tool if known else "unknown", "error": error,
-                  "model_ms": model_ms, "tool_ms": tool_ms, **usage})
+            emit({**timing, "tool": tool, "error": error, "tool_ms": tool_ms})
             if error == "filesystem_error":
                 raise WorkerStop(error)
             if error is None and tool == "finish":
