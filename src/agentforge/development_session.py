@@ -9,14 +9,15 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from .agents import Executor
 from .development_package import CommandCheck, DevelopmentPackage, load_package
 from .docker_backend import DockerBackend
 from .gate_engine import redact
 from .gate_spec import GateError, TrustedModel, canonical_bytes, fingerprint
 from .laboratory import ENDPOINT
-from .local_approval import Digest, GitSha, RunId
+from .local_approval import Digest, GitSha, ImageId, RunId
 from .local_model_identity import LocalIdentity, observe_identity
 from .prompt_builder import Excerpt, PromptBinding, _sensitive, build_prompt
 from .repository import _directory, _entry, _git, inspect_repository
@@ -46,6 +47,12 @@ class TaskBoundary(TrustedModel):
     writes: tuple[str, ...]
 
 
+class NativeImage(TrustedModel):
+    id: ImageId
+    version: str
+    digest: Digest
+
+
 class SessionPreview(TrustedModel):
     id: RunId
     source: str
@@ -64,6 +71,20 @@ class SessionPreview(TrustedModel):
     write_bytes: Literal[32768] = SESSION_WRITE_MAX
     infrastructure: InfrastructurePolicy = "stop"
     expires: datetime
+    executor: Executor = Field(default="opencode", exclude_if=lambda value: value == "opencode")
+    native_image: NativeImage | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_executor(self):
+        if (self.executor == "native") != (self.native_image is not None):
+            raise ValueError("Native sessions require an exact native image and toolchain")
+        if self.executor == "native" and self.infrastructure not in ("stop", "retry-settled-once"):
+            raise ValueError("OpenCode provider recovery is unavailable for native sessions")
+        return self
+
+    @property
+    def coding_image(self):
+        return self.native_image.id if self.native_image else self.settings.coding.id
 
 
 class SessionAuthorization(TrustedModel):

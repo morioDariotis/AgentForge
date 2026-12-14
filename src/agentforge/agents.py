@@ -20,7 +20,9 @@ Capability = Literal[
     "web_search", "web_fetch", "shell_network", "external_filesystem", "cloud",
     "paid_api", "git_remote_write",
 ]
-Provider = Literal["fake", "opencode", "codex"]
+Executor = Literal["opencode", "native"]
+DOCKER_EXECUTORS = ("opencode", "native")
+Provider = Literal["fake", "opencode", "native", "codex"]
 Role = Literal["worker", "architect"]
 AgentOutcome = Literal[
     "EXITED", "IMPLEMENTATION_FAILURE", "MALFORMED", "TIMEOUT",
