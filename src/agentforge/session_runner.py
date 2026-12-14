@@ -1,6 +1,7 @@
 """Serial AF05 controller over the existing Scheduler and AF02 verifier."""
 
 import hashlib
+import json
 import os
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -13,11 +14,13 @@ from .agents import CapabilityApproval, CapabilityGrant
 from .development_package import FileCheck
 from .development_session import (
     LOCAL_RELAY,
+    InfrastructureRetry,
     invocation,
     preparation_inputs,
     source_snapshot,
 )
-from .docker_backend import DockerBackend
+from .diagnostics import read_record
+from .docker_backend import RUN_ID, DockerBackend
 from .gate_engine import EvidenceStore, redact
 from .gate_spec import (
     CommandGate,
@@ -230,6 +233,65 @@ def _failure(scheduler, record, cancel):
     return "BLOCKED", f"Attempt stopped ({category})"
 
 
+def _infrastructure_retry(files, authorization, scheduler, prior):
+    if (authorization.preview.infrastructure != "retry-settled-once" or prior.classification != "infrastructure"
+            or prior.request is None or prior.approval is None or prior.receipts
+            or prior.candidate != prior.request.candidate or prior.paths):
+        return None
+    saved = files.root / "infra-retry.json"
+    reservation = (files.read(saved.name, InfrastructureRetry)
+                   if _entry(saved, directory=False, missing=True) is not None else None)
+    if reservation is not None and reservation.failed_run != prior.id:
+        return None
+    grant = _check_saved_grant(files, authorization, prior)
+    view = scheduler.runtime.view()
+    state = view.tasks[prior.task]
+    if (view.verification is not None or state.candidate is not None or state.gates or state.attempt is None
+            or state.attempt.id != prior.id or state.execution is None
+            or state.execution.start_version != prior.request.attempt_version
+            or not view.matches_dependencies(view.task(prior.task))):
+        return None
+    owner = prior.approval.run_id
+    control = scheduler.coding.state
+    try:
+        workspace = read_record(control / owner / "workspace.json")
+        writer, probe, exporter = (workspace.get(role) for role in ("writer", "probe", "exporter"))
+        if (workspace.get("run_id") != owner or workspace.get("state") != "WORKSPACE_FAILED"
+                or workspace.get("resources_removed") is not True or workspace.get("workspace_probe") is not True
+                or "evidence" in workspace or any(not isinstance(item, str) or not RUN_ID.fullmatch(item)
+                                                   for item in (writer, probe, exporter))
+                or len({owner, writer, probe, exporter}) != 4
+                or _entry(control / exporter, directory=True, missing=True) is not None):
+            return None
+        lifecycle = read_record(control / writer / "lifecycle.json")
+        checked = read_record(control / probe / "lifecycle.json")
+        execution = read_record(control / writer / "execution.json")
+    except FileNotFoundError:
+        return None
+    if (lifecycle.get("run_id") != writer or lifecycle.get("state") != "REMOVED"
+            or lifecycle.get("image") != prior.approval.image or lifecycle.get("transport_uncertain") is not False
+            or checked.get("run_id") != probe or checked.get("state") != "REMOVED"
+            or checked.get("image") != prior.approval.image or checked.get("transport_uncertain") is not False
+            or execution.get("status") != "ERROR" or execution.get("frontend_exit") != 0
+            or execution.get("retryable_close") is not True or execution.get("upstream_state") != "SETTLED"
+            or execution.get("transport_state") != "COMPLETED" or execution.get("cleanup") != "removed"
+            or execution.get("cleanup_failure") is not None):
+        return None
+    consumed = control / (owner + ".consumed")
+    used = _entry(consumed, directory=False)
+    marker = scheduler.worktrees.directory / (Path(prior.request.owned.root).name + ".docker-writer")
+    if (_entry(marker, directory=False, missing=True) is not None or used.st_nlink != 1 or used.st_size > 128
+            or consumed.read_text(encoding="ascii").strip() != grant.launch):
+        return None
+    material = json.dumps([workspace, lifecycle, checked, execution], sort_keys=True, separators=(",", ":"),
+                          allow_nan=False).encode()
+    approved = InfrastructureRetry(session=grant.session, failed_run=prior.id, launch=grant.launch,
+                                   lifecycle=hashlib.sha256(material).hexdigest())
+    if reservation is not None and reservation != approved:
+        raise GateError("Reserved infrastructure retry no longer matches the original execution evidence")
+    return approved
+
+
 def _attempts(files, authorization, scheduler, task, frontier, active, budget, emit):
     root = Path(scheduler.runtime.view().repository)
     journal = root / ".git" / "agentforge-scheduler"
@@ -244,9 +306,12 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             return None, "INTERRUPTED", "An unsettled attempt requires ownership reconciliation"
         if prior and prior.classification == "verification_passed":
             return prior, None, None
+        infra = None
         if prior and prior.stage == "stopped" and prior.classification not in RETRY:
-            outcome, reason = _failure(scheduler, prior, cancel)
-            return None, outcome, reason
+            infra = _infrastructure_retry(files, authorization, scheduler, prior)
+            if infra is None:
+                outcome, reason = _failure(scheduler, prior, cancel)
+                return None, outcome, reason
         view = scheduler.runtime.view()
         history = scheduler._history(journal, task, view.plan.revision) if journal.is_dir() else ()
         selected = scheduler._profile(history, task)
@@ -254,12 +319,14 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             return None, "BLOCKED", "Approved implementation attempt budgets exhausted"
         repair = None
         start = None
-        if prior and prior.stage == "stopped":
-            _check_saved_grant(files, authorization, prior)
-            start = prior.candidate.sha
-            repair = authorization.derive("repair", fingerprint(prior))
-            action = "Repairing" if selected.id == prior.request.profile.id else "Escalating"
-            emit(f"{action} from {start} using {selected.model}")
+        failed = next((row for row in reversed(history) if row.classification in RETRY), None)
+        if failed and (prior is None or prior.stage != "prepared"):
+            _check_saved_grant(files, authorization, failed)
+            start = failed.candidate.sha
+            repair = authorization.derive("repair", fingerprint(failed))
+            if infra is None:
+                action = "Repairing" if selected.id == failed.request.profile.id else "Escalating"
+                emit(f"{action} from {start} using {selected.model}")
         allowance = authorization.preview.attempt_seconds + len(scheduler.schedule.gates[task].gates) * 30 + 60
         budget.admit(allowance)
         if prior and prior.stage == "prepared":
@@ -270,12 +337,24 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             if window.approval is None or window.approval.expires <= datetime.now(UTC):
                 return None, "INTERRUPTED", "Prepared attempt approval has expired"
         else:
+            if infra is not None:
+                expected_start = start or (frontier.candidate.sha if frontier else view.baseline_sha)
+                if (prior.request.profile != selected or prior.request.candidate.sha != expected_start
+                        or _entry(journal / "paused", directory=False, missing=True) is not None):
+                    raise GateError("Infrastructure retry would change the approved profile or snapshot, or is paused")
+                files.save("infra-retry.json", infra)
+                scheduler.resume(prior.id, expected_start, authorization.derive("infra-retry", fingerprint(infra)))
+                emit(f"Infrastructure retry 1/1 after {prior.id} using {selected.model}")
             scheduler.authorize_task(task, authorization.derive("task", task))
             window = scheduler.prepare("step", task=task, start=start, repair=repair)
         if window.stage != "prepared":
             return None, "BLOCKED", f"Attempt preparation stopped ({window.classification})"
-        if repair and window.request.candidate != prior.candidate:
+        if repair and window.request.candidate != failed.candidate:
             raise GateError("Repair was not prepared from the exact failed candidate")
+        if infra and (window.request.candidate != prior.request.candidate
+                      or window.request.profile != prior.request.profile
+                      or window.request.dependencies != prior.request.dependencies):
+            raise GateError("Infrastructure retry differs from the original profile, dependencies or starting snapshot")
         if frontier and (dict(window.request.dependencies)[frontier.task].candidate != frontier.candidate
                          or (not prior and window.request.candidate != frontier.candidate)):
             raise GateError("Prepared candidate does not include the verified predecessor")

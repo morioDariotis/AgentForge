@@ -1,26 +1,72 @@
 """Single-flight, bounded inference framing over a non-TTY duplex stream."""
 
+import errno
 import os
 import subprocess
 import time
+import traceback
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import BinaryIO
 
 from .container_bridge import CHAT_PATH, ProtocolError, receive, send
-from .gate_engine import ProcessResult
+from .diagnostics import safe_text
+from .gate_engine import ProcessResult, redact
 from .ollama_relay import RelayError, relay_chat
 
 REQUEST_LIMIT = 12
 TRANSFER_LIMIT = 8 * 1024 * 1024
+MAX_ISSUES = 12
+PIPE_NAMES = ("stdin", "stdout", "stderr")
 
 
 @dataclass(frozen=True)
 class AttachedResult(ProcessResult):
     duration_seconds: float = 0.0
     inference: dict = field(default_factory=dict)
+    failures: tuple[dict, ...] = ()
+    pipe_cleanup: dict[str, str] = field(default_factory=dict)
+    upstream_state: str = "UNKNOWN"
+    upstream_finished: int = 0
+
+    @property
+    def retryable_close(self) -> bool:
+        """Only a documented pipe error after otherwise clean completion qualifies."""
+        return (self.status == "ERROR" and self.exit_code == 0 and self.process_state == "COMPLETED"
+                and self.upstream_state == "SETTLED" and self.inference.get("completed", 0) > 0
+                and all(self.pipe_cleanup.get(name) in ("closed", "closed_with_error") for name in PIPE_NAMES)
+                and bool(self.failures) and all(
+                    issue["operation"] in {f"{name}.close" for name in PIPE_NAMES}
+                    and (issue["errno"] in (errno.EINVAL, errno.EBADF, errno.EPIPE)
+                         or issue["winerror"] in (6, 109, 232, 233)) for issue in self.failures
+                ))
+
+
+def describe_failure(operation: str, exc: Exception) -> dict:
+    cause = exc
+    for _ in range(5):
+        if not isinstance(cause.__cause__, Exception):
+            break
+        cause = cause.__cause__
+    number = getattr(cause, "errno", None)
+    winerror = getattr(cause, "winerror", None)
+    number = number if type(number) is int and 0 <= number <= 65_535 else None
+    winerror = winerror if type(winerror) is int and 0 <= winerror <= 65_535 else None
+    message = str(exc) if isinstance(exc, (ProtocolError, RelayError)) else (
+        os.strerror(number) if number is not None else "Operation raised an exception"
+    )
+    frames = deque(traceback.walk_tb(cause.__traceback__), maxlen=5)
+    message = redact(message) if len(message) <= 1024 and message.isprintable() else "Operation failed"
+    return {"operation": operation, "exception": safe_text(type(cause).__name__, 64), "errno": number,
+            "winerror": winerror, "message": message[:256],
+            "traceback": [f"{Path(frame.f_code.co_filename).name}:{line} {frame.f_code.co_name}"[:112]
+                          for frame, line in frames if Path(frame.f_code.co_filename).name in (
+                              "local_transport.py", "container_bridge.py", "ollama_relay.py",
+                              "subprocess.py", "threading.py", "client.py", "socket.py",
+                          )]}
 
 
 def supervise(
@@ -29,10 +75,10 @@ def supervise(
     require_inference: bool = False,
     seed: bytes | None = None,
     progress: Callable[[int, int], None] | None = None,
-) -> ProcessResult:
+) -> AttachedResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
-        return ProcessResult("INTERRUPTED", process_state="NOT_STARTED")
+        return AttachedResult("INTERRUPTED", process_state="NOT_STARTED", upstream_state="SETTLED")
     started = time.monotonic()
     deadline = started + timeout
     try:
@@ -40,57 +86,93 @@ def supervise(
             argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={key: os.environ[key] for key in ("SystemRoot",) if key in os.environ},
         )
-    except OSError:
+    except (OSError, ValueError, RuntimeError) as exc:
         return AttachedResult("ERROR", detail="Transport frontend could not start", process_state="NOT_STARTED",
-                              duration_seconds=time.monotonic() - started)
+                              duration_seconds=round(time.monotonic() - started, 3), upstream_state="SETTLED",
+                              failures=(describe_failure("frontend.start", exc),))
 
     stop = Event()
     protocol_failed = Event()
     overflow = Event()
     diagnostics = bytearray()
     journal = {"received": 0, "authorized": 0, "forwarded": 0, "completed": 0, "http_status": []}
-    failures = []
+    upstream_finished = 0
+    failures: list[dict] = []
+    lock = Lock()
+
+    def fail(operation: str, exc: Exception, *, fatal: bool = True) -> None:
+        issue = describe_failure(operation, exc)
+        with lock:
+            if len(failures) < MAX_ISSUES:
+                failures.append(issue)
+        if fatal:
+            protocol_failed.set()
 
     def observe(kind: str, value: int) -> None:
-        if kind == "http_status":
-            journal[kind].append(value)
-        else:
-            journal[kind] += value
+        nonlocal upstream_finished
+        with lock:
+            if kind == "http_status":
+                journal[kind].append(value)
+            elif kind == "upstream_finished":
+                upstream_finished += value
+            else:
+                journal[kind] += value
 
     def exchange() -> None:
+        operation = "stdin.seed_write"
+        cleanup_errors = []
+
+        def phase(name: str) -> None:
+            nonlocal operation
+            operation = name
+
         try:
             if seed is not None:
-                child.stdin.write(seed + b"\n")
+                if child.stdin.write(seed + b"\n") != len(seed) + 1:
+                    raise ProtocolError("Short workspace seed write")
+                phase("stdin.seed_flush")
                 child.stdin.flush()
             count, _ = dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop,
-                                revalidate=revalidate, observe=observe)
+                                revalidate=revalidate, observe=observe, phase=phase,
+                                cleanup_failure=lambda name, exc: cleanup_errors.append((name, exc)))
             if require_inference and not count:
-                failures.append("No inference requests received")
-        except ProtocolError as exc:
-            failures.append(str(exc))
-            protocol_failed.set()
-        except (OSError, ValueError) as exc:
-            failures.append(f"Attached stream failed ({type(exc).__name__})")
-            protocol_failed.set()
+                raise ProtocolError("No inference requests received")
+        except Exception as exc:  # noqa: BLE001 - a dead protocol worker must never look successful.
+            fail(operation, exc)
+        finally:
+            for name, exc in cleanup_errors:
+                fail(name, exc)
 
     def drain() -> None:
         try:
             while chunk := child.stderr.read1(8192):
-                diagnostics.extend(chunk[:max(0, limit - len(diagnostics))])
-                if len(diagnostics) >= limit:
-                    overflow.set()
-                    return
-        except OSError as exc:
-            failures.append(f"Diagnostic stream failed ({type(exc).__name__})")
-            protocol_failed.set()
+                with lock:
+                    diagnostics.extend(chunk[:max(0, limit - len(diagnostics))])
+                    if len(diagnostics) >= limit:
+                        overflow.set()
+                        return
+        except Exception as exc:  # noqa: BLE001 - a dead diagnostic worker must never look successful.
+            fail("stderr.read", exc)
 
-    workers = [Thread(target=target, daemon=True) for target in (exchange, drain)]
-    for worker in workers:
-        worker.start()
     status = "ERROR"
     detail = "Attached protocol failed"
     published = (0, 0)
+    workers = []
+    pipes = {name: "unconfirmed" for name in PIPE_NAMES}
+    terminated = None
     try:
+        if any(getattr(child, name) is None for name in PIPE_NAMES):
+            fail("pipes.initialize", RuntimeError())
+        for name, target in (("exchange", exchange), ("stderr", drain)):
+            if protocol_failed.is_set():
+                break
+            try:
+                worker = Thread(target=target, daemon=True)
+                workers.append((name, worker))
+                worker.start()
+            except (OSError, RuntimeError) as exc:
+                fail(f"worker.{name}.start", exc)
+                break
         while True:
             if cancel.is_set():
                 status, detail = "INTERRUPTED", "Attached protocol cancelled"
@@ -103,41 +185,88 @@ def supervise(
                 break
             if protocol_failed.is_set():
                 break
-            current = journal["received"], journal["completed"]
+            with lock:
+                current = journal["received"], journal["completed"]
             if progress is not None and current != published:
                 # The relay threads never call frontend code or wait for UI rendering.
-                progress(*current)
+                try:
+                    progress(*current)
+                except Exception as exc:  # noqa: BLE001 - caller failures must be recorded before cleanup.
+                    fail("progress.callback", exc)
+                    break
                 published = current
-            if child.poll() is not None and not any(worker.is_alive() for worker in workers):
-                if child.returncode:
-                    status, detail = "EXITED", f"Attached frontend exited with status {child.returncode}"
-                elif not failures:
-                    status, detail = "EXITED", ""
+            try:
+                terminated = child.poll()
+            except OSError as exc:
+                fail("frontend.poll", exc)
+                break
+            if terminated is not None and not any(worker.is_alive() for _, worker in workers):
+                if not protocol_failed.is_set():
+                    status, detail = "EXITED", "" if not terminated else f"Attached frontend exited with status {terminated}"
                 break
             cancel.wait(0.02)
     finally:
         stop.set()
-        try:
-            if child.poll() is None:
+        if terminated is None:
+            try:
+                terminated = child.poll()
+            except OSError as exc:
+                fail("frontend.poll_cleanup", exc, fatal=False)
+        if terminated is None:
+            try:
                 child.kill()
-            child.wait(timeout=2)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        for worker in workers:
-            worker.join(timeout=1)
-        settled = child.poll() is not None and not any(worker.is_alive() for worker in workers)
-        if settled:
-            for stream in (child.stdin, child.stdout, child.stderr):
-                stream.close()
-    if failures and status in ("ERROR", "EXITED"):
-        detail = "; ".join(failures)
-        if child.poll():
-            detail += f"; frontend exit {child.poll()}"
+            except OSError as exc:
+                fail("frontend.kill", exc, fatal=False)
+            try:
+                terminated = child.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                fail("frontend.wait", exc, fatal=False)
+                try:
+                    terminated = child.poll()
+                except OSError as poll_error:
+                    fail("frontend.poll_after_wait", poll_error, fatal=False)
+        for name, worker in workers:
+            if worker.ident is not None:
+                try:
+                    worker.join(timeout=1)
+                except (OSError, RuntimeError) as exc:
+                    fail(f"worker.{name}.join", exc, fatal=False)
+        workers_stopped = not any(worker.is_alive() for _, worker in workers)
+        if terminated is not None and workers_stopped:
+            for name in PIPE_NAMES:
+                stream = getattr(child, name)
+                if stream is None:
+                    pipes[name] = "missing"
+                    continue
+                try:
+                    stream.close()
+                    pipes[name] = "closed"
+                except (OSError, ValueError, RuntimeError) as exc:
+                    pipes[name] = "error"
+                    fail(f"{name}.close", exc, fatal=False)
+                    try:
+                        if stream.closed is True:
+                            pipes[name] = "closed_with_error"
+                    except (OSError, ValueError, RuntimeError) as state_error:
+                        fail(f"{name}.closed", state_error, fatal=False)
+    with lock:
+        inference = {**journal, "http_status": journal["http_status"].copy()}
+        upstream_state = "SETTLED" if workers_stopped and upstream_finished == journal["forwarded"] else "UNCERTAIN"
+        captured = tuple(failures)
+        captured_stderr = bytes(diagnostics)
+        finished_count = upstream_finished
+    if captured and status in ("ERROR", "EXITED"):
+        status = "ERROR"
+        primary = captured[0]
+        detail = f"{primary['message']} ({primary['operation']}; {primary['exception']})"
+        if terminated:
+            detail += f"; frontend exit {terminated}"
     return AttachedResult(
-        status, child.poll(), stderr=bytes(diagnostics), detail=detail,
-        process_state="COMPLETED" if settled else "UNCERTAIN",
+        status, terminated, stderr=captured_stderr, detail=detail,
+        process_state="COMPLETED" if terminated is not None and upstream_state == "SETTLED" else "UNCERTAIN",
         duration_seconds=round(time.monotonic() - started, 3),
-        inference={**journal, "http_status": journal["http_status"].copy()},
+        inference=inference, failures=captured, pipe_cleanup=pipes, upstream_state=upstream_state,
+        upstream_finished=finished_count,
     )
 
 
@@ -145,10 +274,13 @@ def dispatch(
     reader: BinaryIO, writer: BinaryIO, endpoint: str, model: str, *, deadline: float, cancel: Event,
     revalidate: Callable[[], None] | None = None,
     observe: Callable[[str, int], None] | None = None,
+    phase: Callable[[str], None] = lambda _: None,
+    cleanup_failure: Callable[[str, Exception], None] | None = None,
 ) -> tuple[int, int]:
     """Dispatch one attempt. The caller must supervise the pipes and close them on timeout."""
     identifier = total = 0
     while not cancel.is_set() and time.monotonic() < deadline:
+        phase("stdout.read_frame")
         frame = receive(reader)
         if frame is None:
             return identifier, total
@@ -167,24 +299,36 @@ def dispatch(
 
         def write(data: bytes, request_id: int = sequence) -> None:
             reserve(len(data))
+            phase("stdin.write_response")
             send(writer, b"D", request_id, data)
+            phase("upstream.exchange")
+
+        def start(kind: str, request_id: int = sequence) -> None:
+            phase("stdin.write_header")
+            send(writer, b"H", request_id, kind.encode("ascii"))
+            phase("upstream.exchange")
 
         try:
             reserve(len(body))
+            phase("upstream.revalidate")
             if revalidate is not None:
                 revalidate()
+            phase("upstream.exchange")
             relay_chat(
                 endpoint, model, "POST", CHAT_PATH, body, timeout=min(300, deadline - time.monotonic()),
-                cancel=cancel, observe=observe, start=lambda kind, request_id=sequence: send(writer, b"H", request_id,
-                                                                           kind.encode("ascii")), write=write,
+                cancel=cancel, observe=observe, start=start, write=write, cleanup_failure=cleanup_failure,
             )
         except RelayError as exc:
             try:
                 send(writer, b"E", sequence, b"Inference denied or upstream failed")
-            except OSError:
-                pass
+            except (OSError, ValueError) as failure:
+                if cleanup_failure is not None:
+                    cleanup_failure("stdin.write_error", failure)
             raise ProtocolError(f"Inference was not completed: {exc}") from exc
         else:
+            if observe:
+                observe("upstream_finished", 1)
+            phase("stdin.write_completion")
             send(writer, b"Z", sequence)
             if observe:
                 observe("completed", 1)

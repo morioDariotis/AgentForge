@@ -43,6 +43,8 @@ def configure_sessions(sub):
     run.add_argument("--max-hours", type=float, default=8)
     run.add_argument("--attempt-seconds", type=int, default=120)
     run.add_argument("--attempts", help="Comma-separated implementation attempt budget for each reviewed local model")
+    run.add_argument("--infrastructure", choices=("stop", "retry-settled-once"), default="stop",
+                     help="Authorize at most one session retry for a settled host pipe-close fault")
     run.add_argument("--unattended", action="store_true", help="run without questions after the exact session approval")
     run.add_argument("--preview-only", action="store_true")
     run.add_argument("--settings-state", type=Path)

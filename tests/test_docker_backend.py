@@ -114,6 +114,38 @@ def test_container_removal_does_not_clear_unreconciled_transport(tmp_path, monke
     assert json.loads((tmp_path / engine.run_id / "execution.json").read_text())["cleanup"] == "removed"
 
 
+@pytest.mark.parametrize("remove", [True, False])
+def test_settled_pipe_failure_is_not_an_export_success_and_keeps_diagnostics(tmp_path, monkeypatch, remove):
+    docker, simulated = fixture(tmp_path)
+    failure = {"operation": "stdin.close", "exception": "OSError", "errno": 22, "winerror": 6,
+               "message": "Invalid argument", "traceback": ["local_transport.py:1 supervise"]}
+    observation = backend.AttachedResult(
+        "ERROR", 0, detail="Invalid argument (stdin.close)", process_state="COMPLETED", duration_seconds=1.5,
+        inference={"received": 1, "authorized": 1, "forwarded": 1, "completed": 1, "http_status": [200]},
+        failures=(failure,), pipe_cleanup={"stdin": "closed_with_error", "stdout": "closed", "stderr": "closed"},
+        upstream_state="SETTLED", upstream_finished=1,
+    )
+    monkeypatch.setattr(backend, "supervise", lambda *a, **k: observation)
+    if not remove:
+        def fail_remove(*_):
+            raise OSError(22, "private cleanup message")
+
+        monkeypatch.setattr(docker, "_remove", fail_remove)
+    identity = backend.LocalIdentity(endpoint="http://127.0.0.1:11434", version="fixture", model="fixture",
+                                     digest="a" * 64, size=1, context_length=4096)
+    result = docker.run_attached(IMAGE, ("/bin/echo",), 3, 1024, Event(), identity=identity)
+    assert result.status == "ERROR" and result.exit_code == 0
+    assert result.process_state == ("COMPLETED" if remove else "UNCERTAIN")
+    raw = json.loads((tmp_path / simulated.run_id / "execution.json").read_text())
+    assert raw["inference"]["completed"] == 1 and raw["transport_failures"] == [failure]
+    assert raw["transport_state"] == "COMPLETED" and raw["upstream_state"] == "SETTLED"
+    if remove:
+        assert raw["cleanup"] == "removed" and docker.recover(simulated.run_id)
+    else:
+        assert raw["cleanup"] == "unresolved" and raw["cleanup_failure"]["operation"] == "docker.remove"
+        assert "private cleanup message" not in repr(raw)
+
+
 def test_invalid_image_or_cancelled_run_never_reaches_engine(tmp_path):
     docker, engine = fixture(tmp_path)
     with pytest.raises(backend.DockerBoundaryError, match="image ID"):

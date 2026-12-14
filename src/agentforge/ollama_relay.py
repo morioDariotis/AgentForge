@@ -6,6 +6,7 @@ import re
 import socket
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from threading import Event, Thread
 
 from .providers import loopback
@@ -116,6 +117,7 @@ def relay_chat(
     endpoint: str, model: str, method: str, path: str, body: bytes, *,
     timeout: float, cancel: Event, start: Callable[[str], None], write: Callable[[bytes], None],
     observe: Callable[[str, int], None] | None = None,
+    cleanup_failure: Callable[[str, Exception], None] | None = None,
 ) -> int:
     """Stream Ollama bytes to a trusted sink. Errors contain no upstream response body."""
     host, port = loopback(endpoint)
@@ -135,6 +137,8 @@ def relay_chat(
     connection = http.client.HTTPConnection(host, port, timeout=min(remaining(), 5))
     done = Event()
     watcher = None
+    response_scope = ExitStack()
+    failed = False
     try:
         connection.connect()
         transport = connection.sock
@@ -157,38 +161,59 @@ def relay_chat(
             observe("forwarded", 1)
         connection.request("POST", CHAT_PATH, body=approved, headers={"Content-Type": "application/json"})
         transport.settimeout(remaining())
-        with connection.getresponse() as response:
-            if observe:
-                observe("http_status", response.status)
-            if response.status != 200:
-                raise RelayError(f"Ollama returned HTTP {response.status}")
-            kind = response.headers.get_content_type()
-            if kind not in ("application/json", "text/event-stream"):
-                raise RelayError("Ollama returned an unsupported content type")
-            if response.length is not None and response.length > MAX_RESPONSE:
-                raise RelayError("Ollama response exceeds the byte limit")
-            remaining()
-            start(kind)
-            size = 0
-            while True:
-                transport.settimeout(remaining())
-                block = response.read1(min(8192, MAX_RESPONSE + 1 - size))
-                remaining()
-                if not block:
-                    if response.length:
-                        raise RelayError("Ollama response ended before its declared length")
-                    return size
-                size += len(block)
-                if size > MAX_RESPONSE:
-                    raise RelayError("Ollama response exceeds the byte limit")
-                write(block)
-                if response.length == 0:
-                    return size
-    except (OSError, http.client.HTTPException) as exc:
+        response = response_scope.enter_context(connection.getresponse())
+        if observe:
+            observe("http_status", response.status)
+        if response.status != 200:
+            raise RelayError(f"Ollama returned HTTP {response.status}")
+        kind = response.headers.get_content_type()
+        if kind not in ("application/json", "text/event-stream"):
+            raise RelayError("Ollama returned an unsupported content type")
+        if response.length is not None and response.length > MAX_RESPONSE:
+            raise RelayError("Ollama response exceeds the byte limit")
         remaining()
-        raise RelayError(f"Ollama transport failed ({type(exc).__name__})") from exc
+        start(kind)
+        size = 0
+        while True:
+            transport.settimeout(remaining())
+            block = response.read1(min(8192, MAX_RESPONSE + 1 - size))
+            remaining()
+            if not block:
+                if response.length:
+                    raise RelayError("Ollama response ended before its declared length")
+                return size
+            size += len(block)
+            if size > MAX_RESPONSE:
+                raise RelayError("Ollama response exceeds the byte limit")
+            write(block)
+            if response.length == 0:
+                return size
+    except (OSError, http.client.HTTPException) as exc:
+        failed = True
+        reason = "Inference cancelled or timed out" if cancel.is_set() or time.monotonic() >= deadline else (
+            "Ollama transport failed"
+        )
+        raise RelayError(reason) from exc
+    except BaseException:
+        failed = True
+        raise
     finally:
         done.set()
-        connection.close()
-        if watcher is not None:
-            watcher.join()
+        cleanup_errors = []
+        for operation, resource in (("upstream.response_close", response_scope), ("upstream.close", connection)):
+            try:
+                resource.close()
+            except (OSError, ValueError) as exc:
+                cleanup_errors.append((operation, exc))
+        if watcher is not None and watcher.ident is not None:
+            try:
+                watcher.join(timeout=1)
+                if watcher.is_alive():
+                    raise RuntimeError("Ollama cancellation watcher did not stop")
+            except (OSError, RuntimeError) as exc:
+                cleanup_errors.append(("upstream.watcher_join", exc))
+        if cleanup_failure is not None:
+            for operation, exc in cleanup_errors:
+                cleanup_failure(operation, exc)
+        if cleanup_errors and not failed:
+            raise RelayError("Ollama transport cleanup failed") from cleanup_errors[0][1]

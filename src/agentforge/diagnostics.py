@@ -124,6 +124,25 @@ def read_record(path: Path):
     return value
 
 
+def _failure_summary(value):
+    if not isinstance(value, dict):
+        return None
+    operation = value.get("operation")
+    if not isinstance(operation, str) or not re.fullmatch(r"[a-z][a-z_.]{1,39}", operation):
+        return None
+    frames = value.get("traceback")
+    frames = frames[:5] if isinstance(frames, list) else []
+    return {
+        "operation": operation, "exception": safe_text(value.get("exception"), 64),
+        "message": safe_text(value.get("message"), 256),
+        **{key: value[key] if type(value.get(key)) is int and 0 <= value[key] <= 65_535 else None
+           for key in ("errno", "winerror")},
+        "traceback": [frame for frame in frames if isinstance(frame, str) and len(frame) <= 112
+                      and re.fullmatch(r"[a-z_]+\.py:[1-9][0-9]{0,5} [a-zA-Z_<>]+", frame)
+                      and redact(frame) == frame],
+    }
+
+
 def public_diagnostics(value):
     """Compatibility reader. Legacy stderr and arbitrary fields are never exported."""
     events = value.get("provider_errors")
@@ -150,6 +169,12 @@ def public_diagnostics(value):
     duration = value.get("duration_seconds")
     counts = value.get("event_counts")
     counts = counts if isinstance(counts, dict) else {}
+    failures = value.get("transport_failures")
+    failures = failures[:12] if isinstance(failures, list) else []
+    pipes = value.get("pipe_cleanup")
+    pipes = pipes if isinstance(pipes, dict) else {}
+    upstream = value.get("upstream_state")
+    finished = value.get("upstream_finished")
     return {
         "category": category, "action": action(category), "provider_errors": errors,
         "capture": {key: counts[key] for key in ("malformed", "oversized", "truncated", "omitted", "other_lines")
@@ -159,4 +184,10 @@ def public_diagnostics(value):
         "cleanup": safe_text(value.get("cleanup"), 40),
         "provider_exit": value.get("provider_exit") if type(value.get("provider_exit")) is int else None,
         "frontend_exit": value.get("frontend_exit") if type(value.get("frontend_exit")) is int else None,
+        "transport_failures": [summary for item in failures if (summary := _failure_summary(item)) is not None],
+        "pipe_cleanup": {name: pipes[name] for name in ("stdin", "stdout", "stderr")
+                         if pipes.get(name) in ("closed", "closed_with_error", "error", "missing", "unconfirmed")},
+        "upstream_state": upstream if upstream in ("SETTLED", "UNCERTAIN", "UNKNOWN") else None,
+        "upstream_finished": finished if type(finished) is int and 0 <= finished <= 12 else None,
+        "cleanup_failure": _failure_summary(value.get("cleanup_failure")),
     }

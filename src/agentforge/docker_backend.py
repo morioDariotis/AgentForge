@@ -12,7 +12,7 @@ from threading import Event
 from .diagnostics import attached_events, failure_category, safe_text
 from .gate_engine import LocalExecutor, ProcessResult
 from .local_model_identity import LocalIdentity, observe_identity
-from .local_transport import supervise
+from .local_transport import AttachedResult, describe_failure, supervise
 from .ollama_relay import RelayError
 from .providers import redact
 
@@ -323,12 +323,24 @@ class DockerBackend:
             transition("EVIDENCE_PERSISTED")
         except Exception as exc:
             payload["failure"] = redact(str(exc))[:1024]
-            transition("WORKSPACE_FAILED")
+            try:
+                transition("WORKSPACE_FAILED")
+            except OSError:
+                # The last durable workspace state still requires reconciliation.
+                pass
             raise
         finally:
-            if self._remove(keeper, holder) and self._drop_volume(run_id):
-                payload["resources_removed"] = True
-                self._store(record, payload)
+            try:
+                if self._remove(keeper, holder) and self._drop_volume(run_id):
+                    payload["resources_removed"] = True
+                    self._store(record, payload)
+            except (OSError, DockerBoundaryError) as exc:
+                payload.pop("resources_removed", None)
+                payload["cleanup_failure"] = describe_failure("docker.workspace_cleanup", exc)
+                try:
+                    self._store(record, payload)
+                except OSError:
+                    pass
         return {"evidence": evidence, "resources_removed": payload.get("resources_removed", False)}
 
     def _image_allowed(self, image: str) -> bool:
@@ -337,7 +349,7 @@ class DockerBackend:
         inspected = self._docker(("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
         return inspected.status == "EXITED" and inspected.exit_code == 0 and inspected.stdout.strip() in (b"null", b"{}")
 
-    def _write_diagnostics(self, folder: Path, result: ProcessResult | None, cleanup: str) -> None:
+    def _write_diagnostics(self, folder: Path, result: ProcessResult | None, cleanup: str, *, cleanup_failure=None) -> None:
         result = result or ProcessResult("ERROR", detail="Attached execution interrupted before result",
                                          process_state="UNCERTAIN")
         errors, counts, bridge, provider_exit = attached_events(result.stderr)
@@ -351,6 +363,13 @@ class DockerBackend:
             "event_counts": counts,
             "bridge": bridge, "provider_errors": errors, "inference": getattr(result, "inference", None),
             "transport_state": result.process_state, "cleanup": cleanup,
+            "transport_failures": list(getattr(result, "failures", ())),
+            "pipe_cleanup": getattr(result, "pipe_cleanup", {}),
+            "upstream_state": getattr(result, "upstream_state", None),
+            "upstream_finished": getattr(result, "upstream_finished", None),
+            "retryable_close": (isinstance(result, AttachedResult) and result.retryable_close
+                                and not errors and provider_exit in (None, 0)),
+            "cleanup_failure": cleanup_failure,
         })
 
     def _workspace_container(self, container: str, volume: str, readonly: bool) -> bool:
@@ -479,25 +498,60 @@ class DockerBackend:
                     **({"seed": seed} if seed is not None else {}),
                     **({"progress": progress} if progress is not None else {}),
                 )
+        except (OSError, ValueError, RuntimeError) as exc:
+            if relay is None:
+                raise
+            result = AttachedResult("ERROR", detail="Attached execution failed outside transport supervision",
+                                    process_state="UNCERTAIN", failures=(describe_failure("docker.attach", exc),))
         finally:
+            diagnostic_failure = None
             try:
                 if relay is not None or inputs is not None:
                     self._write_diagnostics(directory, result, "pending")
+            except OSError as exc:
+                if relay is None:
+                    raise
+                diagnostic_failure = describe_failure("docker.write_diagnostics", exc)
             finally:
-                removed = self._remove(run_id, container)
+                cleanup_failure = None
+                try:
+                    removed = self._remove(run_id, container)
+                except (OSError, DockerBoundaryError) as exc:
+                    if relay is None:
+                        raise
+                    removed = False
+                    cleanup_failure = describe_failure("docker.remove", exc)
             inference = getattr(result, "inference", {})
+            known_transport = isinstance(result, AttachedResult) and result.upstream_state != "UNKNOWN"
             transport_uncertain = relay is not None and (
-                result is None or result.status != "EXITED" or result.process_state == "UNCERTAIN"
-                or inference.get("forwarded", 0) > inference.get("completed", 0)
+                result is None or result.process_state == "UNCERTAIN"
+                or (result.upstream_state != "SETTLED" if known_transport else (
+                    result.status != "EXITED" or inference.get("forwarded", 0) > inference.get("completed", 0)
+                ))
             )
             if removed:
-                self._store(record, {
-                    "run_id": run_id, "image": image, "container": container, "state": "REMOVED",
-                    "transport_uncertain": transport_uncertain,
-                })
+                try:
+                    self._store(record, {
+                        "run_id": run_id, "image": image, "container": container, "state": "REMOVED",
+                        "transport_uncertain": transport_uncertain,
+                    })
+                except OSError as exc:
+                    if relay is None:
+                        raise
+                    removed = False
+                    cleanup_failure = describe_failure("docker.write_lifecycle", exc)
             if relay is not None or inputs is not None:
-                self._write_diagnostics(directory, result, "removed" if removed else "unresolved")
+                try:
+                    self._write_diagnostics(directory, result, "removed" if removed else "unresolved",
+                                            cleanup_failure=cleanup_failure or diagnostic_failure)
+                except OSError as exc:
+                    if relay is None:
+                        raise
+                    diagnostic_failure = describe_failure("docker.write_diagnostics", exc)
         settled = removed and not transport_uncertain
+        if diagnostic_failure and relay is not None:
+            result = replace(result, status="ERROR", detail=result.detail or "Could not persist transport diagnostics")
+            settled = False
         if settled and inputs is not None and result.process_state == "NOT_STARTED":
             return result
         return replace(result, process_state="COMPLETED" if settled else "UNCERTAIN",

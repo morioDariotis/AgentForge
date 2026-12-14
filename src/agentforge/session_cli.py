@@ -57,6 +57,9 @@ def _display(preview, package):
     print(f"Review all package files at the specified directory before approving. Tasks: {len(package.order)}")
     print(f"Time budget {preview.max_seconds} s · {preview.attempt_seconds} s per worker · offline gates")
     print(f"Each generated file is limited to {preview.write_bytes} bytes. Infrastructure policy: {preview.infrastructure}.")
+    if preview.infrastructure == "retry-settled-once":
+        print("One replacement launch is allowed after a verified settled host pipe-close fault."
+              " It uses the same model and starting snapshot, with a separate retry budget.")
     print(f"Coding image {preview.settings.coding.id} · OpenCode {preview.settings.coding.opencode}")
     if preview.settings.verifier:
         print(f"Verifier image {preview.settings.verifier.id}")
@@ -113,7 +116,8 @@ def run_sessions(args):
         with TemporaryDirectory(prefix="probe-", dir=root) as scratch:
             backend = DockerBackend(Path(chosen.settings.docker.path), Path(scratch))
             preview = make_preview(source, package, chosen.settings, backend, max_seconds=round(args.max_hours * 3600),
-                                   attempt_seconds=args.attempt_seconds, attempts=attempts)
+                                   attempt_seconds=args.attempt_seconds, attempts=attempts,
+                                   infrastructure=args.infrastructure)
         print(f"Package directory {_directory(args.package)}")
         _display(preview, package)
         if args.preview_only:

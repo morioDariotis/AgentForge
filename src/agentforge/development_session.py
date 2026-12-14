@@ -30,6 +30,7 @@ STATE_LIMIT = 1_048_576
 SOURCE_LIMIT = 4_194_304
 MAX_TREE_FILES = 512
 LOCAL_RELAY = ENDPOINT
+InfrastructurePolicy = Literal["stop", "retry-settled-once"]
 Outcome = Literal["AUTHORIZED", "RUNNING", "SUCCESS", "PARTIAL_SUCCESS", "BLOCKED", "CANCELLED",
                   "INTERRUPTED", "BUDGET_EXHAUSTED"]
 
@@ -61,7 +62,7 @@ class SessionPreview(TrustedModel):
     output_bytes: Literal[16384] = 16384
     context_bytes: Literal[16384] = 16384
     write_bytes: Literal[32768] = SESSION_WRITE_MAX
-    infrastructure: Literal["stop"] = "stop"
+    infrastructure: InfrastructurePolicy = "stop"
     expires: datetime
 
 
@@ -87,6 +88,13 @@ class SessionProgress(TrustedModel):
     final_runs: tuple[tuple[str, str, str], ...] = ()
     final_pending: str | None = None
     result: str | None = None
+
+
+class InfrastructureRetry(TrustedModel):
+    session: Digest
+    failed_run: RunId
+    launch: Digest
+    lifecycle: Digest
 
 
 @dataclass(frozen=True)
@@ -203,7 +211,7 @@ def invocation(check: CommandCheck, verifier: VerifierImage, digest):
 
 
 def make_preview(source, package, settings, backend, *, max_seconds, attempt_seconds=120, attempts=None,
-                 identify=observe_identity):
+                 infrastructure: InfrastructurePolicy = "stop", identify=observe_identity):
     from .isolated_verifier import DockerVerifier
 
     settings.validate_paths()
@@ -234,7 +242,7 @@ def make_preview(source, package, settings, backend, *, max_seconds, attempt_sec
     return SessionPreview(id=uuid4().hex, source=str(_directory(source)), baseline=package.manifest.baseline,
                           source_tree=snapshot.tree, package_digest=package.digest, settings_digest=fingerprint(settings),
                           settings=settings, workers=workers, source_limits=boundaries,
-                          max_seconds=max_seconds, attempt_seconds=attempt_seconds,
+                          max_seconds=max_seconds, attempt_seconds=attempt_seconds, infrastructure=infrastructure,
                           expires=datetime.now(UTC) + timedelta(minutes=15))
 
 

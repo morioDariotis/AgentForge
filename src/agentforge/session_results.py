@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from .development_session import InfrastructureRetry
 from .gate_engine import GateContext, Receipt, redact
 from .gate_spec import GateError, TrustedModel, fingerprint
 from .local_approval import Digest, GitSha
@@ -194,6 +195,9 @@ def verify_published(files, scheduler, progress):
 
 def report(files, authorization, package, progress, scheduler=None):
     tasks, final, operations = [], [], []
+    retry_path = files.root / "infra-retry.json"
+    retry = (files.read(retry_path.name, InfrastructureRetry)
+             if _entry(retry_path, directory=False, missing=True) is not None else None)
     if scheduler:
         view = scheduler.runtime.view()
         journal = Path(view.repository) / ".git" / "agentforge-scheduler"
@@ -215,6 +219,10 @@ def report(files, authorization, package, progress, scheduler=None):
                     "classification": record.classification, "coding_seconds": diagnostics.get("duration_seconds"),
                     "usage": record.result.usage.model_dump() if record.result and record.result.usage else None,
                     "gates": gates, "diagnostic_category": diagnostics.get("category"),
+                    "transport_evidence": {key: diagnostics[key] for key in (
+                        "frontend_exit", "provider_exit", "transport", "cleanup", "inference", "upstream_state",
+                        "upstream_finished", "transport_failures", "pipe_cleanup", "cleanup_failure",
+                    ) if key in diagnostics},
                 })
             tasks.append(row)
         for name, receipt, digest in progress.final_runs:
@@ -234,10 +242,13 @@ def report(files, authorization, package, progress, scheduler=None):
             "preparation": progress.preparation, "outcome": progress.outcome, "reason": progress.reason,
             "deadline": authorization.deadline.isoformat(), "max_seconds": authorization.preview.max_seconds,
             "stop_policy": authorization.preview.infrastructure,
+            "infrastructure_retry_reserved_for": retry.failed_run if retry else None,
             "tasks": tasks, "final_gates": final, "results": operations}
     lines = [f"# AgentForge session {data['session']}", "", f"{progress.outcome} · {progress.reason}", "",
              f"Package {data['package']} · {data['package_digest']}", f"Source {data['source']} at {data['source_baseline']}",
              f"Preparation {progress.preparation or 'unavailable'}", ""]
+    if retry:
+        lines += [f"Infrastructure retry allowance 1/1 reserved after attempt {retry.failed_run}.", ""]
     for row in tasks:
         lines += [f"## {row['id']} · {row['title']}", row["objective"],
                   f"{row['state']} · {len(row['attempts'])} attempts"]
@@ -246,6 +257,13 @@ def report(files, authorization, package, progress, scheduler=None):
             lines.append(f"- {attempt['model'] or 'Unknown model'} · {attempt['mode']} · {attempt['classification']} · "
                          f"coding {attempt['coding_seconds'] if attempt['coding_seconds'] is not None else 'unknown'} s · "
                          f"tokens {'unknown' if not usage else str(usage)}")
+            transport = attempt["transport_evidence"]
+            for failure in transport.get("transport_failures", ()):
+                lines.append(f"  - {failure['operation']} · {failure['exception']} · errno {failure['errno']} · "
+                             f"winerror {failure['winerror']} · {failure['message']}")
+            if transport.get("transport_failures") or transport.get("transport") == "UNCERTAIN":
+                lines.append(f"  - Transport {transport.get('transport')} · upstream {transport.get('upstream_state')}"
+                             f" · Docker cleanup {transport.get('cleanup')}")
             for gate in attempt["gates"]:
                 lines.append(f"  - {gate['gate']} {gate['outcome']} in {gate['seconds']:.3f}s · {gate['diagnostic']}")
     lines.extend(f"- Final {gate['gate']} {gate['outcome']} in {gate['seconds']:.3f}s" for gate in final)

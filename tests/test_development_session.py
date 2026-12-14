@@ -114,17 +114,29 @@ def session_factory(tmp_path, monkeypatch):
             payload = codec.decode(json.dumps(material["files"]).encode())
             assert all(not name.startswith(("verification/", "af-package/")) for name in payload)
             trace.append((identity.model, prompt, tuple(material["writes"]), dict(payload)))
-            def cleanup_record():
+            def cleanup_record(response):
                 owner = self.state / run_id
                 owner.mkdir()
-                self._store(owner / "workspace.json", {"run_id": run_id, "writer": run_id, "resources_removed": True})
+                workspace = {"run_id": run_id, "writer": run_id, "resources_removed": True}
+                result = getattr(response, "result", None)
+                if isinstance(result, transport.AttachedResult) and result.retryable_close:
+                    writer, probe, exporter = [uuid4().hex for _ in range(3)]
+                    workspace.update(writer=writer, probe=probe, exporter=exporter, workspace_probe=True,
+                                     state="WORKSPACE_FAILED")
+                    for item in (writer, probe):
+                        folder = self.state / item
+                        folder.mkdir()
+                        self._store(folder / "lifecycle.json", {"run_id": item, "image": selected,
+                                    "state": "REMOVED", "transport_uncertain": False})
+                    self._write_diagnostics(self.state / writer, result, "removed")
+                self._store(owner / "workspace.json", workspace)
 
             for name in material["writes"]:
                 response = responses.pop(0)
                 if isinstance(response, dict):
                     payload.update(response)
                 elif isinstance(response, Exception):
-                    cleanup_record()
+                    cleanup_record(response)
                     raise response
                 else:
                     payload[name] = response
@@ -132,8 +144,8 @@ def session_factory(tmp_path, monkeypatch):
             observation = engine.ProcessResult("EXITED", 0, stderr=b"AF03_EVENT " + event, process_state="COMPLETED")
             try:
                 return {"evidence": persist(observation, codec.encode(payload)), "resources_removed": True}
-            except adapter.ExportRejected:
-                cleanup_record()
+            except adapter.ExportRejected as exc:
+                cleanup_record(exc)
                 raise
 
     monkeypatch.setattr(runner, "DockerBackend", ControlledDocker)
@@ -377,3 +389,62 @@ def test_cli_requires_one_exact_confirmation_then_reports_result(session_factory
     assert cli.main(["session", "--state", str(files.base), "report", preview.id]) == 0
     output = capsys.readouterr().out
     assert "SUCCESS" in output and "Local branch af-result/" in output
+
+
+def _settled_pipe_error():
+    failure = {"operation": "stdin.close", "exception": "OSError", "errno": 22, "winerror": 6,
+               "message": "Invalid argument", "traceback": ["local_transport.py:1 supervise"]}
+    result = transport.AttachedResult(
+        "ERROR", 0, process_state="COMPLETED", upstream_state="SETTLED", upstream_finished=1,
+        failures=(failure,), pipe_cleanup={"stdin": "closed_with_error", "stdout": "closed", "stderr": "closed"},
+        inference={"received": 1, "authorized": 1, "forwarded": 1, "completed": 1, "http_status": [200]},
+    )
+    return import_module("agentforge.docker_backend").DockerWriterFailure("Controlled host pipe close", result)
+
+
+def test_settled_infrastructure_retry_survives_restart_without_replaying_verified_task(session_factory, monkeypatch):
+    files, authorization, _, trace, responses = session_factory(
+        tasks=2, attempts=(1, 1), infrastructure="retry-settled-once",
+    )
+    responses.extend([b"VALUE = 1\n", _settled_pipe_error(), b"VALUE = 2\n"])
+    resume = runner.Scheduler.resume
+
+    def interrupt_after_reserving(*args, **kwargs):
+        resume(*args, **kwargs)
+        raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.Scheduler, "resume", interrupt_after_reserving)
+        assert runner.execute_session(files, emit=lambda _: None).outcome == "INTERRUPTED"
+    assert [row[0] for row in trace] == ["fast", "fast"]
+    db = runtime.RuntimeStore(files.root / "runtime.sqlite")
+    accepted = db.view().tasks["T01"].acceptance
+    retry = files.read("infra-retry.json", development.InfrastructureRetry)
+    assert retry.session == settings.fingerprint(authorization)
+
+    assert runner.execute_session(files, resume=True, emit=lambda _: None).outcome == "SUCCESS"
+    assert runner.execute_session(files, resume=True, emit=lambda _: None).outcome == "SUCCESS"
+    assert len(trace) == 3 and [row[0] for row in trace] == ["fast", "fast", "fast"]
+    assert db.view().tasks["T01"].acceptance == accepted
+    assert db.view().tasks["T02"].repairs == 0
+    report = json.loads((files.root / "report.json").read_bytes())
+    assert report["infrastructure_retry_reserved_for"] == retry.failed_run
+    failure, success = report["tasks"][1]["attempts"]
+    assert failure["id"] == retry.failed_run and failure["classification"] == "infrastructure" and not failure["gates"]
+    assert failure["transport_evidence"]["transport_failures"][0]["errno"] == 22
+    assert success["classification"] == "verification_passed" and success["id"] != failure["id"]
+
+
+@pytest.mark.parametrize("policy", ["stop", "retry-settled-once"])
+def test_settled_infrastructure_limit_preserves_verified_frontier(session_factory, policy):
+    files, _, _, trace, responses = session_factory(tasks=2, infrastructure=policy)
+    responses.extend([b"VALUE = 1\n", _settled_pipe_error(), _settled_pipe_error()])
+    result = runner.execute_session(files, emit=lambda _: None)
+    assert result.outcome == "PARTIAL_SUCCESS" and result.result == "partial.json"
+    db = runtime.RuntimeStore(files.root / "runtime.sqlite")
+    view = db.view()
+    assert view.is_accepted("T01") and not view.is_accepted("T02") and view.tasks["T02"].repairs == 0
+    assert (files.root / "infra-retry.json").exists() == (policy != "stop")
+    assert len(trace) == (2 if policy == "stop" else 3)
+    assert runner.execute_session(files, resume=True, emit=lambda _: None) == result
+    assert len(trace) == (2 if policy == "stop" else 3)

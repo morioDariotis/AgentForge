@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -372,7 +373,9 @@ class DockerAdapter:
         except DockerWriterFailure as exc:
             errors, _, _, provider_exit = attached_events(exc.result.stderr)
             category = failure_category(exc.result, errors, provider_exit)
-            sink.send("diagnostic", action(category))
+            # The backend has saved the evidence. A failed observer must not prevent ownership handling.
+            with suppress(Exception):
+                sink.send("diagnostic", action(category))
             if exc.result.process_state == "UNCERTAIN":
                 return AgentResult(outcome="INFRA_ERROR", process="uncertain",
                                    block=AgentBlock(kind="cleanup", reason="Reconcile the writer and relay"))
