@@ -6,7 +6,24 @@ import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from workspace_bundle import MAX_BUNDLE, MAX_FILE, MAX_FILES, SESSION_WRITE_MAX, encode, paths_checked
+if __package__:
+    from .workspace_bundle import (
+        MAX_BUNDLE,
+        MAX_FILE,
+        MAX_FILES,
+        SESSION_WRITE_MAX,
+        encode,
+        paths_checked,
+    )
+else:
+    from workspace_bundle import (
+        MAX_BUNDLE,
+        MAX_FILE,
+        MAX_FILES,
+        SESSION_WRITE_MAX,
+        encode,
+        paths_checked,
+    )
 
 TOOL_BYTES = 3072
 PROTECTED = frozenset(("verification", "af-package", "tests"))
