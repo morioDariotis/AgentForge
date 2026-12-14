@@ -5,9 +5,11 @@ import os
 import re
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from time import sleep
 
 from .diagnostics import attached_events, failure_category, safe_text
 from .gate_engine import LocalExecutor, ProcessResult
@@ -124,7 +126,20 @@ class DockerBackend:
             json.dump(payload, stream, sort_keys=True)
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(record)
+        try:
+            for delay in (0.02, 0.04, 0.08, 0.16, 0.32, None):
+                try:
+                    temporary.replace(record)
+                    return
+                except OSError as exc:
+                    # Windows readers can briefly deny deletion of the previous record.
+                    if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                        raise
+                    sleep(delay)
+        except BaseException:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+            raise
 
     def _owned(self, run_id: str, container: str) -> bool:
         result = self._docker(("container", "inspect", "--format", f'{{{{index .Config.Labels "{OWNER}"}}}}', container))

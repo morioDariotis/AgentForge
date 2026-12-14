@@ -1,5 +1,6 @@
 import io
 import json
+import sys
 import tarfile
 from importlib import import_module
 from threading import Event
@@ -12,6 +13,32 @@ workspace = import_module("agentforge.docker_workspace")
 ProcessResult = backend.ProcessResult
 IMAGE = "sha256:" + "a" * 64
 CONTAINER = "b" * 64
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file-handle sharing semantics")
+@pytest.mark.parametrize("release", [True, False])
+def test_atomic_record_replacement_with_real_windows_read_handle(tmp_path, monkeypatch, release):
+    target = tmp_path / "record.json"
+    target.write_text('{"old": true}', encoding="utf-8")
+    delays = []
+    with target.open("rb") as held:
+        def wait(delay):
+            delays.append(delay)
+            assert json.loads(target.read_bytes()) == {"old": True}
+            if release:
+                held.close()
+
+        monkeypatch.setattr(backend, "sleep", wait)
+        if release:
+            backend.DockerBackend._store(target, {"new": True})
+        else:
+            with pytest.raises(PermissionError) as error:
+                backend.DockerBackend._store(target, {"new": True})
+            assert error.value.winerror in (5, 32, 33)
+
+    assert delays == ([0.02] if release else [0.02, 0.04, 0.08, 0.16, 0.32])
+    assert json.loads(target.read_bytes()) == ({"new": True} if release else {"old": True})
+    assert list(tmp_path.iterdir()) == [target]
 
 
 class FixtureEngine:
