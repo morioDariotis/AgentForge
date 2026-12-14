@@ -30,7 +30,7 @@ STATE_LIMIT = 1_048_576
 SOURCE_LIMIT = 4_194_304
 MAX_TREE_FILES = 512
 LOCAL_RELAY = ENDPOINT
-InfrastructurePolicy = Literal["stop", "retry-settled-once"]
+InfrastructurePolicy = Literal["stop", "retry-settled-once", "retry-provider", "retry-provider-and-pipe"]
 Outcome = Literal["AUTHORIZED", "RUNNING", "SUCCESS", "PARTIAL_SUCCESS", "BLOCKED", "CANCELLED",
                   "INTERRUPTED", "BUDGET_EXHAUSTED"]
 
@@ -95,6 +95,15 @@ class InfrastructureRetry(TrustedModel):
     failed_run: RunId
     launch: Digest
     lifecycle: Digest
+
+
+class ProviderRetry(InfrastructureRetry):
+    task: str
+    fault: Literal["host-relay-refused", "local-bridge-unavailable"]
+
+
+class ProviderRetries(TrustedModel):
+    entries: Annotated[tuple[ProviderRetry, ...], Field(max_length=2)] = ()
 
 
 @dataclass(frozen=True)
@@ -284,6 +293,11 @@ class SessionFiles:
         if not hmac.compare_digest(stored["hmac"], hmac.digest(self._key(), body, "sha256").hex()):
             raise GateError("Session record authentication failed")
         return cls.model_validate_json(body)
+
+    def provider_retries(self) -> ProviderRetries:
+        path = self.root / "provider-retries.json"
+        return (self.read(path.name, ProviderRetries) if _entry(path, directory=False, missing=True) is not None
+                else ProviderRetries())
 
     def authorize(self, preview, package, digest, decision):
         now = datetime.now(UTC)

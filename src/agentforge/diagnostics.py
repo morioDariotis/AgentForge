@@ -1,6 +1,7 @@
 """Bounded summaries of untrusted provider output and saved execution records."""
 
 import base64
+import errno
 import json
 import re
 from pathlib import Path
@@ -21,6 +22,21 @@ _CATEGORIES = {
     "timeout": "Inspect elapsed time and lifecycle evidence before authorizing another attempt.",
     "completed": "Read the independently verified candidate and gate results.",
 }
+BRIDGE_EVENTS = {
+    "bridge_starting": (), "provider_started": (), "provider_event_limit": (), "bridge_refused": (),
+    "bridge_shutdown": ("exit",), "bridge_exited_early": ("exit",), "bridge_failed": (),
+    "route_rejected": ("status",), "client_disconnected": ("sequence",), "request": ("sequence",),
+    "relay_failed": ("sequence", "status"), "response_written": ("sequence",), "response_incomplete": ("sequence",),
+}
+ERROR_MESSAGES = {
+    "ECONNREFUSED": "Provider reported a refused connection",
+    "model_not_found": "Provider could not resolve the model",
+    "invalid_model": "Provider rejected the model",
+    "context_length_exceeded": "Provider rejected the context length",
+    "output_limit": "Provider reached its output limit",
+    "tool_failure": "OpenCode reported a tool failure",
+}
+MODEL_ERROR_NAMES = {"ModelNotFoundError": "model_not_found", "ContextOverflowError": "context_length_exceeded"}
 
 
 def safe_text(value, limit=320):
@@ -52,6 +68,9 @@ def summarize_error(row):
         if type(status) is int and 100 <= status <= 599:
             summary["http_status"] = status
             break
+    provider = error.get("providerID", data.get("providerID"))
+    if isinstance(provider, str) and provider != "af-local" or error.get("routing") == "unexpected-provider":
+        summary["routing"] = "unexpected-provider"
     summary["capture"] = "truncated" if truncated else "captured" if len(summary) > 1 else "missing"
     return summary
 
@@ -83,15 +102,102 @@ def attached_events(stderr):
                         counts["omitted"] += 1
                     else:
                         errors.append(summarize_error(row))
+                elif isinstance(part := row.get("part"), dict):
+                    state = part.get("state")
+                    code = None
+                    if row["type"] == "tool_use" and isinstance(state, dict) and state.get("status") == "error":
+                        code = "tool_failure"
+                    if row["type"] == "step_finish" and part.get("reason") in ("length", "max_tokens"):
+                        code = "output_limit"
+                    if code and len(errors) < 16:
+                        errors.append({"type": "error", "code": code, "capture": "captured"})
             except (ValueError, TypeError, RecursionError):
                 counts["malformed"] += 1
         elif line.strip() in (b"AF03_BRIDGE ready", b"AF03_BRIDGE failed"):
             bridge = line.decode().split()[-1]
         elif re.fullmatch(rb"AF03_PROVIDER_EXIT -?\d{1,4}\s*", line):
             provider_exit = int(line.split()[-1])
-        elif line.strip():
+        elif line.strip() and not line.startswith(b"AF05_BRIDGE "):
             counts["other_lines"] += 1
     return errors, counts, bridge, provider_exit
+
+
+def _bridge_event(value):
+    if not isinstance(value, dict) or not isinstance(name := value.get("event"), str) or name not in BRIDGE_EVENTS:
+        return None
+    keys = BRIDGE_EVENTS[name]
+    if set(value) - {"event", *keys}:
+        return None
+    bounds = {"sequence": (1, 13), "exit": (-255, 255), "status": (400, 599)}
+    if any(type(value[key]) is not int or not bounds[key][0] <= value[key] <= bounds[key][1]
+           for key in value if key != "event") or set(keys) - value.keys() and name != "client_disconnected":
+        return None
+    return value
+
+
+def bridge_events(stderr):
+    result = []
+    for line in stderr[:65_536].splitlines(keepends=True):
+        if len(result) >= 72:
+            break
+        if not (line.startswith(b"AF05_BRIDGE ") and len(line) <= 256 and line.endswith(b"\n")):
+            continue
+        try:
+            event = _bridge_event(json.loads(line[12:]))
+        except (ValueError, RecursionError):
+            continue
+        if event is not None:
+            result.append(event)
+    return result
+
+
+def persisted_provider_errors(errors):
+    """Export only known meanings and numeric metadata from provider-owned events."""
+    result = []
+    for item in errors:
+        summary = {"type": "error", "capture": item["capture"]}
+        for key in ("http_status", "routing"):
+            if key in item:
+                summary[key] = item[key]
+        code = item.get("code")
+        if (item.get("message") or "").startswith("ECONNREFUSED:"):
+            code = "ECONNREFUSED"
+        code = MODEL_ERROR_NAMES.get(item.get("name"), code)
+        if code in ERROR_MESSAGES:
+            summary.update(code=code, message=ERROR_MESSAGES[code])
+        elif item["capture"] in ("captured", "truncated"):
+            summary["message"] = "Provider reported an unclassified error"
+        result.append(summary)
+    return result
+
+
+def provider_connection_fault(result, errors, lifecycle, provider_exit):
+    inference = getattr(result, "inference", {})
+    forwarded, completed = inference.get("forwarded"), inference.get("completed")
+    if (result.process_state != "COMPLETED" or result.exit_code is None
+            or getattr(result, "upstream_state", None) != "SETTLED" or type(forwarded) is not int
+            or forwarded != completed or forwarded != getattr(result, "upstream_finished", None)):
+        return None
+    pipes = getattr(result, "pipe_cleanup", {})
+    if any(pipes.get(name) != "closed" for name in ("stdin", "stdout", "stderr")):
+        return None
+    failures = getattr(result, "failures", ())
+    if (result.status == "ERROR" and len(failures) == 1 and not errors
+            and failures[0].get("operation") == "upstream.connect"
+            and (failures[0].get("errno") in (errno.ECONNREFUSED, 10061) or failures[0].get("winerror") == 10061)
+            and inference.get("authorized") == inference.get("received") == forwarded + 1):
+        return "host-relay-refused"
+    observed = {event["event"] for event in lifecycle}
+    if (result.status == "EXITED" and result.exit_code != 0 and provider_exit and not failures and forwarded > 0
+            and {"bridge_refused", "bridge_exited_early"} <= observed and errors and all(
+                not item.get("routing") and item.get("name") not in MODEL_ERROR_NAMES
+                and item.get("code") in (None, "ECONNREFUSED") and (
+                    item.get("code") == "ECONNREFUSED" or (item.get("message") or "").startswith("ECONNREFUSED:")
+                )
+                for item in errors
+            )):
+        return "local-bridge-unavailable"
+    return None
 
 
 def failure_category(result, errors, provider_exit):
@@ -99,10 +205,12 @@ def failure_category(result, errors, provider_exit):
         return "timeout" if result.status == "TIMEOUT" else "cancelled"
     if result.status == "LIMIT" or result.process_state in ("UNCERTAIN", "NOT_STARTED"):
         return "infrastructure"
+    if "approved model mismatch" in result.detail:
+        return "model"
     if result.status != "EXITED":
         return "transport" if hasattr(result, "inference") else "infrastructure"
-    known_model_codes = {"model_not_found", "context_length_exceeded", "invalid_model"}
-    if any(item.get("code") in known_model_codes or item.get("name") == "ModelNotFoundError" for item in errors):
+    known_model_codes = {"model_not_found", "context_length_exceeded", "invalid_model", "output_limit"}
+    if any(item.get("code") in known_model_codes or item.get("name") in MODEL_ERROR_NAMES for item in errors):
         return "model"
     if errors or provider_exit:
         return "provider"
@@ -175,6 +283,9 @@ def public_diagnostics(value):
     pipes = pipes if isinstance(pipes, dict) else {}
     upstream = value.get("upstream_state")
     finished = value.get("upstream_finished")
+    bridge_history = value.get("bridge_events")
+    bridge_history = bridge_history[:72] if isinstance(bridge_history, list) else []
+    refusal = value.get("provider_connection_fault")
     return {
         "category": category, "action": action(category), "provider_errors": errors,
         "capture": {key: counts[key] for key in ("malformed", "oversized", "truncated", "omitted", "other_lines")
@@ -190,4 +301,7 @@ def public_diagnostics(value):
         "upstream_state": upstream if upstream in ("SETTLED", "UNCERTAIN", "UNKNOWN") else None,
         "upstream_finished": finished if type(finished) is int and 0 <= finished <= 12 else None,
         "cleanup_failure": _failure_summary(value.get("cleanup_failure")),
+        "bridge_events": [event for item in bridge_history if (event := _bridge_event(item)) is not None],
+        "bridge": value.get("bridge") if value.get("bridge") in ("ready", "failed", "unknown") else None,
+        "provider_connection_fault": refusal if refusal in ("host-relay-refused", "local-bridge-unavailable") else None,
     }

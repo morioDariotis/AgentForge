@@ -14,7 +14,13 @@ from threading import Event
 from .acceptance import AcceptanceService, GateApproval
 from .agent_profiles import preflight
 from .agents import AgentBlock, AgentRequest, AgentResult, EventSink
-from .diagnostics import action, attached_events, failure_category
+from .diagnostics import (
+    action,
+    attached_events,
+    bridge_events,
+    failure_category,
+    provider_connection_fault,
+)
 from .docker_backend import DockerBackend, DockerBoundaryError, DockerWriterFailure
 from .gate_engine import redact
 from .gate_spec import (
@@ -389,7 +395,8 @@ class DockerAdapter:
                 return AgentResult(outcome="TIMEOUT" if exc.result.status == "TIMEOUT" else "CANCELLED",
                                    process="completed")
             if hasattr(exc.result, "inference"):
-                return AgentResult(outcome="BLOCKED_EXTERNAL" if not exc.result.inference.get("completed")
+                recoverable = provider_connection_fault(exc.result, errors, bridge_events(exc.result.stderr), provider_exit)
+                return AgentResult(outcome="BLOCKED_EXTERNAL" if not recoverable and not exc.result.inference.get("completed")
                                    else "INFRA_ERROR", process="completed", exit_code=exc.result.exit_code)
             return AgentResult(outcome="IMPLEMENTATION_FAILURE" if exc.result.status == "EXITED"
                                else "INFRA_ERROR", process="completed", exit_code=exc.result.exit_code)

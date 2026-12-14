@@ -119,15 +119,15 @@ def session_factory(tmp_path, monkeypatch):
                 owner.mkdir()
                 workspace = {"run_id": run_id, "writer": run_id, "resources_removed": True}
                 result = getattr(response, "result", None)
-                if isinstance(result, transport.AttachedResult) and result.retryable_close:
+                if isinstance(result, transport.AttachedResult):
                     writer, probe, exporter = [uuid4().hex for _ in range(3)]
                     workspace.update(writer=writer, probe=probe, exporter=exporter, workspace_probe=True,
                                      state="WORKSPACE_FAILED")
                     for item in (writer, probe):
                         folder = self.state / item
                         folder.mkdir()
-                        self._store(folder / "lifecycle.json", {"run_id": item, "image": selected,
-                                    "state": "REMOVED", "transport_uncertain": False})
+                        self._store(folder / "lifecycle.json", {"run_id": item, "image": selected, "state": "REMOVED",
+                                    "transport_uncertain": item == writer and result.process_state == "UNCERTAIN"})
                     self._write_diagnostics(self.state / writer, result, "removed")
                 self._store(owner / "workspace.json", workspace)
 
@@ -448,3 +448,87 @@ def test_settled_infrastructure_limit_preserves_verified_frontier(session_factor
     assert len(trace) == (2 if policy == "stop" else 3)
     assert runner.execute_session(files, resume=True, emit=lambda _: None) == result
     assert len(trace) == (2 if policy == "stop" else 3)
+
+
+def _provider_failure(*, compatible=True, settled=True, kind="bridge"):
+    failure = {"message": "ECONNREFUSED: Unable to connect" if compatible else "Model unavailable",
+               "code": "ECONNREFUSED" if compatible else "model_not_found",
+               "data": {"baseURL": "https://example.test/private"}}
+    event = b"AF03_EVENT " + base64.b64encode(json.dumps({"type": "error", "error": failure}).encode()) + b"\n"
+    stderr = (event + b'AF05_BRIDGE {"event":"bridge_refused"}\n'
+              b'AF05_BRIDGE {"event":"bridge_exited_early","exit":23}\nAF03_PROVIDER_EXIT 1\n')
+    failures = ()
+    status, forwarded, received = "EXITED", 4, 4
+    if kind == "host":
+        failures = ({"operation": "upstream.connect", "exception": "ConnectionRefusedError", "errno": 10061,
+                     "winerror": 10061, "message": "Connection refused", "traceback": []},)
+        stderr, status, forwarded, received = b"", "ERROR", 0, 1
+    result = transport.AttachedResult(
+        status, 1, stderr=stderr, process_state="COMPLETED" if settled else "UNCERTAIN",
+        upstream_state="SETTLED" if settled else "UNCERTAIN", upstream_finished=forwarded,
+        inference={"received": received, "authorized": received, "forwarded": forwarded, "completed": forwarded,
+                   "http_status": [200] * forwarded},
+        pipe_cleanup=dict.fromkeys(transport.PIPE_NAMES, "closed"), failures=failures,
+    )
+    return import_module("agentforge.docker_backend").DockerWriterFailure("Controlled connection error", result)
+
+
+def test_provider_budget_is_separate_and_retry_keeps_exact_failed_candidate(session_factory, monkeypatch):
+    files, authorization, _, trace, responses = session_factory(tasks=2, attempts=(1, 1), infrastructure="retry-provider")
+    responses.extend([b"VALUE = 1\n", b"VALUE = -2\n", _provider_failure(), b"VALUE = 2\n"])
+    resume = runner.Scheduler.resume
+
+    def interrupt_after_reserving(*args, **kwargs):
+        resume(*args, **kwargs)
+        raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.Scheduler, "resume", interrupt_after_reserving)
+        assert runner.execute_session(files, emit=lambda _: None).outcome == "INTERRUPTED"
+    saved, = files.provider_retries().entries
+    assert [row[0] for row in trace] == ["fast", "fast", "strong"]
+    assert runner.execute_session(files, resume=True, emit=lambda _: None).outcome == "SUCCESS"
+    assert files.provider_retries().entries == (saved,)
+    assert [row[0] for row in trace] == ["fast", "fast", "strong", "strong"]
+    assert trace[2][3] == trace[3][3]
+    view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    assert view.is_accepted("T01") and view.is_accepted("T02") and view.tasks["T02"].repairs == 1
+    assert (saved.session, saved.task, saved.fault) == (
+        settings.fingerprint(authorization), "T02", "local-bridge-unavailable",
+    )
+    report = json.loads((files.root / "report.json").read_bytes())
+    infra = next(row for row in report["tasks"][1]["attempts"] if row["id"] == saved.failed_run)
+    assert infra["classification"] == "infrastructure" and not infra["gates"]
+    assert infra["provider_errors"][0]["code"] == "ECONNREFUSED"
+    assert "ECONNREFUSED" in (files.root / "report.md").read_text(encoding="utf-8")
+    assert "example.test" not in repr(report)
+    assert runner.execute_session(files, resume=True, emit=lambda _: None).outcome == "SUCCESS" and len(trace) == 4
+
+
+@pytest.mark.parametrize("mode", ["per-task", "per-session", "unsupported", "uncertain", "default"])
+def test_provider_recovery_refuses_exhausted_or_unproven_attempt(session_factory, mode):
+    tasks = 4 if mode == "per-session" else 2
+    files, _, _, trace, responses = session_factory(tasks=tasks, infrastructure="stop" if mode == "default"
+                                                   else "retry-provider")
+    responses.append(b"VALUE = 1\n")
+    if mode == "per-session":
+        responses.extend((_provider_failure(kind="host"), b"VALUE = 2\n", _provider_failure(), b"VALUE = 3\n",
+                          _provider_failure()))
+    else:
+        responses.extend((_provider_failure(compatible=mode != "unsupported", settled=mode != "uncertain"),
+                          _provider_failure()))
+    progress = runner.execute_session(files, emit=lambda _: None)
+    entries = files.provider_retries().entries
+    view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    blocked = "T04" if mode == "per-session" else "T02"
+    assert view.is_accepted("T01") and not view.is_accepted(blocked) and view.tasks[blocked].repairs == 0
+    if mode == "uncertain":
+        assert progress.outcome == "INTERRUPTED" and progress.result is None and not entries
+    else:
+        assert progress.outcome == "PARTIAL_SUCCESS" and progress.result == "partial.json"
+        partial = (files.root / "partial.patch").read_bytes()
+        assert b"VALUE = 1" in partial and f"VALUE = {tasks}".encode() not in partial
+    assert len(entries) == {"per-task": 1, "per-session": 2}.get(mode, 0)
+    assert len(trace) == {"per-task": 3, "per-session": 6}.get(mode, 2)
+    if mode == "per-session":
+        assert [entry.fault for entry in entries] == ["host-relay-refused", "local-bridge-unavailable"]

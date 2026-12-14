@@ -60,8 +60,10 @@ def validate_request(method: str, path: str, body: bytes, model: str) -> bytes:
         payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise RelayError("Inference request is invalid JSON") from exc
-    if not isinstance(payload, dict) or payload.keys() - ALLOWED_FIELDS or payload.get("model") != model:
+    if not isinstance(payload, dict) or payload.keys() - ALLOWED_FIELDS:
         raise RelayError("Inference request contains an unauthorized parameter or model")
+    if payload.get("model") != model:
+        raise RelayError("Inference request contains an unauthorized parameter or model (approved model mismatch)")
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RelayError("Inference requires a nonempty message array")
@@ -118,6 +120,7 @@ def relay_chat(
     timeout: float, cancel: Event, start: Callable[[str], None], write: Callable[[bytes], None],
     observe: Callable[[str, int], None] | None = None,
     cleanup_failure: Callable[[str, Exception], None] | None = None,
+    phase: Callable[[str], None] = lambda _: None,
 ) -> int:
     """Stream Ollama bytes to a trusted sink. Errors contain no upstream response body."""
     host, port = loopback(endpoint)
@@ -140,7 +143,9 @@ def relay_chat(
     response_scope = ExitStack()
     failed = False
     try:
+        phase("upstream.connect")
         connection.connect()
+        phase("upstream.exchange")
         transport = connection.sock
         if transport is None:
             raise RelayError("Ollama connection did not expose a socket")

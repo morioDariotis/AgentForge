@@ -57,9 +57,12 @@ def _display(preview, package):
     print(f"Review all package files at the specified directory before approving. Tasks: {len(package.order)}")
     print(f"Time budget {preview.max_seconds} s · {preview.attempt_seconds} s per worker · offline gates")
     print(f"Each generated file is limited to {preview.write_bytes} bytes. Infrastructure policy: {preview.infrastructure}.")
-    if preview.infrastructure == "retry-settled-once":
+    if preview.infrastructure in ("retry-settled-once", "retry-provider-and-pipe"):
         print("One replacement launch is allowed after a verified settled host pipe-close fault."
               " It uses the same model and starting snapshot, with a separate retry budget.")
+    if preview.infrastructure in ("retry-provider", "retry-provider-and-pipe"):
+        print("Provider recovery allows one replacement per task and at most two per session after"
+              " a proven settled local connection failure. The exact model and starting snapshot remain bound.")
     print(f"Coding image {preview.settings.coding.id} · OpenCode {preview.settings.coding.opencode}")
     if preview.settings.verifier:
         print(f"Verifier image {preview.settings.verifier.id}")

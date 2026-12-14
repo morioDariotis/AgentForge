@@ -1,13 +1,16 @@
 """Container-side HTTP bridge. Its standard streams carry frames exclusively."""
 
+import json
 import struct
 import sys
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import BinaryIO
 
 HEADER = struct.Struct("!cII")
 FRAME_LIMITS = {b"Q": 128 * 1024, b"H": 32, b"D": 8192, b"E": 160, b"Z": 0}
 CHAT_PATH = "/v1/chat/completions"
+EVENT_PREFIX = "AF05_BRIDGE "
 
 
 class ProtocolError(ValueError):
@@ -45,8 +48,19 @@ def send(stream: BinaryIO, kind: bytes, identifier: int, payload: bytes = b"") -
     stream.flush()
 
 
-def serve(port: int, reader: BinaryIO, writer: BinaryIO) -> None:
+def bridge_event(event: str, **fields: int) -> None:
+    print(EVENT_PREFIX + json.dumps({"event": event, **fields}, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
+def serve(port: int, reader: BinaryIO, writer: BinaryIO, *, emit: Callable[..., None] = bridge_event) -> None:
     sequence = 0
+    events = 0
+
+    def observe(event: str, **fields: int) -> None:
+        nonlocal events
+        if events < 64:
+            events += 1
+            emit(event, **fields)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -55,11 +69,21 @@ def serve(port: int, reader: BinaryIO, writer: BinaryIO) -> None:
         def log_message(self, *_):
             pass
 
+        def send_error(self, code, message=None, explain=None):
+            # Keep request targets and headers out of stderr, even for malformed HTTP.
+            if code == 501:
+                observe("route_rejected", status=501)
+            try:
+                super().send_error(code)
+            except (ConnectionError, TimeoutError):
+                observe("client_disconnected")
+
         def do_POST(self):
             nonlocal sequence
             self.close_connection = True
             lengths = self.headers.get_all("Content-Length", ())
             if self.path != CHAT_PATH or self.headers.get("Transfer-Encoding") is not None:
+                observe("route_rejected", status=403)
                 self.send_error(403)
                 return
             if len(lengths) != 1 or len(lengths[0]) > 6 or not lengths[0].isascii() or not lengths[0].isdigit():
@@ -69,30 +93,60 @@ def serve(port: int, reader: BinaryIO, writer: BinaryIO) -> None:
             if not 0 < length <= FRAME_LIMITS[b"Q"]:
                 self.send_error(413)
                 return
-            body = _read(self.rfile, length)
+            try:
+                body = _read(self.rfile, length)
+            except (ProtocolError, ConnectionError, TimeoutError):
+                observe("client_disconnected")
+                return
             sequence += 1
-            send(writer, b"Q", sequence, body)
+            observe("request", sequence=sequence)
+            try:
+                send(writer, b"Q", sequence, body)
+            except OSError:
+                raise ProtocolError("Inference request pipe write failed") from None
             streaming = False
+            connected = True
+
+            def deliver(write: Callable[..., object], value: str | bytes) -> None:
+                nonlocal connected
+                if connected:
+                    try:
+                        write(value)
+                    except (ConnectionError, TimeoutError):
+                        connected = False
+                        observe("client_disconnected", sequence=sequence)
+
+            def headers(content_type: str) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            # Drain the response frames even if the HTTP client leaves. Only Z or E
+            # lets the next request reuse the single-flight duplex stream safely.
             while True:
-                frame = receive(reader)
+                try:
+                    frame = receive(reader)
+                except OSError:
+                    raise ProtocolError("Inference response pipe read failed") from None
                 if frame is None or frame[1] != sequence:
                     raise ProtocolError("Missing or mismatched inference response")
                 kind, _, payload = frame
                 if kind == b"E":
-                    if not streaming:
-                        self.send_error(502, "Local inference refused")
+                    observe("relay_failed", sequence=sequence, status=502)
+                    if not streaming and connected:
+                        self.send_error(502)
                     return
                 if not streaming and kind == b"H" and payload in (b"text/event-stream", b"application/json"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", payload.decode("ascii"))
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
+                    deliver(headers, payload.decode("ascii"))
                     streaming = True
                 elif streaming and kind == b"D" and payload:
-                    self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+                    deliver(self.wfile.write, f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
                 elif streaming and kind == b"Z":
-                    self.wfile.write(b"0\r\n\r\n")
+                    deliver(self.wfile.write, b"0\r\n\r\n")
+                    event = "response_written" if connected else "response_incomplete"
+                    observe(event, sequence=sequence)
                     return
                 else:
                     raise ProtocolError("Invalid inference response sequence")
@@ -101,7 +155,11 @@ def serve(port: int, reader: BinaryIO, writer: BinaryIO) -> None:
         allow_reuse_address = False
 
         def handle_error(self, request, client_address):
-            raise ProtocolError("Container inference connection failed")
+            if isinstance(sys.exception(), (ConnectionError, TimeoutError)):
+                observe("client_disconnected")
+                return
+            observe("bridge_failed")
+            raise ProtocolError("Container inference protocol failed") from None
 
     with Server(("127.0.0.1", port), Handler) as server:
         print(server.server_port, file=sys.stderr, flush=True)
@@ -109,4 +167,7 @@ def serve(port: int, reader: BinaryIO, writer: BinaryIO) -> None:
 
 
 if __name__ == "__main__":
-    serve(int(sys.argv[1]), sys.stdin.buffer, sys.stdout.buffer)
+    try:
+        serve(int(sys.argv[1]), sys.stdin.buffer, sys.stdout.buffer)
+    except (OSError, ProtocolError):
+        sys.exit(3)

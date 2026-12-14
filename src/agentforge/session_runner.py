@@ -15,6 +15,8 @@ from .development_package import FileCheck
 from .development_session import (
     LOCAL_RELAY,
     InfrastructureRetry,
+    ProviderRetries,
+    ProviderRetry,
     invocation,
     preparation_inputs,
     source_snapshot,
@@ -234,14 +236,10 @@ def _failure(scheduler, record, cancel):
 
 
 def _infrastructure_retry(files, authorization, scheduler, prior):
-    if (authorization.preview.infrastructure != "retry-settled-once" or prior.classification != "infrastructure"
+    policy = authorization.preview.infrastructure
+    if (policy == "stop" or prior.classification != "infrastructure"
             or prior.request is None or prior.approval is None or prior.receipts
             or prior.candidate != prior.request.candidate or prior.paths):
-        return None
-    saved = files.root / "infra-retry.json"
-    reservation = (files.read(saved.name, InfrastructureRetry)
-                   if _entry(saved, directory=False, missing=True) is not None else None)
-    if reservation is not None and reservation.failed_run != prior.id:
         return None
     grant = _check_saved_grant(files, authorization, prior)
     view = scheduler.runtime.view()
@@ -272,8 +270,7 @@ def _infrastructure_retry(files, authorization, scheduler, prior):
             or lifecycle.get("image") != prior.approval.image or lifecycle.get("transport_uncertain") is not False
             or checked.get("run_id") != probe or checked.get("state") != "REMOVED"
             or checked.get("image") != prior.approval.image or checked.get("transport_uncertain") is not False
-            or execution.get("status") != "ERROR" or execution.get("frontend_exit") != 0
-            or execution.get("retryable_close") is not True or execution.get("upstream_state") != "SETTLED"
+            or execution.get("upstream_state") != "SETTLED"
             or execution.get("transport_state") != "COMPLETED" or execution.get("cleanup") != "removed"
             or execution.get("cleanup_failure") is not None):
         return None
@@ -285,8 +282,27 @@ def _infrastructure_retry(files, authorization, scheduler, prior):
         return None
     material = json.dumps([workspace, lifecycle, checked, execution], sort_keys=True, separators=(",", ":"),
                           allow_nan=False).encode()
-    approved = InfrastructureRetry(session=grant.session, failed_run=prior.id, launch=grant.launch,
-                                   lifecycle=hashlib.sha256(material).hexdigest())
+    binding = {"session": grant.session, "failed_run": prior.id, "launch": grant.launch,
+               "lifecycle": hashlib.sha256(material).hexdigest()}
+    fault = execution.get("provider_connection_fault")
+    if policy in ("retry-provider", "retry-provider-and-pipe") and fault in (
+        "host-relay-refused", "local-bridge-unavailable",
+    ) and type(execution.get("frontend_exit")) is int:
+        approved = ProviderRetry(**binding, task=prior.task, fault=fault)
+        entries = files.provider_retries().entries
+        reservation = next((entry for entry in entries if entry.task == prior.task), None)
+        if reservation is None and len(entries) >= 2:
+            return None
+    elif (policy in ("retry-settled-once", "retry-provider-and-pipe") and execution.get("status") == "ERROR"
+          and execution.get("frontend_exit") == 0 and execution.get("retryable_close") is True):
+        approved = InfrastructureRetry(**binding)
+        saved = files.root / "infra-retry.json"
+        reservation = (files.read(saved.name, InfrastructureRetry)
+                       if _entry(saved, directory=False, missing=True) is not None else None)
+    else:
+        return None
+    if reservation is not None and reservation.failed_run != prior.id:
+        return None
     if reservation is not None and reservation != approved:
         raise GateError("Reserved infrastructure retry no longer matches the original execution evidence")
     return approved
@@ -342,9 +358,15 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
                 if (prior.request.profile != selected or prior.request.candidate.sha != expected_start
                         or _entry(journal / "paused", directory=False, missing=True) is not None):
                     raise GateError("Infrastructure retry would change the approved profile or snapshot, or is paused")
-                files.save("infra-retry.json", infra)
+                if isinstance(infra, ProviderRetry):
+                    entries = files.provider_retries().entries
+                    if infra not in entries:
+                        files.save("provider-retries.json", ProviderRetries(entries=(*entries, infra)))
+                    emit(f"Provider recovery after {prior.id} ({infra.fault}) using {selected.model}")
+                else:
+                    files.save("infra-retry.json", infra)
+                    emit(f"Infrastructure retry 1/1 after {prior.id} using {selected.model}")
                 scheduler.resume(prior.id, expected_start, authorization.derive("infra-retry", fingerprint(infra)))
-                emit(f"Infrastructure retry 1/1 after {prior.id} using {selected.model}")
             scheduler.authorize_task(task, authorization.derive("task", task))
             window = scheduler.prepare("step", task=task, start=start, repair=repair)
         if window.stage != "prepared":
@@ -353,6 +375,7 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             raise GateError("Repair was not prepared from the exact failed candidate")
         if infra and (window.request.candidate != prior.request.candidate
                       or window.request.profile != prior.request.profile
+                      or window.approval.identity != prior.approval.identity
                       or window.request.dependencies != prior.request.dependencies):
             raise GateError("Infrastructure retry differs from the original profile, dependencies or starting snapshot")
         if frontier and (dict(window.request.dependencies)[frontier.task].candidate != frontier.candidate

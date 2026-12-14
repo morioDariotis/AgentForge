@@ -198,6 +198,7 @@ def report(files, authorization, package, progress, scheduler=None):
     retry_path = files.root / "infra-retry.json"
     retry = (files.read(retry_path.name, InfrastructureRetry)
              if _entry(retry_path, directory=False, missing=True) is not None else None)
+    provider_retries = files.provider_retries().entries
     if scheduler:
         view = scheduler.runtime.view()
         journal = Path(view.repository) / ".git" / "agentforge-scheduler"
@@ -219,9 +220,11 @@ def report(files, authorization, package, progress, scheduler=None):
                     "classification": record.classification, "coding_seconds": diagnostics.get("duration_seconds"),
                     "usage": record.result.usage.model_dump() if record.result and record.result.usage else None,
                     "gates": gates, "diagnostic_category": diagnostics.get("category"),
+                    "provider_errors": diagnostics.get("provider_errors", []),
                     "transport_evidence": {key: diagnostics[key] for key in (
                         "frontend_exit", "provider_exit", "transport", "cleanup", "inference", "upstream_state",
                         "upstream_finished", "transport_failures", "pipe_cleanup", "cleanup_failure",
+                        "bridge", "bridge_events", "provider_connection_fault",
                     ) if key in diagnostics},
                 })
             tasks.append(row)
@@ -243,12 +246,17 @@ def report(files, authorization, package, progress, scheduler=None):
             "deadline": authorization.deadline.isoformat(), "max_seconds": authorization.preview.max_seconds,
             "stop_policy": authorization.preview.infrastructure,
             "infrastructure_retry_reserved_for": retry.failed_run if retry else None,
+            "provider_retries": [{"task": entry.task, "after": entry.failed_run, "fault": entry.fault}
+                                 for entry in provider_retries],
             "tasks": tasks, "final_gates": final, "results": operations}
     lines = [f"# AgentForge session {data['session']}", "", f"{progress.outcome} · {progress.reason}", "",
              f"Package {data['package']} · {data['package_digest']}", f"Source {data['source']} at {data['source_baseline']}",
              f"Preparation {progress.preparation or 'unavailable'}", ""]
     if retry:
         lines += [f"Infrastructure retry allowance 1/1 reserved after attempt {retry.failed_run}.", ""]
+    if provider_retries:
+        lines += [f"Provider recovery reserved {len(provider_retries)}/2 session allowances."]
+        lines += [f"- {entry.task} after {entry.failed_run} ({entry.fault})" for entry in provider_retries]
     for row in tasks:
         lines += [f"## {row['id']} · {row['title']}", row["objective"],
                   f"{row['state']} · {len(row['attempts'])} attempts"]
@@ -258,6 +266,18 @@ def report(files, authorization, package, progress, scheduler=None):
                          f"coding {attempt['coding_seconds'] if attempt['coding_seconds'] is not None else 'unknown'} s · "
                          f"tokens {'unknown' if not usage else str(usage)}")
             transport = attempt["transport_evidence"]
+            for error in attempt["provider_errors"]:
+                description = " · ".join(str(error[field]) for field in ("code", "name", "routing", "http_status", "message")
+                                         if field in error)
+                lines.append(f"  - Provider error · {description or error['capture']}")
+            if transport.get("provider_connection_fault"):
+                lines.append(f"  - Observed connection failure · {transport['provider_connection_fault']}")
+            for event in transport.get("bridge_events", ()):
+                if event["event"] not in ("request", "response_written", "provider_started"):
+                    sequence = f" · request {event['sequence']}" if "sequence" in event else ""
+                    status = f" · HTTP {event['status']}" if "status" in event else ""
+                    exit_code = f" · exit {event['exit']}" if "exit" in event else ""
+                    lines.append(f"  - Bridge · {event['event']}{sequence}{status}{exit_code}")
             for failure in transport.get("transport_failures", ()):
                 lines.append(f"  - {failure['operation']} · {failure['exception']} · errno {failure['errno']} · "
                              f"winerror {failure['winerror']} · {failure['message']}")

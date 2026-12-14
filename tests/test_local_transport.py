@@ -164,6 +164,21 @@ def test_incomplete_forwarded_request_remains_uncertain_after_child_exit(tmp_pat
     assert [issue["operation"] for issue in result.failures] == ["upstream.exchange", "stderr.close"]
 
 
+def test_refused_host_connect_records_stage_before_any_forwarding(tmp_path, monkeypatch, synthetic_upstream):
+    server, requests = synthetic_upstream
+
+    def refuse(_):
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "synthetic private endpoint")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", refuse)
+    result = attach(tmp_path, server)
+    issue, = result.failures
+    assert issue["operation"] == "upstream.connect" and issue["errno"] == errno.ECONNREFUSED
+    assert result.process_state == "COMPLETED" and result.upstream_state == "SETTLED" and not requests
+    assert (result.inference["received"], result.inference["authorized"], result.inference["forwarded"]) == (1, 1, 0)
+    assert "private endpoint" not in repr(result.failures)
+
+
 def test_progress_failure_preserves_counters_and_prohibits_retry(tmp_path, synthetic_upstream):
     server, _ = synthetic_upstream
 

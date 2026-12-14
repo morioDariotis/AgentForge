@@ -54,3 +54,33 @@ def test_http_status_survives_persisted_diagnostics(tmp_path):
     assert public["provider_errors"][1]["capture"] == "missing"
     assert public["provider_errors"][3]["capture"] == "truncated"
     assert all(public["capture"][key] == 1 for key in ("malformed", "oversized", "truncated"))
+
+
+def test_bridge_and_provider_records_exclude_arbitrary_provider_data(tmp_path):
+    docker = import_module("agentforge.docker_backend")
+    writer = docker.DockerBackend(tmp_path / "docker.exe", tmp_path)
+    raw = (event({"data": {"message": "sensitive material with no key-shaped pattern", "providerID": "other-provider",
+                           "statusCode": 401}, "code": "some-private-code"})
+           + b'AF05_BRIDGE {"event":"route_rejected","status":403,"url":"https://example.test/private"}\n'
+             b'AF05_BRIDGE {"event":"client_disconnected","sequence":2}\n'
+             b'AF05_BRIDGE {"event":"bridge_exited_early","exit":23}\nAF03_PROVIDER_EXIT 1\n')
+    writer._write_diagnostics(tmp_path, transport.AttachedResult("EXITED", 1, stderr=raw, process_state="COMPLETED"),
+                              "removed")
+    record = (tmp_path / "execution.json").read_text(encoding="utf-8")
+    assert not any(token in record for token in ("sensitive material", "example.test", "other-provider", "private-code"))
+    public = diagnostics.public_diagnostics(json.loads(record))
+    assert public["provider_errors"] == [{"type": "error", "capture": "captured", "http_status": 401,
+                                         "routing": "unexpected-provider",
+                                         "message": "Provider reported an unclassified error"}]
+    assert public["bridge_events"] == [{"event": "client_disconnected", "sequence": 2},
+                                       {"event": "bridge_exited_early", "exit": 23}]
+
+
+def test_bare_provider_refusal_is_not_a_recoverable_connection_proof():
+    raw = event({"message": "ECONNREFUSED: Unable to connect"}) + b"AF03_PROVIDER_EXIT 1\n"
+    result = transport.AttachedResult(
+        "EXITED", 1, stderr=raw, process_state="COMPLETED", upstream_state="SETTLED", upstream_finished=4,
+        pipe_cleanup=dict.fromkeys(transport.PIPE_NAMES, "closed"), inference={"forwarded": 4, "completed": 4},
+    )
+    errors, _, _, code = diagnostics.attached_events(raw)
+    assert diagnostics.provider_connection_fault(result, errors, [], code) is None

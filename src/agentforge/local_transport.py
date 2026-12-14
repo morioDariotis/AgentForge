@@ -316,7 +316,7 @@ def dispatch(
             phase("upstream.exchange")
             relay_chat(
                 endpoint, model, "POST", CHAT_PATH, body, timeout=min(300, deadline - time.monotonic()),
-                cancel=cancel, observe=observe, start=start, write=write, cleanup_failure=cleanup_failure,
+                cancel=cancel, observe=observe, start=start, write=write, cleanup_failure=cleanup_failure, phase=phase,
             )
         except RelayError as exc:
             try:

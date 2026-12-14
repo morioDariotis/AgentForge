@@ -11,7 +11,14 @@ from pathlib import Path
 from threading import Event
 from time import sleep
 
-from .diagnostics import attached_events, failure_category, safe_text
+from .diagnostics import (
+    attached_events,
+    bridge_events,
+    failure_category,
+    persisted_provider_errors,
+    provider_connection_fault,
+    safe_text,
+)
 from .gate_engine import LocalExecutor, ProcessResult
 from .local_model_identity import LocalIdentity, observe_identity
 from .local_transport import AttachedResult, describe_failure, supervise
@@ -368,6 +375,7 @@ class DockerBackend:
         result = result or ProcessResult("ERROR", detail="Attached execution interrupted before result",
                                          process_state="UNCERTAIN")
         errors, counts, bridge, provider_exit = attached_events(result.stderr)
+        lifecycle = bridge_events(result.stderr)
         if result.status == "LIMIT":
             counts["truncated"] += 1
         self._store(folder / "execution.json", {
@@ -376,7 +384,10 @@ class DockerBackend:
             "failure_stage": "attached_execution" if result.status != "EXITED" or result.exit_code else None,
             "reason": safe_text(result.detail), "category": failure_category(result, errors, provider_exit),
             "event_counts": counts,
-            "bridge": bridge, "provider_errors": errors, "inference": getattr(result, "inference", None),
+            "bridge": bridge, "provider_errors": persisted_provider_errors(errors),
+            "inference": getattr(result, "inference", None),
+            "bridge_events": lifecycle,
+            "provider_connection_fault": provider_connection_fault(result, errors, lifecycle, provider_exit),
             "transport_state": result.process_state, "cleanup": cleanup,
             "transport_failures": list(getattr(result, "failures", ())),
             "pipe_cleanup": getattr(result, "pipe_cleanup", {}),
