@@ -1,0 +1,19 @@
+schema_version = 1
+package_id = "report-pipeline"
+name = "report-pipeline development package"
+version = "1.1"
+repository = "AF05-report-source"
+baseline = "da78fc0d4c5ae4c392470cc6a34fb3485c9cc603"
+integration = "local-result-branch"
+
+[files]
+"ACCEPTANCE.md" = "e378e0482a1fce2691af647a3b40d7cb2c35e11b43e424739f312358640ad9f5"
+"ARCHITECTURE.md" = "dc1cf7f9a7aac90f14865a1c7780309c105f6cf51df4e45684344f625acd5a2e"
+"gates.json" = "1501af18c27c29d749e471a6ebd1bcb760da534cd7ca348d979587765125837b"
+"plan.json" = "7cda10a784f782b0e6bf33822dd4a66e9db6254e37fca0af771af1c7146675ca"
+"tasks/T01.md" = "324ef8faec733191a3000e0b4941941e55ff80ab58c7c474323c11b497857c11"
+"tasks/T02.md" = "0e9e28d72ba3171b532820aff3c652cc84a41a0169dca79be061ee77e6ff315b"
+"tasks/T03.md" = "b98332b6b1d36a1e97261d77dc2342545b8e3fef46242660012b72a68a306475"
+"tasks/T04.md" = "5ae2173bd731c173acff3e5a812f7480b0ff2c7c6f45fe8ef82bf2134bd9ae1c"
+"tasks/T05.md" = "e922e0166804100bfedb78a28189d2b50cc41c36e8d13a266564732df5612b79"
+"verification/test_report_contract.py" = "bcc0923d6399f73b9b18a1299e4c53279d17eaaaa1705e530cecae44aebe9a3c"

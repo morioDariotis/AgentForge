@@ -23,6 +23,7 @@ native_tools = import_module("agentforge.native_tools")
 native_fixture = import_module("test_native_worker")
 MODULES = import_module("test_development_session").MODULES
 PACKAGE = Path(__file__).resolve().parents[1] / "examples/af05/report-pipeline"
+LINT_PACKAGE = PACKAGE.with_name("report-pipeline-1.1")
 VERIFIER = "sha256:004072c9e15efd7173f5fb7ca8318972ec52ae3bcc2a9d03ad65077a48a47bab"
 OPENCODE = "sha256:f72ab21bdff3dec1976ff16d435f4da502b249a809567a7ea3905ce87c860c25"
 
@@ -41,15 +42,33 @@ def _source(root):
     return git("rev-parse", "HEAD")
 
 
+def test_lint_package_preserves_original_contracts_and_limits():
+    original, aligned = (development.load_package(path) for path in (PACKAGE, LINT_PACKAGE))
+    assert original.digest == "ea056bed6e90d14763ea8c3e3ac940a7dc222c884b88c94b77e204775aa1f339"
+    assert (original.manifest.version, aligned.manifest.version) == ("1.0", "1.1")
+    assert original.manifest.baseline == aligned.manifest.baseline
+    assert original.order == aligned.order and original.inventory.final == aligned.inventory.final
+    fixture = "verification/test_report_contract.py"
+    assert original.files[fixture] == aligned.files[fixture]
+    for old, new in zip(original.plan.tasks, aligned.plan.tasks, strict=True):
+        assert old == new.model_copy(update={"gates": old.gates, "acceptance": old.acceptance})
+        before, after = original.inventory.tasks[old.id], aligned.inventory.tasks[old.id]
+        assert before.reads == after.reads and before.gates == after.gates[:1]
+        lint, = after.gates[1:]
+        assert (lint.id, lint.kind) == ("lint", "ruff")
+        assert lint.inputs == lint.targets == tuple(old.scope)
+
+
 @pytest.mark.skipif(not os.environ.get("AF05_NATIVE_IMAGE"), reason="requires the reviewed immutable native Docker image")
-def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lint_aligned", [False, True], ids=["original", "lint-aligned"])
+def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_aligned):
     image = os.environ["AF05_NATIVE_IMAGE"]
     source, projects, controls, sessions, probe = [tmp_path / name for name in (
         "AF05-report-source", "projects", "controls", "sessions", "probe",
     )]
     for folder in (source, projects, controls, sessions, probe):
         folder.mkdir()
-    package = development.load_package(PACKAGE)
+    package = development.load_package(LINT_PACKAGE if lint_aligned else PACKAGE)
     baseline = _source(source)
     assert baseline == package.manifest.baseline == "da78fc0d4c5ae4c392470cc6a34fb3485c9cc603"
     docker = Path(shutil.which("docker")).resolve(strict=True)
@@ -90,12 +109,20 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
                 if index == 0:
                     starts.append((task_id, model))
                     attempts[task_id, model] += 1
+                    if lint_aligned and task_id == "T02" and len(starts) in (3, 4):
+                        gate = next(row for row in task["context"] if row["source"].startswith("gate:lint:"))
+                        source_context = next(row for row in task["context"] if row["source"] == target)
+                        assert "F401" in gate["text"] and "from collections import Counter" in source_context["text"]
+                        assert not (files.root / "result.patch").exists()
                 else:
                     assert [row["id"] for row in previous] == [row["tool_call_id"] for row in messages[-len(previous):]]
                 payload = MODULES[target].decode()
                 if task_id == "T02" and model == "fixture-fast":
-                    payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
-                               else "def make_record(name, count):\n    raise ValueError('invalid')\n")
+                    if lint_aligned:
+                        payload = "from collections import Counter\n\n" + payload
+                    else:
+                        payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
+                                   else "def make_record(name, count):\n    raise ValueError('invalid')\n")
                 if index == 0:
                     name, args = ("read_file", {"path": reads[0]}) if reads else ("list_files", {})
                 elif index == 1:
@@ -172,6 +199,19 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
     assert [row["classification"] for row in attempts_report[:4]] == [
         "verification_passed", "candidate_failure", "candidate_failure", "verification_passed",
     ]
+    if lint_aligned:
+        for attempt in attempts_report[1:3]:
+            assert [(gate["gate"], gate["outcome"]) for gate in attempt["gates"]] == [
+                ("contract", "PASS"), ("lint", "FAIL"),
+            ]
+        for attempt in (attempts_report[0], *attempts_report[3:]):
+            assert [(gate["gate"], gate["outcome"]) for gate in attempt["gates"]] == [
+                ("contract", "PASS"), ("lint", "PASS"),
+            ]
+        assert b"from collections import Counter" not in (files.root / "result.patch").read_bytes()
+        assert (files.root / "repo/verification/test_report_contract.py").read_bytes() == package.files[
+            "verification/test_report_contract.py"
+        ]
     assert all(row["transport_evidence"]["native"]["terminal"] == "finished" and row["modified_files"] == 1
                for row in attempts_report)
     assert sum(row["transport_evidence"]["native"]["batches"] for row in attempts_report) == 2
@@ -188,4 +228,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
         report["verified_toolchain"] = preview.native_image.model_dump(mode="json")
         report["removed_lifecycle_records"] = len(lifecycle)
         report["synthetic_request_count"] = len(calls)
-        Path(destination).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        path = Path(destination)
+        if lint_aligned:
+            path = path.with_stem(path.stem + "-lint-aligned")
+        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

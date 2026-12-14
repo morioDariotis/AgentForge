@@ -1,0 +1,211 @@
+{
+  "tasks": {
+    "T01": {
+      "reads": [],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "src/records.py",
+            "verification/test_report_contract.py"
+          ],
+          "targets": [
+            "verification/test_report_contract.py"
+          ],
+          "required_tests": [
+            "verification/test_report_contract.py::test_records"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "src/records.py"
+          ],
+          "targets": [
+            "src/records.py"
+          ]
+        }
+      ]
+    },
+    "T02": {
+      "reads": [
+        "src/records.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "src/records.py",
+            "src/validation.py",
+            "verification/test_report_contract.py"
+          ],
+          "targets": [
+            "verification/test_report_contract.py"
+          ],
+          "required_tests": [
+            "verification/test_report_contract.py::test_validation"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "src/validation.py"
+          ],
+          "targets": [
+            "src/validation.py"
+          ]
+        }
+      ]
+    },
+    "T03": {
+      "reads": [
+        "src/records.py",
+        "src/validation.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "src/records.py",
+            "src/validation.py",
+            "src/metrics.py",
+            "verification/test_report_contract.py"
+          ],
+          "targets": [
+            "verification/test_report_contract.py"
+          ],
+          "required_tests": [
+            "verification/test_report_contract.py::test_metrics"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "src/metrics.py"
+          ],
+          "targets": [
+            "src/metrics.py"
+          ]
+        }
+      ]
+    },
+    "T04": {
+      "reads": [
+        "src/records.py",
+        "src/validation.py",
+        "src/metrics.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "src/records.py",
+            "src/validation.py",
+            "src/metrics.py",
+            "src/report.py",
+            "verification/test_report_contract.py"
+          ],
+          "targets": [
+            "verification/test_report_contract.py"
+          ],
+          "required_tests": [
+            "verification/test_report_contract.py::test_report"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "src/report.py"
+          ],
+          "targets": [
+            "src/report.py"
+          ]
+        }
+      ]
+    },
+    "T05": {
+      "reads": [
+        "src/records.py",
+        "src/validation.py",
+        "src/metrics.py",
+        "src/report.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "src/records.py",
+            "src/validation.py",
+            "src/metrics.py",
+            "src/report.py",
+            "src/api.py",
+            "verification/test_report_contract.py"
+          ],
+          "targets": [
+            "verification/test_report_contract.py"
+          ],
+          "required_tests": [
+            "verification/test_report_contract.py::test_api"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "src/api.py"
+          ],
+          "targets": [
+            "src/api.py"
+          ]
+        }
+      ]
+    }
+  },
+  "final": [
+    {
+      "id": "integration",
+      "kind": "pytest",
+      "inputs": [
+        "src/records.py",
+        "src/validation.py",
+        "src/metrics.py",
+        "src/report.py",
+        "src/api.py",
+        "verification/test_report_contract.py"
+      ],
+      "targets": [
+        "verification/test_report_contract.py"
+      ],
+      "required_tests": [
+        "verification/test_report_contract.py::test_api"
+      ]
+    },
+    {
+      "id": "lint",
+      "kind": "ruff",
+      "inputs": [
+        "src/records.py",
+        "src/validation.py",
+        "src/metrics.py",
+        "src/report.py",
+        "src/api.py"
+      ],
+      "targets": [
+        "src/records.py",
+        "src/validation.py",
+        "src/metrics.py",
+        "src/report.py",
+        "src/api.py"
+      ]
+    }
+  ]
+}
