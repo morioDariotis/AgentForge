@@ -39,7 +39,7 @@ from .gate_spec import (
 from .isolated_verifier import DockerVerifier
 from .local_approval import reserve_approval
 from .local_model_identity import LocalIdentity, observe_identity
-from .native_diagnostics import native_events, native_summary
+from .native_diagnostics import native_events, native_summary, operations
 from .native_limits import MAX_CONTEXT_TOKENS, request_budget
 from .native_worker import CORRECTIONS, MODEL_FAILURES, initial_messages, request_bytes
 from .ollama_relay import RelayError
@@ -272,7 +272,8 @@ class DockerAdapter:
                               else self.backend.toolchain(image))
         identity = observe_identity(endpoint, request.profile.model.removeprefix("ollama/"))
         if self.executor == "native":
-            content = initial_messages(prompt, self._native_reads(request), writes)
+            content = initial_messages(prompt, self._native_reads(request), writes,
+                                       {name: len(blob) for name, blob in files.items()})
             if len(request_bytes(identity.model, content)) > request_budget(identity.context_length):
                 raise UnsupportedOperation("Bound native task and repair context does not fit the approved model")
             cli = CliProbe(executable="/opt/agentforge/native_worker.py", version=f"native v{version}", flags=("duplex",))
@@ -491,10 +492,10 @@ class NativeLocalAdapter(DockerAdapter):
             if summary["prompt_tokens"] is not None or summary["completion_tokens"] is not None:
                 usage = Usage(input_tokens=summary["prompt_tokens"], output_tokens=summary["completion_tokens"])
             for entry in summary["events"]:
-                if entry.get("tool"):
-                    result = f" · {entry['error']}" if entry.get("error") else ""
+                for operation in operations(entry):
+                    result = f" · {operation['error']}" if operation.get("error") else ""
                     with suppress(Exception):
-                        sink.send("progress", f"Turn {entry['turn']} · {entry['tool']}{result}")
+                        sink.send("progress", f"Turn {entry['turn']} · {operation['tool']}{result}")
         if ((observation.status, observation.exit_code, reason) == ("EXITED", 0, "finished")
                 and summary["calls"].get("finish") == 1
                 and getattr(observation, "inference", {}).get("completed") == len(summary["events"]) - 1):

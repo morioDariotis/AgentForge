@@ -1,7 +1,9 @@
 """Native worker limits shared by host preflight and the offline image."""
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 MAX_TURNS = 12
+MAX_BATCH = 4
+MAX_TOOL_CALLS = 24
 REQUEST_BYTES = 16_384
 RESPONSE_BYTES = 65_536
 OUTPUT_TOKENS = 1024

@@ -279,6 +279,9 @@ def report(files, authorization, package, progress, scheduler=None):
                 lines.append(f"  - Native {attempt['implementation']} · {native['terminal'] or 'termination unknown'} · "
                              f"tools {native['calls']} · failures {native['failures']} · "
                              f"model ms {native['model_ms']} · tool ms {native['tool_ms']}")
+                if "turns" in native:
+                    lines.append(f"  - Turns {native['turns']} · batches {native['batches']} · "
+                                 f"skipped calls {native['skipped']} · protocol corrections {native['corrections']}")
             for error in attempt["provider_errors"]:
                 description = " · ".join(str(error[field]) for field in ("code", "name", "routing", "http_status", "message")
                                          if field in error)

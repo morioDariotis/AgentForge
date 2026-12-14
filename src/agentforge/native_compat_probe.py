@@ -46,8 +46,9 @@ def inspect(raw, model):
                 {"call": describe(call), "function": describe(call.get("function") if isinstance(call, dict) else None)}
                 for call in calls[:4]
             ]
-        call, _, _ = normalize(choice, message, set(), 1)
-        report["id_normalized"] = call["id"] != calls[0].get("id")
+        batch = normalize(choice, message, set(), 1)
+        report["id_normalized"] = any(call["id"] != original.get("id")
+                                      for (call, _, _), original in zip(batch, calls, strict=True))
         report["rule"] = None
     except WorkerStop as exc:
         report["rule"] = str(exc)
@@ -75,7 +76,7 @@ def main():
             raise RelayError("Local model identity changed during consent")
         prompt = packed({"task": "probe", "objective": "Read the synthetic fixture input.txt using read_file.",
                          "acceptance": ["Use exactly one read_file call."], "purpose": "Inspect fixture", "context": []})
-        body = request_bytes(args.model, initial_messages(prompt, ("input.txt",), ()))
+        body = request_bytes(args.model, initial_messages(prompt, ("input.txt",), (), {"input.txt": 0}))
         if len(body) > request_budget(identity.context_length):
             raise RelayError("Probe exceeds the model context budget")
         raw = bytearray()

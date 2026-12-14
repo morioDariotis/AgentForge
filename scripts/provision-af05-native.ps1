@@ -24,7 +24,7 @@ foreach ($file in @('native_limits.py', 'native_tools.py', 'native_worker.py', '
     Copy-Item -LiteralPath (Join-Path $repo "src/agentforge/$file") -Destination $context
 }
 $temporaryBase = "localhost/agentforge-af05-native-python:$id"
-$tag = "agentforge-af05-native:1.0.1-$id"
+$tag = "agentforge-af05-native:1.0.2-$id"
 & $docker --context default image tag $baseId $temporaryBase
 if ($LASTEXITCODE) { throw 'Could not tag the exact local base.' }
 try {

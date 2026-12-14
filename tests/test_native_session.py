@@ -83,14 +83,15 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
                 assert model in reviewed.chain
                 task = json.loads(messages[1]["content"])
                 task_id = task["task"]
-                target, = task["write_paths"]
-                reads = [path for path in task["read_paths"] if path != target]
-                index = (len(messages) - 2) // 2
+                target, = (row["path"] for row in task["workspace"] if row["write"])
+                reads = [row["path"] for row in task["workspace"] if row["read"] and row["path"] != target]
+                index = sum(row["role"] == "assistant" for row in messages)
+                previous = next((row["tool_calls"] for row in reversed(messages) if row["role"] == "assistant"), [])
                 if index == 0:
                     starts.append((task_id, model))
                     attempts[task_id, model] += 1
                 else:
-                    assert messages[-2]["tool_calls"][0]["id"] == messages[-1]["tool_call_id"]
+                    assert [row["id"] for row in previous] == [row["tool_call_id"] for row in messages[-len(previous):]]
                 payload = MODULES[target].decode()
                 if task_id == "T02" and model == "fixture-fast":
                     payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
@@ -99,7 +100,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
                     name, args = ("read_file", {"path": reads[0]}) if reads else ("list_files", {})
                 elif index == 1:
                     if reads:
-                        assert json.loads(messages[-1]["content"])["text"] == MODULES[reads[0]].decode()
+                        assert json.loads(messages[-len(previous)]["content"])["text"] == MODULES[reads[0]].decode()
                     if task_id == "T03":
                         payload = payload.replace("return counts", "return counts  # refine")
                     name, args = "write_file", {"path": target, "content": payload}
@@ -109,6 +110,11 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
                     name, args = "finish", {}
                 calls.append((task_id, model, name))
                 tool_response = native_fixture.ollama_answer(index + 1, name, args, model=model)
+                if index == 0 and task_id in ("T03", "T05"):
+                    tool_response["choices"][0]["message"]["tool_calls"].append({
+                        "id": "second", "index": 1, "type": "function",
+                        "function": {"name": "list_files", "arguments": {}},
+                    })
                 if index == 1:
                     tool_response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = args
                 output = json.dumps(tool_response).encode()
@@ -168,6 +174,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
     ]
     assert all(row["transport_evidence"]["native"]["terminal"] == "finished" and row["modified_files"] == 1
                for row in attempts_report)
+    assert sum(row["transport_evidence"]["native"]["batches"] for row in attempts_report) == 2
     assert sum(row["usage"]["input_tokens"] for row in attempts_report) == 22 * 30
     assert sum(row["usage"]["output_tokens"] for row in attempts_report) == 22 * 10
     assert report["results"][0]["application_paths"] == sorted(MODULES)

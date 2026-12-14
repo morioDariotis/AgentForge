@@ -482,6 +482,12 @@ class Scheduler:
                     raise GateError("Prompt excerpt requires exact repository-read approval")
                 relative_path(name)
                 excerpts.append(read_excerpt(observed.worktree, name))
+            if profile.provider == "native" and previous and previous.failures:
+                # The exact failed snapshot and its dependency events were checked above.
+                repair_paths = sorted((set(previous.paths) & allowed_reads) - set(self.schedule.excerpts.get(chosen.id, ())))
+                for name in repair_paths[:2]:
+                    if self.worktrees._tree_entries(observed.worktree, candidate.sha).get(name):
+                        excerpts.append(read_excerpt(observed.worktree, name, size=2048))
             mandatory = {}
             for name, digest in self.schedule.reviewed_context.get(chosen.id, {}).items():
                 if (approval.decision.source != "session-policy" or not name.startswith("af-package/")

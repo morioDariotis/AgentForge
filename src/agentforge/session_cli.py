@@ -16,7 +16,14 @@ from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
 from .laboratory import desktop_state
 from .local_transport import DIAGNOSTIC_WIRE_BYTES
-from .native_limits import MAX_TURNS, OUTPUT_TOKENS, RESPONSE_BYTES, request_budget
+from .native_limits import (
+    MAX_BATCH,
+    MAX_TOOL_CALLS,
+    MAX_TURNS,
+    OUTPUT_TOKENS,
+    RESPONSE_BYTES,
+    request_budget,
+)
 from .native_tools import TOOL_BYTES
 from .repository import _directory, _entry, inspect_repository
 from .runtime import Review, RuntimeStore
@@ -69,7 +76,8 @@ def _display(preview, package):
     if preview.native_image:
         print(f"Executor native {preview.native_image.version} · {preview.coding_image} · {preview.native_image.digest}")
         print(f"Native limits · {MAX_TURNS} requests · {OUTPUT_TOKENS} output tokens per request · "
-              f"{RESPONSE_BYTES} response bytes · {TOOL_BYTES} tool response bytes")
+              f"{RESPONSE_BYTES} response bytes · {TOOL_BYTES} tool response bytes · "
+              f"{MAX_BATCH} calls per response · {MAX_TOOL_CALLS} call slots per attempt")
     else:
         print(f"Executor OpenCode {preview.settings.coding.opencode} · {preview.coding_image}")
     print(f"Diagnostic limits · {DIAGNOSTIC_WIRE_BYTES} wire bytes · {preview.output_bytes} compact bytes")

@@ -62,7 +62,7 @@ def test_protocol_feedback_is_distinct_from_gate_failures(prompt_input, mode):
     attempt = builder.AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20,
                                   protocol_failure="invalid_call_count")
     prompt = json.loads(builder.build_prompt(mode, task, binding, limit=2048, prior_attempts=(attempt,)).prompt)
-    assert prompt["protocol_feedback"] == {"rule": "invalid_call_count", "correction": "Return exactly one tool call."}
+    assert prompt["protocol_feedback"] == {"rule": "invalid_call_count", "correction": "Return one to four tool calls."}
     assert "gate failures" not in prompt["purpose"]
 
 

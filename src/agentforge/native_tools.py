@@ -27,6 +27,7 @@ else:
 
 TOOL_BYTES = 3072
 PROTECTED = frozenset(("verification", "af-package", "tests"))
+EDIT_TOOLS = frozenset(("write_file", "replace_text"))
 
 
 class ToolError(ValueError):
@@ -72,6 +73,13 @@ def _json_size(value):
     return len(json.dumps(value, separators=(",", ":")).encode("ascii"))
 
 
+def inventory(reads, writes, sizes=None):
+    # Session preflight reserves the largest possible size field for future prerequisite files.
+    return [{"path": name, "read": name in reads, "write": name in writes,
+             "exists": sizes is None or name in sizes, "bytes": MAX_FILE if sizes is None else sizes.get(name)}
+            for name in sorted(set(reads) | set(writes))]
+
+
 class Workspace:
     def __init__(self, root: Path, reads, writes):
         self.root = root
@@ -115,13 +123,18 @@ class Workspace:
             raise ToolError("unsafe_file")
         return value
 
-    def _store(self, name, content):
+    @staticmethod
+    def _write_bytes(content):
         try:
             value = content.encode("utf-8", "strict")
         except UnicodeError as exc:
             raise ToolError("invalid_text") from exc
         if len(value) > SESSION_WRITE_MAX:
             raise ToolError("file_limit")
+        return value
+
+    def _store(self, name, content):
+        value = self._write_bytes(content)
         files = {name: value}
         total = len(value)
         for member in self.paths:
@@ -162,13 +175,53 @@ class Workspace:
             elif type(value) is not int or not limits["minimum"] <= value <= limits["maximum"]:
                 raise ToolError("invalid_arguments")
 
-    def invoke(self, tool, args):
+    def validate(self, tool, args):
         self._arguments(tool, args)
         if "path" in args:
             path = args["path"]
             allowed = self.reads if tool == "read_file" else self.writes
             if path not in allowed:
                 raise ToolError("scope")
+        if tool == "replace_text" and (path not in self.reads or not args["old"]):
+            raise ToolError("scope" if path not in self.reads else "invalid_arguments")
+        if tool == "write_file":
+            self._write_bytes(args["content"])
+        if tool == "read_file" and "end_line" in args and args["end_line"] < args.get("start_line", 1):
+            raise ToolError("invalid_range")
+        if tool == "search_text" and (not args["text"] or "\r" in args["text"] or "\n" in args["text"]):
+            raise ToolError("invalid_arguments")
+
+    def sizes(self):
+        return {name: info.st_size for name in self.paths if (info := self._target(name)[1]) is not None}
+
+    def validate_batch(self, calls):
+        edited = set()
+        sizes = None
+        for _, tool, args in calls:
+            self.validate(tool, args)
+            if tool not in EDIT_TOOLS:
+                continue
+            path = args["path"]
+            if path in edited:
+                raise ToolError("conflicting_edits")
+            edited.add(path)
+            if sizes is None:
+                sizes = self.sizes()
+            try:
+                content = args["content"] if tool == "write_file" else self._replacement(**args)
+            except ToolError as exc:
+                if str(exc) in ("missing_file", "missing_match", "ambiguous_match"):
+                    continue  # These are runtime outcomes, with the remaining batch explicitly skipped.
+                raise
+            except UnicodeError as exc:
+                raise ToolError("invalid_text") from exc
+            sizes[path] = len(self._write_bytes(content))
+            # Match the exact compact JSON/base64 workspace bundle encoding, without copying files.
+            if 1 + sum(len(name) + 8 + 4 * ((size + 2) // 3) for name, size in sizes.items()) > MAX_BUNDLE:
+                raise ToolError("workspace_limit")
+
+    def invoke(self, tool, args):
+        self.validate(tool, args)
         try:
             return getattr(self, "_" + tool)(**args)
         except FileNotFoundError as exc:
@@ -190,8 +243,6 @@ class Workspace:
         return result
 
     def _read_file(self, path, start_line=1, end_line=None):
-        if end_line is not None and end_line < start_line:
-            raise ToolError("invalid_range")
         rows = self._bytes(path).decode("utf-8").splitlines(keepends=True)
         end = min(len(rows), start_line + 63, end_line or len(rows))
         result = {"text": "", "start_line": start_line, "next_line": None}
@@ -207,8 +258,6 @@ class Workspace:
         return result
 
     def _search_text(self, text):
-        if not text or "\r" in text or "\n" in text:
-            raise ToolError("invalid_arguments")
         matches = []
         for name in sorted(self.reads):
             if self._target(name)[1] is None:
@@ -224,18 +273,17 @@ class Workspace:
     def _write_file(self, path, content):
         return self._store(path, content)
 
-    def _replace_text(self, path, old, new):
-        if not old:
-            raise ToolError("invalid_arguments")
-        if path not in self.reads:
-            raise ToolError("scope")
+    def _replacement(self, path, old, new):
         content = self._bytes(path).decode("utf-8")
         index = content.find(old)
         if index < 0:
             raise ToolError("missing_match")
         if content.find(old, index + 1) >= 0:
             raise ToolError("ambiguous_match")
-        return self._store(path, content[:index] + new + content[index + len(old):])
+        return content[:index] + new + content[index + len(old):]
+
+    def _replace_text(self, path, old, new):
+        return self._store(path, self._replacement(path, old, new))
 
     @staticmethod
     def _finish():

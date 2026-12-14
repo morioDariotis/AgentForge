@@ -110,13 +110,14 @@ def run_worker(workspace, responses, *, context=16_384):
 
 
 def test_native_loop_pairs_tool_ids_and_corrects_unknown_and_invalid_calls(workspace):
-    responses = [answer(1, "unknown", {}), answer(2, "read_file", {"path": "absent"}),
+    workspace = tools.Workspace(workspace.root, workspace.reads | {"absent.py"}, workspace.writes)
+    responses = [answer(1, "unknown", {}), answer(2, "read_file", {"path": "absent.py"}),
                  answer(3, "read_file", {"path": "readonly.py"}), answer(4, "finish", {}, usage=False)]
     code, events, requests = run_worker(workspace, responses)
     assert code == 0 and events[-1] == {"terminal": "finished"}
     assert events[0]["protocol"] == "unsupported_tool"
     assert events[0]["prompt_tokens"] == 30
-    assert [row["error"] for row in events[1:-1]] == ["scope", None, None]
+    assert [row["error"] for row in events[1:-1]] == ["missing_file", None, None]
     assert "prompt_tokens" not in events[-2]
     final = requests[-1]["messages"]
     assert final[2]["content"] == "Tool protocol unsupported_tool. Choose one tool from the supplied catalog."
@@ -133,10 +134,11 @@ def test_native_loop_pairs_tool_ids_and_corrects_unknown_and_invalid_calls(works
     ("multiple", "unexpected_finish_combination", 2),
 ])
 def test_native_loop_stops_explicitly_without_a_finish(workspace, case, reason, count):
+    workspace = tools.Workspace(workspace.root, workspace.reads | {"absent.py"}, workspace.writes)
     cases = {
         "syntax": [b"improper json"], "model": [answer(1, "finish", {}, model="other")], "claim": [answer(1)],
-        "repeat": [answer(i, "read_file", {"path": "absent"}) for i in range(1, 4)],
-        "failures": [answer(i, "read_file", {"path": str(i)}) for i in range(1, 4)],
+        "repeat": [answer(i, "read_file", {"path": "absent.py"}) for i in range(1, 4)],
+        "failures": [answer(i, "read_file", {"path": "absent.py", "start_line": i}) for i in range(1, 4)],
         "budget": [answer(i, "search_text", {"text": str(i)}) for i in range(1, 13)],
         "context": [], "response": [b"x" * 65_537], "incomplete": [],
         "multiple": [answer(1, "write_file", {"path": "output.py", "content": "illegal"})],
@@ -181,7 +183,7 @@ def test_native_normalizes_ollama_metadata_arguments_and_ids(workspace):
 @pytest.mark.parametrize(("field", "value", "rule"), [
     ("arguments", [], "invalid_arguments_type"), ("arguments", "{", "invalid_arguments_json"),
     ("arguments", "x" * 8193, "arguments_too_large"), ("id", 1, "invalid_call_id"),
-    ("index", 1, "invalid_function_shape"), ("type", "other", "invalid_function_shape"),
+    ("index", 4, "invalid_function_shape"), ("type", "other", "invalid_function_shape"),
     ("finish_reason", "unrecognized", "invalid_finish_reason"),
 ])
 def test_native_refuses_unsupported_shapes_and_repeats_once(workspace, field, value, rule):
@@ -209,3 +211,91 @@ def test_compat_probe_reports_structure_without_values():
     assert report["calls"][0]["function"]["fields"]["arguments"] == "str"
     assert report["message"]["other_fields"] == 1
     assert not any(value in repr(report) for value in ("argument-value", "arbitrary-private-field", "private-value"))
+
+
+def batch_response(*tools_and_args):
+    doc = ollama_answer(1, *tools_and_args[0])
+    doc["choices"][0]["message"]["tool_calls"] = [
+        {"index": index, "id": "same_id", "type": "function", "function": {"name": name, "arguments": args}}
+        for index, (name, args) in enumerate(tools_and_args)
+    ]
+    return json.dumps(doc).encode()
+
+
+def test_native_batch_executes_in_order_with_accurate_initial_inventory(workspace):
+    batch = batch_response(
+        ("read_file", {"path": "output.py"}), ("read_file", {"path": "readonly.py"}),
+        ("write_file", {"path": "output.py", "content": "changed"}), ("write_file", {"path": "fresh.py", "content": "new"}),
+    )
+    code, events, requests = run_worker(workspace, [batch, answer(2, "finish", {})])
+    assert code == 0
+    assert [row["error"] for row in events[0]["operations"]] == [None] * 4
+    task = json.loads(requests[0]["messages"][1]["content"])
+    assert task["workspace"] == [
+        {"path": "fresh.py", "exists": False, "read": False, "write": True, "bytes": None},
+        {"path": "output.py", "exists": True, "read": True, "write": True, "bytes": 15},
+        {"path": "readonly.py", "exists": True, "read": True, "write": False, "bytes": 10},
+    ]
+    assistant, *results = requests[1]["messages"][2:]
+    ids = [row["id"] for row in assistant["tool_calls"]]
+    assert len(set(ids)) == 4 and [row["tool_call_id"] for row in results] == ids
+    assert json.loads(results[0]["content"])["text"] == "first\nold\nlast\n"
+    assert (workspace.root / "output.py").read_text() == "changed"
+    assert (workspace.root / "fresh.py").read_text() == "new"
+
+
+@pytest.mark.parametrize(("invalid", "reason"), [
+    (("write_file", {"path": "readonly.py", "content": "forbidden"}), "scope"),
+    (("write_file", {"path": "fresh.py", "content": 1}), "invalid_arguments"),
+    (("write_file", {"path": "output.py", "content": "conflict"}), "conflicting_edits"),
+    (("finish", {}), "unexpected_finish_combination"),
+])
+def test_native_batch_prevalidates_every_call_before_mutation(workspace, invalid, reason):
+    batch = batch_response(("write_file", {"path": "output.py", "content": "bad"}), invalid)
+    code, events, requests = run_worker(workspace, [batch, batch])
+    assert code == 20 and events[-1]["terminal"] == reason
+    assert [row["corrected"] for row in events[:-1]] == [True, False]
+    assert len(requests) == 2 and (workspace.root / "output.py").read_bytes() == b"first\nold\nlast\n"
+
+
+def test_native_batch_runtime_error_returns_paired_skips(workspace):
+    workspace = tools.Workspace(workspace.root, workspace.reads | {"absent.py"}, workspace.writes)
+    batch = batch_response(("read_file", {"path": "absent.py"}),
+                           ("write_file", {"path": "output.py", "content": "forbidden after error"}))
+    code, events, requests = run_worker(workspace, [batch, answer(2, "finish", {})])
+    assert code == 0  # A separate finish only permits the independent verifier to inspect the unchanged export.
+    assistant, failed, skipped = requests[1]["messages"][2:]
+    assert [failed["tool_call_id"], skipped["tool_call_id"]] == [row["id"] for row in assistant["tool_calls"]]
+    assert [row["error"] for row in events[0]["operations"]] == ["missing_file", "skipped"]
+    assert json.loads(skipped["content"]) == {"error": "skipped"}
+    assert (workspace.root / "output.py").read_bytes() == b"first\nold\nlast\n"
+
+
+def test_native_batch_cannot_exceed_twenty_four_call_slots(workspace):
+    responses = [batch_response(*[("search_text", {"text": f"{turn}-{index}"}) for index in range(4)])
+                 for turn in range(6)]
+    code, events, requests = run_worker(workspace, responses)
+    assert code == 20 and events[-1]["terminal"] == "tool_call_limit"
+    assert len(requests) == 6 and sum(len(row["operations"]) for row in events[:-1]) == 24
+
+
+def test_native_rejects_batch_above_four_calls_without_mutation(workspace):
+    oversized = answer(1, "write_file", {"path": "output.py", "content": "bad"})
+    doc = json.loads(oversized)
+    calls = doc["choices"][0]["message"]["tool_calls"]
+    calls.extend([calls[0].copy() for _ in range(4)])
+    code, events, _ = run_worker(workspace, [json.dumps(doc).encode()] * 2)
+    assert code == 20 and events[-1]["terminal"] == "invalid_call_count"
+    assert (workspace.root / "output.py").read_bytes() == b"first\nold\nlast\n"
+
+
+def test_native_prevalidates_cumulative_workspace_size(tmp_path):
+    large = ("a.py", "b.py", "c.py")
+    for path in large:
+        (tmp_path / path).write_bytes(b"x" * 130_500)
+    workspace = tools.Workspace(tmp_path, large, ("x.py", "y.py"))
+    batch = batch_response(("write_file", {"path": "x.py", "content": "x" * 1000}),
+                           ("write_file", {"path": "y.py", "content": "y" * 1000}))
+    code, events, _ = run_worker(workspace, [batch, batch])
+    assert code == 20 and events[-1]["terminal"] == "workspace_limit"
+    assert not (tmp_path / "x.py").exists() and not (tmp_path / "y.py").exists()
