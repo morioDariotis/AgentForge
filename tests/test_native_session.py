@@ -1,0 +1,181 @@
+"""Opt-in AF05 experiment through the actual native Docker worker and AF02 verifier."""
+
+import json
+import os
+import shutil
+import subprocess
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib import import_module
+from pathlib import Path
+from threading import Thread
+
+import pytest
+
+pytest.importorskip("pydantic")
+development = import_module("agentforge.development_session")
+settings = import_module("agentforge.workspace_settings")
+runner = import_module("agentforge.session_runner")
+runtime = import_module("agentforge.runtime")
+adapter = import_module("agentforge.docker_adapter")
+docker_backend = import_module("agentforge.docker_backend")
+native_tools = import_module("agentforge.native_tools")
+native_fixture = import_module("test_native_worker")
+MODULES = import_module("test_development_session").MODULES
+PACKAGE = Path(__file__).resolve().parents[1] / "examples/af05/report-pipeline"
+VERIFIER = "sha256:004072c9e15efd7173f5fb7ca8318972ec52ae3bcc2a9d03ad65077a48a47bab"
+OPENCODE = "sha256:f72ab21bdff3dec1976ff16d435f4da502b249a809567a7ea3905ce87c860c25"
+
+
+def _source(root):
+    def git(*args, env=None):
+        return subprocess.check_output(("git", "-C", str(root), *args), env=env).decode().strip()
+
+    git("init", "-b", "pilot", "--template=")
+    (root / "README.md").write_bytes(b"# AgentForge AF05 sample source\n")
+    git("-c", "core.autocrlf=false", "add", "--", "README.md")
+    fixed_date = "2025-01-01T00:00:00+00:00"
+    git("-c", "user.name=AgentForge Example", "-c", "user.email=example@agentforge.local", "-c", "commit.gpgsign=false",
+        "commit", "-m", "AF05 example baseline",
+        env={**os.environ, "GIT_AUTHOR_DATE": fixed_date, "GIT_COMMITTER_DATE": fixed_date})
+    return git("rev-parse", "HEAD")
+
+
+@pytest.mark.skipif(not os.environ.get("AF05_NATIVE_IMAGE"), reason="requires the reviewed immutable native Docker image")
+def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch):
+    image = os.environ["AF05_NATIVE_IMAGE"]
+    source, projects, controls, sessions, probe = [tmp_path / name for name in (
+        "AF05-report-source", "projects", "controls", "sessions", "probe",
+    )]
+    for folder in (source, projects, controls, sessions, probe):
+        folder.mkdir()
+    package = development.load_package(PACKAGE)
+    baseline = _source(source)
+    assert baseline == package.manifest.baseline == "da78fc0d4c5ae4c392470cc6a34fb3485c9cc603"
+    docker = Path(shutil.which("docker")).resolve(strict=True)
+    reviewed = settings.DesktopSettings(
+        operator="Controlled native experiment", projects=str(projects), controls=str(controls),
+        git=settings.Tool.inspect(str(Path(shutil.which("git")).resolve(strict=True))),
+        docker=settings.Tool.inspect(str(docker)), ollama=None, ollama_version="fixture",
+        coding=settings.CodingImage(id=OPENCODE, description="Reference OpenCode", opencode="2.4.3",
+                                    binary_digest="a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184"),
+        chain=("fixture-fast", "fixture-strong"),
+        verifier=settings.VerifierImage(id=VERIFIER, python="3.12.16", pytest="9.2.0", ruff="0.17.6"),
+    )
+    starts = []
+    calls = []
+    problems = []
+    attempts = Counter()
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                assert self.path == "/v1/chat/completions"
+                count = int(self.headers["Content-Length"])
+                assert 0 < count <= 16_384
+                request = json.loads(self.rfile.read(count))
+                assert request["stream"] is False and request["max_tokens"] == 1024
+                assert [item["function"]["name"] for item in request["tools"]] == list(native_tools.SCHEMAS)
+                model, messages = request["model"], request["messages"]
+                assert model in reviewed.chain
+                task = json.loads(messages[1]["content"])
+                task_id = task["task"]
+                target, = task["write_paths"]
+                reads = [path for path in task["read_paths"] if path != target]
+                index = (len(messages) - 2) // 2
+                if index == 0:
+                    starts.append((task_id, model))
+                    attempts[task_id, model] += 1
+                else:
+                    assert messages[-2]["tool_calls"][0]["id"] == messages[-1]["tool_call_id"]
+                payload = MODULES[target].decode()
+                if task_id == "T02" and model == "fixture-fast":
+                    payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
+                               else "def make_record(name, count):\n    raise ValueError('invalid')\n")
+                if index == 0:
+                    name, args = ("read_file", {"path": reads[0]}) if reads else ("list_files", {})
+                elif index == 1:
+                    if reads:
+                        assert json.loads(messages[-1]["content"])["text"] == MODULES[reads[0]].decode()
+                    if task_id == "T03":
+                        payload = payload.replace("return counts", "return counts  # refine")
+                    name, args = "write_file", {"path": target, "content": payload}
+                elif index == 2 and task_id == "T03":
+                    name, args = "replace_text", {"path": target, "old": "return counts  # refine", "new": "return counts"}
+                else:
+                    name, args = "finish", {}
+                calls.append((task_id, model, name))
+                output = native_fixture.answer(index + 1, name, args, model=model)
+            except (AssertionError, KeyError, ValueError, TypeError) as exc:
+                problems.append(type(exc).__name__)
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(output)))
+            self.end_headers()
+            self.wfile.write(output)
+
+    with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+
+        def identity(observed, model):
+            assert observed == endpoint and model in reviewed.chain
+            return development.LocalIdentity(endpoint=endpoint, version="fixture", model=model,
+                                             digest=("d" if model == "fixture-fast" else "e") * 64,
+                                             size=1, context_length=16_384)
+
+        monkeypatch.setattr(development, "LOCAL_RELAY", endpoint)
+        monkeypatch.setattr(runner, "LOCAL_RELAY", endpoint)
+        monkeypatch.setattr(adapter, "observe_identity", identity)
+        monkeypatch.setattr(docker_backend, "observe_identity", identity)
+        owner = Thread(target=server.serve_forever, daemon=True)
+        owner.start()
+        try:
+            preview = development.make_preview(source, package, reviewed, docker_backend.DockerBackend(docker, probe),
+                                               max_seconds=7200, attempt_seconds=180, executor="native",
+                                               native_image=image, identify=identity)
+            files = development.SessionFiles(sessions, preview.id)
+            authorization = files.authorize(preview, package, settings.fingerprint(preview),
+                                            runtime.Review(reviewer=reviewed.operator, reference="synthetic-native"))
+            messages = []
+            result = runner.execute_session(files, emit=messages.append)
+            assert result.outcome == "SUCCESS", (result, problems, starts, calls, messages)
+            assert runner.execute_session(files, resume=True, emit=messages.append) == result
+        finally:
+            server.shutdown()
+            owner.join(timeout=5)
+    assert not problems
+    assert starts == [("T01", "fixture-fast"), ("T02", "fixture-fast"), ("T02", "fixture-fast"),
+                      ("T02", "fixture-strong"), ("T03", "fixture-fast"), ("T04", "fixture-fast"), ("T05", "fixture-fast")]
+    assert ("T03", "fixture-fast", "replace_text") in calls and len(calls) == 22
+    view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
+    assert tuple(view.accepted_dependencies()) == package.order
+    assert all(state.acceptance.decision.parent_authorization == settings.fingerprint(authorization)
+               for state in view.tasks.values())
+    report = json.loads((files.root / "report.json").read_bytes())
+    assert report["executor"] == "native" and report["coding_image"] == image
+    assert [gate["outcome"] for gate in report["final_gates"]] == ["PASS", "PASS"]
+    attempts_report = [attempt for task in report["tasks"] for attempt in task["attempts"]]
+    assert [row["classification"] for row in attempts_report[:4]] == [
+        "verification_passed", "candidate_failure", "candidate_failure", "verification_passed",
+    ]
+    assert all(row["transport_evidence"]["native"]["terminal"] == "finished" and row["modified_files"] == 1
+               for row in attempts_report)
+    assert sum(row["usage"]["input_tokens"] for row in attempts_report) == 22 * 30
+    assert sum(row["usage"]["output_tokens"] for row in attempts_report) == 22 * 10
+    assert report["results"][0]["application_paths"] == sorted(MODULES)
+    assert b"return name\n" not in (files.root / "result.patch").read_bytes()
+    assert b"# refine" not in (files.root / "result.patch").read_bytes()
+    assert development.source_snapshot(source, package).tree == preview.source_tree
+    lifecycle = [json.loads(path.read_bytes()) for path in files.root.glob("*/*/lifecycle.json")]
+    assert len(lifecycle) >= 21 and all(row["state"] == "REMOVED" and not row["transport_uncertain"] for row in lifecycle)
+    if destination := os.environ.get("AF058_EVIDENCE_OUT"):
+        report.pop("source", None)
+        report["verified_toolchain"] = preview.native_image.model_dump(mode="json")
+        report["removed_lifecycle_records"] = len(lifecycle)
+        report["synthetic_request_count"] = len(calls)
+        Path(destination).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
