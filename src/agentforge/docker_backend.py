@@ -33,7 +33,7 @@ VOLUME_OPTIONS = "size=8388608,uid=65532,gid=65532,mode=0700,noexec,nosuid,nodev
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
-NATIVE_FILES = ("container_bridge.py", "generic_workspace.py", "native_limits.py", "native_tools.py",
+NATIVE_FILES = ("container_bridge.py", "generic_workspace.py", "native_context.py", "native_limits.py", "native_tools.py",
                 "native_worker.py", "probe_workspace.py", "workspace_bundle.py")
 NATIVE_PROBE = """
 import hashlib, os, stat, sys

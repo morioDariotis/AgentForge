@@ -3,10 +3,12 @@
 import json
 import re
 import sys
+from functools import partial
 from time import monotonic
 
 if __package__:
     from .container_bridge import ProtocolError, receive, send
+    from .native_context import NativeContext
     from .native_limits import (
         ARGUMENT_BYTES,
         MAX_BATCH,
@@ -28,6 +30,7 @@ if __package__:
     from .workspace_bundle import _unique
 else:
     from container_bridge import ProtocolError, receive, send
+    from native_context import NativeContext
     from native_limits import (
         ARGUMENT_BYTES,
         MAX_BATCH,
@@ -46,6 +49,7 @@ SYSTEM = (
     "Use up to four independent calls in order per turn, with at most one edit per path per turn. "
     "Consult the initial workspace inventory. Create missing writable files instead of reading them. "
     "Read prerequisites as needed. No shell, deletion, network, tests or Git. "
+    "Older tool exchanges may be compacted into workspace metadata. Read current bytes before editing stale content. "
     "Call finish alone when edits are ready for independent verification."
 )
 CORRECTIONS = {
@@ -68,6 +72,13 @@ CORRECTIONS = {
 }
 MODEL_FAILURES = frozenset((*CORRECTIONS, "missing_finish", "repeated_tool_failure", "invalid_tool_call",
                             "repeated_call", "request_limit", "tool_call_limit"))
+RESOURCE_FEEDBACK = {
+    "context_limit": (
+        "The local serialized conversation exceeded its approved byte limit after compaction. "
+        "Use targeted line reads and small scoped edits. Avoid rereading unchanged files."
+    ),
+    "output_limit": "The model stopped at its output limit. Use smaller edits and shorter tool-call arguments.",
+}
 
 
 class WorkerStop(ValueError):
@@ -88,8 +99,11 @@ def strict_json(value):
 def initial_messages(prompt, reads, writes, sizes=None):
     manifest = strict_json(prompt)
     task = {name: manifest[name] for name in ("task", "objective", "acceptance", "purpose", "context")}
-    if "protocol_feedback" in manifest:
-        task["protocol_feedback"] = manifest["protocol_feedback"]
+    for key in ("protocol_feedback", "resource_feedback"):
+        if key in manifest:
+            task[key] = manifest[key]
+    if "binding" in manifest:
+        task["starting_candidate"] = manifest["binding"]["candidate"]["sha"]
     task["workspace"] = inventory(reads, writes, sizes)
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": packed(task).decode("ascii")}]
 
@@ -240,18 +254,26 @@ def run(model, context, prompt, root, reads, writes, *, reader=None, writer=None
     corrected = False
     remaining = MAX_TOOL_CALLS
     reason = "request_limit"
+    exhaustion = None
     try:
-        messages = initial_messages(prompt, reads, writes, workspace.sizes())
+        history = NativeContext(initial_messages(prompt, reads, writes, workspace.sizes()),
+                                partial(request_bytes, model))
+        budget = max(0, request_budget(context))
         for turn in range(1, MAX_TURNS + 1):
             if remaining == 0:
                 raise WorkerStop("tool_call_limit")
-            request = request_bytes(model, messages)
-            if len(request) > request_budget(context):
-                raise WorkerStop("context_limit")
+            request, measure = history.prepare(budget)
+            if len(request) > budget:
+                exhaustion = measure
+                raise WorkerStop("mandatory_context_limit" if turn == 1 else "context_limit")
             start = monotonic()
-            raw = exchange(reader, writer, turn, request)
+            try:
+                raw = exchange(reader, writer, turn, request)
+            except (WorkerStop, OSError, ProtocolError):
+                emit({"turn": turn, "model_ms": round((monotonic() - start) * 1000), "request": measure})
+                raise
             model_ms = round((monotonic() - start) * 1000)
-            timing = {"turn": turn, "model_ms": model_ms}
+            timing = {"turn": turn, "model_ms": model_ms, "request": measure}
             try:
                 choice, message, usage = completion(raw, model)
                 timing.update(usage)
@@ -266,13 +288,13 @@ def run(model, context, prompt, root, reads, writes, *, reader=None, writer=None
                 if not retry:
                     raise WorkerStop(rule) from exc
                 corrected = True
-                messages.append({"role": "user", "content": f"Tool protocol {rule}. {CORRECTIONS[rule]}"})
+                history.correction(f"Tool protocol {rule}. {CORRECTIONS[rule]}")
                 continue
             signature = tuple((tool, call["function"]["arguments"]) for call, tool, _ in batch)
             repeated = repeated + 1 if signature == previous else 1
             previous = signature
             if repeated >= MAX_FAILURES:
-                emit({"turn": turn, "model_ms": model_ms, **usage})
+                emit(timing)
                 raise WorkerStop("repeated_call")
             remaining -= len(batch)  # Charge all slots, including any skipped after a runtime failure.
             calls = [call for call, _, _ in batch]
@@ -288,10 +310,10 @@ def run(model, context, prompt, root, reads, writes, *, reader=None, writer=None
                 return 0
             if failures >= MAX_FAILURES:
                 raise WorkerStop("repeated_tool_failure")
-            messages += [{"role": "assistant", "content": None, "tool_calls": calls}, *results]
+            history.record(batch, results, operations)
     except (WorkerStop, ToolError) as exc:
         reason = str(exc)
     except (OSError, ProtocolError):
         reason = "relay_protocol"
-    emit({"terminal": reason})
-    return 20 if reason in MODEL_FAILURES else 21
+    emit({"terminal": reason, "context": exhaustion} if exhaustion is not None else {"terminal": reason})
+    return 20 if reason in MODEL_FAILURES or reason in RESOURCE_FEEDBACK else 21

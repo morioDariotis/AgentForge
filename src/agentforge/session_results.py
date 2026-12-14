@@ -282,6 +282,12 @@ def report(files, authorization, package, progress, scheduler=None):
                 if "turns" in native:
                     lines.append(f"  - Turns {native['turns']} · batches {native['batches']} · "
                                  f"skipped calls {native['skipped']} · protocol corrections {native['corrections']}")
+                if "request_bytes_peak" in native:
+                    lines.append(f"  - Request bytes initial {native['request_bytes_initial']} · peak "
+                                 f"{native['request_bytes_peak']} · retained history {native['retained_history_bytes']} · "
+                                 f"compactions {native['compactions']} · reclaimed {native['context_bytes_reclaimed']} bytes")
+                    if limit := native["context_exhausted"]:
+                        lines.append(f"  - Request exceeded context budget after compaction ({limit[0]}/{limit[1]} bytes)")
             for error in attempt["provider_errors"]:
                 description = " · ".join(str(error[field]) for field in ("code", "name", "routing", "http_status", "message")
                                          if field in error)

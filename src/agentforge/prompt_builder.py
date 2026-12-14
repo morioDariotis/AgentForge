@@ -11,7 +11,7 @@ from pydantic import Field
 from .agents import AgentResult, CapabilityEvidence
 from .gate_engine import EvidenceStore, Receipt, redact
 from .gate_spec import GateError, TrustedModel, inside, path_matches, relative_path
-from .native_worker import CORRECTIONS
+from .native_worker import CORRECTIONS, RESOURCE_FEEDBACK
 from .portable import Task
 from .runtime import Candidate, DependencyAcceptance
 
@@ -152,6 +152,11 @@ def build_prompt(
         "context": [], "omitted": len(context),
     }
     if mode in ("repair", "escalation") and prior_attempts:
+        resource = prior_attempts[-1].resource_failure
+        if resource:
+            header["resource_feedback"] = {"reason": resource, "correction": RESOURCE_FEEDBACK[resource]}
+            if not failures:
+                header["purpose"] = "Adapt to the previous model resource limit and implement the approved task."
         rule = prior_attempts[-1].protocol_failure
         if rule in CORRECTIONS:
             if not failures:

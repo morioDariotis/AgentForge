@@ -41,7 +41,13 @@ from .local_approval import reserve_approval
 from .local_model_identity import LocalIdentity, observe_identity
 from .native_diagnostics import native_events, native_summary, operations
 from .native_limits import MAX_CONTEXT_TOKENS, request_budget
-from .native_worker import CORRECTIONS, MODEL_FAILURES, initial_messages, request_bytes
+from .native_worker import (
+    CORRECTIONS,
+    MODEL_FAILURES,
+    RESOURCE_FEEDBACK,
+    initial_messages,
+    request_bytes,
+)
 from .ollama_relay import RelayError
 from .prompt_builder import PromptBinding, _sensitive
 from .providers import CliProbe, LocalModel, OllamaProbe, normalize
@@ -492,6 +498,11 @@ class NativeLocalAdapter(DockerAdapter):
             if summary["prompt_tokens"] is not None or summary["completion_tokens"] is not None:
                 usage = Usage(input_tokens=summary["prompt_tokens"], output_tokens=summary["completion_tokens"])
             for entry in summary["events"]:
+                if measure := entry.get("request"):
+                    with suppress(Exception):
+                        sink.send("progress", f"Turn {entry['turn']} · request {measure[0]}/{measure[1]} bytes")
+                        if measure[4]:
+                            sink.send("progress", f"Context compacted · reclaimed {measure[3]} bytes")
                 for operation in operations(entry):
                     result = f" · {operation['error']}" if operation.get("error") else ""
                     with suppress(Exception):
@@ -501,6 +512,22 @@ class NativeLocalAdapter(DockerAdapter):
                 and getattr(observation, "inference", {}).get("completed") == len(summary["events"]) - 1):
             sink.send("completion")
             return AgentResult(outcome="EXITED", process="completed", exit_code=0, usage=usage)
+        if reason in RESOURCE_FEEDBACK:
+            turns = summary["turns"]
+            settled = (
+                observation.status == "EXITED" and observation.exit_code == 20
+                and observation.process_state == "COMPLETED" and getattr(observation, "upstream_state", None) == "SETTLED"
+                and getattr(observation, "upstream_finished", None) == turns and bool(turns)
+                and not getattr(observation, "failures", ())
+                and all(getattr(observation, "inference", {}).get(key) == turns
+                        for key in ("received", "authorized", "forwarded", "completed"))
+                and all(getattr(observation, "pipe_cleanup", {}).get(pipe) == "closed"
+                        for pipe in ("stdin", "stdout", "stderr"))
+                and "request_bytes_peak" in summary and (reason != "context_limit" or summary["context_exhausted"])
+            )
+            if settled:  # Called on failure only after owned workspace cleanup was verified.
+                return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20,
+                                   usage=usage, resource_failure=reason)
         if observation.status == "EXITED" and observation.exit_code == 20 and reason in MODEL_FAILURES:
             return AgentResult(outcome="IMPLEMENTATION_FAILURE", process="completed", exit_code=20, usage=usage,
                                protocol_failure=reason if reason in CORRECTIONS else None)

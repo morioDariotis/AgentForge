@@ -20,11 +20,11 @@ $null = New-Item -ItemType Directory -Force -Path $context
 foreach ($file in @('af05-native.Dockerfile', 'generic_workspace.py', 'probe_workspace.py')) {
     Copy-Item -LiteralPath (Join-Path $repo "deploy/$file") -Destination $context
 }
-foreach ($file in @('native_limits.py', 'native_tools.py', 'native_worker.py', 'container_bridge.py', 'workspace_bundle.py')) {
+foreach ($file in @('native_context.py', 'native_limits.py', 'native_tools.py', 'native_worker.py', 'container_bridge.py', 'workspace_bundle.py')) {
     Copy-Item -LiteralPath (Join-Path $repo "src/agentforge/$file") -Destination $context
 }
 $temporaryBase = "localhost/agentforge-af05-native-python:$id"
-$tag = "agentforge-af05-native:1.0.2-$id"
+$tag = "agentforge-af05-native:1.0.3-$id"
 & $docker --context default image tag $baseId $temporaryBase
 if ($LASTEXITCODE) { throw 'Could not tag the exact local base.' }
 try {

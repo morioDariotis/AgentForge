@@ -85,6 +85,8 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
     calls = []
     problems = []
     attempts = Counter()
+    request_index = Counter()
+    compacted = []
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -104,9 +106,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                 task_id = task["task"]
                 target, = (row["path"] for row in task["workspace"] if row["write"])
                 reads = [row["path"] for row in task["workspace"] if row["read"] and row["path"] != target]
-                index = sum(row["role"] == "assistant" for row in messages)
-                previous = next((row["tool_calls"] for row in reversed(messages) if row["role"] == "assistant"), [])
-                if index == 0:
+                if len(messages) == 2:
                     starts.append((task_id, model))
                     attempts[task_id, model] += 1
                     if lint_aligned and task_id == "T02" and len(starts) in (3, 4):
@@ -115,8 +115,29 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                         previous_import = "Counter" if len(starts) == 3 else "deque"
                         assert "F401" in gate["text"] and f"from collections import {previous_import}" in source_context["text"]
                         assert not (files.root / "result.patch").exists()
-                else:
-                    assert [row["id"] for row in previous] == [row["tool_call_id"] for row in messages[-len(previous):]]
+                    if lint_aligned and task_id == "T03":
+                        assert not next(item for item in task["workspace"] if item["path"] == target)["exists"]
+                        if attempts[task_id, model] > 1 or model == "fixture-strong":
+                            assert task["resource_feedback"]["reason"] == "output_limit"
+                key = (task_id, model, attempts[task_id, model])
+                index = request_index[key]
+                request_index[key] += 1
+                previous = []
+                pending = []
+                results = []
+                for message in messages[2:]:
+                    if message["role"] == "assistant":
+                        assert not pending
+                        previous = [row["id"] for row in message["tool_calls"]]
+                        pending = previous.copy()
+                        results = []
+                    elif message["role"] == "tool":
+                        assert pending.pop(0) == message["tool_call_id"]
+                        results.append(message)
+                    else:
+                        assert not pending
+                        compacted.append(key)
+                assert not pending
                 payload = MODULES[target].decode()
                 if task_id == "T02" and model == "fixture-fast":
                     if lint_aligned:
@@ -125,11 +146,26 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                     else:
                         payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
                                    else "def make_record(name, count):\n    raise ValueError('invalid')\n")
-                if index == 0:
+                long_repair = lint_aligned and key == ("T02", "fixture-fast", 2)
+                limited = lint_aligned and task_id == "T03" and model == "fixture-fast" and index == 2
+                if long_repair:
+                    if index == 0:
+                        name, args = "read_file", {"path": target}
+                    elif index == 1:
+                        comments = "# Validation repair fixture with long retained tool observations.\n" * 36
+                        name, args = "write_file", {"path": target, "content": payload + "\n# edit 0\n" + comments}
+                    elif index in (3, 5, 7):
+                        edit = (index - 3) // 2
+                        name, args = "replace_text", {"path": target, "old": f"# edit {edit}", "new": f"# edit {edit + 1}"}
+                    elif index < 10:
+                        name, args = "read_file", {"path": target, "start_line": 1 + index % 3}
+                    else:
+                        name, args = "finish", {}
+                elif index == 0:
                     name, args = ("read_file", {"path": reads[0]}) if reads else ("list_files", {})
                 elif index == 1:
                     if reads:
-                        assert json.loads(messages[-len(previous)]["content"])["text"] == MODULES[reads[0]].decode()
+                        assert json.loads(results[0]["content"])["text"] == MODULES[reads[0]].decode()
                     if task_id == "T03":
                         payload = payload.replace("return counts", "return counts  # refine")
                     name, args = "write_file", {"path": target, "content": payload}
@@ -137,8 +173,12 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                     name, args = "replace_text", {"path": target, "old": "return counts  # refine", "new": "return counts"}
                 else:
                     name, args = "finish", {}
-                calls.append((task_id, model, name))
-                tool_response = native_fixture.ollama_answer(index + 1, name, args, model=model)
+                if limited:
+                    tool_response = json.loads(native_fixture.answer(index + 1, model=model))
+                    tool_response["choices"][0]["finish_reason"] = "length"
+                else:
+                    calls.append((task_id, model, name))
+                    tool_response = native_fixture.ollama_answer(index + 1, name, args, model=model)
                 if index == 0 and task_id in ("T03", "T05"):
                     tool_response["choices"][0]["message"]["tool_calls"].append({
                         "id": "second", "index": 1, "type": "function",
@@ -187,9 +227,13 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
             server.shutdown()
             owner.join(timeout=5)
     assert not problems
-    assert starts == [("T01", "fixture-fast"), ("T02", "fixture-fast"), ("T02", "fixture-fast"),
-                      ("T02", "fixture-strong"), ("T03", "fixture-fast"), ("T04", "fixture-fast"), ("T05", "fixture-fast")]
-    assert ("T03", "fixture-fast", "replace_text") in calls and len(calls) == 22
+    expected_starts = [("T01", "fixture-fast"), ("T02", "fixture-fast"), ("T02", "fixture-fast"),
+                       ("T02", "fixture-strong"), ("T03", "fixture-fast")]
+    if lint_aligned:
+        expected_starts += [("T03", "fixture-fast"), ("T03", "fixture-strong")]
+    assert starts == [*expected_starts, ("T04", "fixture-fast"), ("T05", "fixture-fast")]
+    assert ("T03", "fixture-strong" if lint_aligned else "fixture-fast", "replace_text") in calls
+    assert len(calls) == (34 if lint_aligned else 22)
     view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
     assert tuple(view.accepted_dependencies()) == package.order
     assert all(state.acceptance.decision.parent_authorization == settings.fingerprint(authorization)
@@ -206,7 +250,12 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
             assert [(gate["gate"], gate["outcome"]) for gate in attempt["gates"]] == [
                 ("contract", "PASS"), ("lint", "FAIL"),
             ]
-        for attempt in (attempts_report[0], *attempts_report[3:]):
+        assert ("T02", "fixture-fast", 2) in compacted
+        assert attempts_report[2]["transport_evidence"]["native"]["compactions"] > 0
+        for attempt in attempts_report[4:6]:
+            assert attempt["classification"] == "implementation_failure" and not attempt["gates"]
+            assert attempt["transport_evidence"]["native"]["terminal"] == "output_limit"
+        for attempt in (attempts_report[0], attempts_report[3], *attempts_report[6:]):
             assert [(gate["gate"], gate["outcome"]) for gate in attempt["gates"]] == [
                 ("contract", "PASS"), ("lint", "PASS"),
             ]
@@ -215,10 +264,12 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
             "verification/test_report_contract.py"
         ]
     assert all(row["transport_evidence"]["native"]["terminal"] == "finished" and row["modified_files"] == 1
-               for row in attempts_report)
-    assert sum(row["transport_evidence"]["native"]["batches"] for row in attempts_report) == 2
-    assert sum(row["usage"]["input_tokens"] for row in attempts_report) == 22 * 30
-    assert sum(row["usage"]["output_tokens"] for row in attempts_report) == 22 * 10
+               for row in attempts_report if row["classification"] != "implementation_failure")
+    assert sum(row["transport_evidence"]["native"]["batches"] for row in attempts_report) == (4 if lint_aligned else 2)
+    observed_turns = sum(request_index.values())
+    assert observed_turns == (36 if lint_aligned else 22)
+    assert sum(row["usage"]["input_tokens"] for row in attempts_report) == observed_turns * 30
+    assert sum(row["usage"]["output_tokens"] for row in attempts_report) == observed_turns * 10
     assert report["results"][0]["application_paths"] == sorted(MODULES)
     assert b"return name\n" not in (files.root / "result.patch").read_bytes()
     assert b"# refine" not in (files.root / "result.patch").read_bytes()
@@ -229,7 +280,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
         report.pop("source", None)
         report["verified_toolchain"] = preview.native_image.model_dump(mode="json")
         report["removed_lifecycle_records"] = len(lifecycle)
-        report["synthetic_request_count"] = len(calls)
+        report["synthetic_request_count"] = observed_turns
         path = Path(destination)
         if lint_aligned:
             path = path.with_stem(path.stem + "-lint-aligned")

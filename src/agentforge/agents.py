@@ -143,6 +143,9 @@ class AgentResult(TrustedModel):
     usage: Usage | None = None
     claimed_paths: tuple[str, ...] = ()
     protocol_failure: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource_failure: Literal["context_limit", "output_limit"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class EventSink:

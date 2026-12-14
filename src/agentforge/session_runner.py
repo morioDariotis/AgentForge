@@ -48,6 +48,8 @@ def _failure_progress(record):
     if record.classification == "candidate_failure":
         return "Verification FAIL · retained failed candidate"
     if record.classification == "implementation_failure":
+        if record.result and getattr(record.result, "resource_failure", None):
+            return f"Model resource limit · {record.result.resource_failure} · no candidate exported"
         rule = record.result.protocol_failure if record.result else None
         if rule in CORRECTIONS:
             return f"Model protocol FAIL · {rule} · no candidate exported"

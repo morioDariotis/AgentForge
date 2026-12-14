@@ -130,7 +130,7 @@ def test_native_loop_pairs_tool_ids_and_corrects_unknown_and_invalid_calls(works
 @pytest.mark.parametrize(("case", "reason", "count"), [
     ("syntax", "invalid_response", 1), ("model", "invalid_response", 1), ("claim", "missing_finish", 1),
     ("repeat", "repeated_call", 3), ("failures", "repeated_tool_failure", 3), ("budget", "request_limit", 12),
-    ("context", "context_limit", 0), ("response", "response_limit", 1), ("incomplete", "relay_protocol", 1),
+    ("context", "mandatory_context_limit", 0), ("response", "response_limit", 1), ("incomplete", "relay_protocol", 1),
     ("multiple", "unexpected_finish_combination", 2),
 ])
 def test_native_loop_stops_explicitly_without_a_finish(workspace, case, reason, count):
@@ -149,7 +149,7 @@ def test_native_loop_stops_explicitly_without_a_finish(workspace, case, reason, 
         calls.append({"id": "second", "type": "function", "function": {"name": "finish", "arguments": "{}"}})
         cases[case] = [json.dumps(payload).encode()] * 2
     code, events, requests = run_worker(workspace, cases[case], context=1024 if case == "context" else 16_384)
-    assert code in (20, 21) and events[-1] == {"terminal": reason}
+    assert code in (20, 21) and events[-1]["terminal"] == reason
     assert len(requests) == count
     assert (workspace.root / "output.py").read_bytes() == b"first\nold\nlast\n"
 

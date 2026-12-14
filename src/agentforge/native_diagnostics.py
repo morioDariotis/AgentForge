@@ -2,13 +2,13 @@
 
 import json
 
-from .native_limits import MAX_BATCH, MAX_TURNS
+from .native_limits import MAX_BATCH, MAX_TURNS, REQUEST_BYTES
 from .native_tools import SCHEMAS
-from .native_worker import CORRECTIONS, MODEL_FAILURES
+from .native_worker import CORRECTIONS, MODEL_FAILURES, RESOURCE_FEEDBACK
 
 PREFIX = b"AF058_NATIVE "
-TERMINALS = MODEL_FAILURES | {
-    "finished", "context_limit", "invalid_response", "output_limit", "response_limit", "tool_response_limit",
+TERMINALS = MODEL_FAILURES | RESOURCE_FEEDBACK.keys() | {
+    "finished", "mandatory_context_limit", "invalid_response", "response_limit", "tool_response_limit",
     "filesystem_error", "relay_protocol", "relay_failure",
 }
 TOOL_ERRORS = {
@@ -19,17 +19,33 @@ TOOL_ERRORS = {
 NUMBERS = {"model_ms": 600_000, "tool_ms": 600_000, "prompt_tokens": 1_000_000, "completion_tokens": 1_000_000}
 
 
+def _request_measure(value):
+    if not isinstance(value, list) or len(value) != 5:
+        return False
+    bounds = (262_144, REQUEST_BYTES, 262_144, 262_144, MAX_TURNS)
+    if not all(type(number) is int and 0 <= number <= bound for number, bound in zip(value, bounds, strict=True)):
+        return False
+    size, _, retained, reclaimed, removed = value
+    return retained <= size and (not reclaimed or removed > 0)
+
+
 def _event(item):
     if not isinstance(item, dict):
         return None
     if item.keys() == {"terminal"}:
         reason = item["terminal"]
         return item if isinstance(reason, str) and reason in TERMINALS else None
+    if item.keys() == {"terminal", "context"}:
+        measure = item["context"]
+        return item if (item["terminal"] in ("mandatory_context_limit", "context_limit")
+                        and _request_measure(measure) and measure[0] > measure[1]) else None
     turn, tool, error = (item.get(key) for key in ("turn", "tool", "error"))
-    if (item.keys() - {"turn", "tool", "error", "protocol", "corrected", "operations", *NUMBERS}
+    if (item.keys() - {"turn", "tool", "error", "protocol", "corrected", "operations", "request", *NUMBERS}
             or type(turn) is not int or not 1 <= turn <= MAX_TURNS
             or tool is not None and (not isinstance(tool, str) or tool not in (*SCHEMAS, "unknown"))
             or error is not None and (not isinstance(error, str) or error not in TOOL_ERRORS)):
+        return None
+    if "request" in item and (not _request_measure(item["request"]) or item["request"][0] > item["request"][1]):
         return None
     if "protocol" in item and (not isinstance(item["protocol"], str) or item["protocol"] not in CORRECTIONS
                                or item.keys() & {"tool", "error", "operations"}):
@@ -92,7 +108,16 @@ def native_summary(events):
     calls_with_timing = [row for row in tool_rows if row.get("error") != "skipped"]
     totals["tool_ms"] = (sum(turn["tool_ms"] for turn in calls_with_timing)
                          if calls_with_timing and all("tool_ms" in turn for turn in calls_with_timing) else None)
+    measured = [row["request"] for row in turns if "request" in row]
+    context = sanitized[-1].get("context")
+    all_measures = [*measured, *([context] if context else [])]
+    metrics = {}
+    if all_measures and len(measured) == len(turns):
+        metrics = {"request_bytes_initial": all_measures[0][0], "request_bytes_peak": max(
+                   (item[0] for item in measured), default=0), "retained_history_bytes": all_measures[-1][2],
+                   "compactions": sum(item[4] > 0 for item in all_measures),
+                   "context_bytes_reclaimed": sum(item[3] for item in all_measures), "context_exhausted": context}
     return {"events": sanitized, "terminal": reason, "calls": calls, "failures": failures,
             "turns": len(turns), "batches": sum("operations" in turn for turn in turns),
             "skipped": sum(row.get("error") == "skipped" for row in tool_rows),
-            "corrections": sum(turn.get("corrected", False) for turn in turns), **totals}
+            "corrections": sum(turn.get("corrected", False) for turn in turns), **totals, **metrics}
