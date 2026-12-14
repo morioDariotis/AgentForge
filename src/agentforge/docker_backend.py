@@ -389,6 +389,8 @@ class DockerBackend:
             "bridge_events": lifecycle,
             "provider_connection_fault": provider_connection_fault(result, errors, lifecycle, provider_exit),
             "transport_state": result.process_state, "cleanup": cleanup,
+            "diagnostic_wire_bytes": getattr(result, "diagnostic_wire_bytes", None),
+            "diagnostic_omitted": getattr(result, "diagnostic_omitted", None),
             "transport_failures": list(getattr(result, "failures", ())),
             "pipe_cleanup": getattr(result, "pipe_cleanup", {}),
             "upstream_state": getattr(result, "upstream_state", None),
@@ -521,6 +523,7 @@ class DockerBackend:
                     self.state, relay.endpoint, relay.model, timeout=timeout, limit=limit, cancel=cancel,
                     revalidate=None if synthetic_probe else revalidate,
                     require_inference=volume is not None or synthetic_probe,
+                    compact_events=volume is not None or synthetic_probe,
                     **({"seed": seed} if seed is not None else {}),
                     **({"progress": progress} if progress is not None else {}),
                 )

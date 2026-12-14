@@ -13,7 +13,7 @@ from threading import Event, Lock, Thread
 from typing import BinaryIO
 
 from .container_bridge import CHAT_PATH, ProtocolError, receive, send
-from .diagnostics import safe_text
+from .diagnostics import compact_line, safe_text
 from .gate_engine import ProcessResult, redact
 from .ollama_relay import RelayError, relay_chat
 
@@ -21,6 +21,7 @@ REQUEST_LIMIT = 12
 TRANSFER_LIMIT = 8 * 1024 * 1024
 MAX_ISSUES = 12
 PIPE_NAMES = ("stdin", "stdout", "stderr")
+DIAGNOSTIC_WIRE_BYTES = 262_144
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,8 @@ class AttachedResult(ProcessResult):
     pipe_cleanup: dict[str, str] = field(default_factory=dict)
     upstream_state: str = "UNKNOWN"
     upstream_finished: int = 0
+    diagnostic_wire_bytes: int = 0
+    diagnostic_omitted: int = 0
 
     @property
     def retryable_close(self) -> bool:
@@ -75,6 +78,7 @@ def supervise(
     require_inference: bool = False,
     seed: bytes | None = None,
     progress: Callable[[int, int], None] | None = None,
+    compact_events: bool = False,
 ) -> AttachedResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
@@ -97,6 +101,7 @@ def supervise(
     diagnostics = bytearray()
     journal = {"received": 0, "authorized": 0, "forwarded": 0, "completed": 0, "http_status": []}
     upstream_finished = 0
+    diagnostic_wire_bytes = diagnostic_omitted = 0
     failures: list[dict] = []
     lock = Lock()
 
@@ -144,9 +149,28 @@ def supervise(
                 fail(name, exc)
 
     def drain() -> None:
+        nonlocal diagnostic_wire_bytes, diagnostic_omitted
+        pending = b""
+        oversized = False
         try:
             while chunk := child.stderr.read1(8192):
                 with lock:
+                    diagnostic_wire_bytes += len(chunk)
+                    if diagnostic_wire_bytes > DIAGNOSTIC_WIRE_BYTES and compact_events:
+                        overflow.set()
+                        return
+                    if compact_events:
+                        *complete, pending = (pending + chunk).split(b"\n")
+                        retained = []
+                        for item in complete:
+                            value = compact_line(item + b"\n") if not oversized and len(item) <= 11_000 else b""
+                            diagnostic_omitted += not bool(value)
+                            retained.append(value)
+                            oversized = False
+                        if len(pending) > 11_000:
+                            pending = b""
+                            oversized = True
+                        chunk = b"".join(retained)
                     diagnostics.extend(chunk[:max(0, limit - len(diagnostics))])
                     if len(diagnostics) >= limit:
                         overflow.set()
@@ -255,6 +279,7 @@ def supervise(
         captured = tuple(failures)
         captured_stderr = bytes(diagnostics)
         finished_count = upstream_finished
+        wire_bytes, omitted = diagnostic_wire_bytes, diagnostic_omitted
     if captured and status in ("ERROR", "EXITED"):
         status = "ERROR"
         primary = captured[0]
@@ -266,7 +291,7 @@ def supervise(
         process_state="COMPLETED" if terminated is not None and upstream_state == "SETTLED" else "UNCERTAIN",
         duration_seconds=round(time.monotonic() - started, 3),
         inference=inference, failures=captured, pipe_cleanup=pipes, upstream_state=upstream_state,
-        upstream_finished=finished_count,
+        upstream_finished=finished_count, diagnostic_wire_bytes=wire_bytes, diagnostic_omitted=omitted,
     )
 
 

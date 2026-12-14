@@ -218,6 +218,33 @@ def test_30_sequential_real_subprocess_attachments(tmp_path, synthetic_upstream)
     assert len(requests) == 30
 
 
+def test_compact_capture_preserves_terminal_evidence_through_v3_style_tool_output(tmp_path):
+    code = r"""
+import base64, json, sys
+def event(value):
+    sys.stderr.write('AF03_EVENT ' + base64.b64encode(json.dumps(value).encode()).decode() + '\n')
+for _ in range(7):
+    event({'type':'tool_use','part':{'state':{'status':'error','input':'private'*700}}})
+event({'type':'step_finish','part':{'tokens':{'input':28,'output':17}}})
+sys.stderr.write('AF03_PROVIDER_EXIT 0\n')
+"""
+    options = {"timeout": 5, "limit": 16_384, "cancel": Event()}
+    args = (sys.executable, "-I", "-c", code), tmp_path, "http://127.0.0.1:1", "fixture"
+    assert transport.supervise(*args, **options).status == "LIMIT"
+    result = transport.supervise(*args, **options, compact_events=True)
+    assert result.status == "EXITED" and result.exit_code == 0
+    assert result.diagnostic_wire_bytes > 16_384 > len(result.stderr)
+    assert result.stderr.count(b"AF03_EVENT ") == 8 and b"AF03_PROVIDER_EXIT 0" in result.stderr
+
+
+def test_compact_capture_keeps_a_hard_wire_limit(tmp_path):
+    code = "import sys; sys.stderr.buffer.write(b'x' * 300000)"
+    result = transport.supervise((sys.executable, "-I", "-c", code), tmp_path,
+                                 "http://127.0.0.1:1", "fixture", timeout=5, limit=16_384,
+                                 cancel=Event(), compact_events=True)
+    assert result.status == "LIMIT" and result.diagnostic_wire_bytes > transport.DIAGNOSTIC_WIRE_BYTES
+
+
 def test_supervisor_interrupts_blocked_protocol_read(tmp_path):
     result = transport.supervise(
         (sys.executable, "-c", "import time; time.sleep(60)"), tmp_path, "http://127.0.0.1:11434", "fixture",

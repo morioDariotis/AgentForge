@@ -173,6 +173,46 @@ def persisted_provider_errors(errors):
     return result
 
 
+def compact_line(line: bytes) -> bytes:
+    """Keep bounded control and diagnostic observations, drop provider prose and arguments."""
+    if re.fullmatch(rb"AF03_(?:PROVIDER_EXIT -?\d{1,4}|BRIDGE (?:ready|failed))\r?\n", line):
+        return line
+    if line.startswith(b"AF05_BRIDGE ") and bridge_events(line):
+        return line
+    if line.startswith(b"AF058_NATIVE ") and len(line) <= 512:
+        return line  # The native summary reader validates every field before persistence.
+    if not line.startswith(b"AF03_EVENT "):
+        return b""
+    try:
+        body = base64.b64decode(line[11:].strip(), validate=True)
+        if len(body) > 8192:
+            raise ValueError("Oversized provider event")
+        event = json.loads(body)
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise TypeError("Malformed provider event")
+    except (ValueError, TypeError, RecursionError):
+        return b"AF03_EVENT invalid\n"
+    part = event.get("part")
+    part = part if isinstance(part, dict) else {}
+    if event["type"] == "step_finish":
+        tokens = part.get("tokens")
+        tokens = tokens if isinstance(tokens, dict) else {}
+        counts = {key: tokens[key] for key in ("input", "output", "input_tokens", "output_tokens")
+                  if type(tokens.get(key)) is int and 0 <= tokens[key] <= 1_000_000}
+        finish = {"tokens": counts}
+        if part.get("reason") in ("length", "max_tokens"):
+            finish["reason"] = part["reason"]
+        event = {"type": "step_finish", "part": finish}
+    elif event["type"] in ("error", "turn.failed"):
+        summary, = persisted_provider_errors([summarize_error(event)])
+        event = {"type": "error", "error": summary}
+    elif event["type"] == "tool_use" and isinstance(state := part.get("state"), dict) and state.get("status") == "error":
+        event = {"type": "tool_use", "part": {"state": {"status": "error"}}}
+    else:
+        return b""
+    return b"AF03_EVENT " + base64.b64encode(json.dumps(event, separators=(",", ":")).encode("ascii")) + b"\n"
+
+
 def provider_connection_fault(result, errors, lifecycle, provider_exit):
     inference = getattr(result, "inference", {})
     forwarded, completed = inference.get("forwarded"), inference.get("completed")
