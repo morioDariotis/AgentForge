@@ -112,14 +112,16 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                     if lint_aligned and task_id == "T02" and len(starts) in (3, 4):
                         gate = next(row for row in task["context"] if row["source"].startswith("gate:lint:"))
                         source_context = next(row for row in task["context"] if row["source"] == target)
-                        assert "F401" in gate["text"] and "from collections import Counter" in source_context["text"]
+                        previous_import = "Counter" if len(starts) == 3 else "deque"
+                        assert "F401" in gate["text"] and f"from collections import {previous_import}" in source_context["text"]
                         assert not (files.root / "result.patch").exists()
                 else:
                     assert [row["id"] for row in previous] == [row["tool_call_id"] for row in messages[-len(previous):]]
                 payload = MODULES[target].decode()
                 if task_id == "T02" and model == "fixture-fast":
                     if lint_aligned:
-                        payload = "from collections import Counter\n\n" + payload
+                        unused = "Counter" if attempts[task_id, model] == 1 else "deque"
+                        payload = f"from collections import {unused}\n\n" + payload
                     else:
                         payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
                                    else "def make_record(name, count):\n    raise ValueError('invalid')\n")
@@ -145,7 +147,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                 if index == 1:
                     tool_response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = args
                 output = json.dumps(tool_response).encode()
-            except (AssertionError, KeyError, ValueError, TypeError) as exc:
+            except (AssertionError, KeyError, StopIteration, ValueError, TypeError) as exc:
                 problems.append(type(exc).__name__)
                 self.send_error(400)
                 return
@@ -208,7 +210,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
             assert [(gate["gate"], gate["outcome"]) for gate in attempt["gates"]] == [
                 ("contract", "PASS"), ("lint", "PASS"),
             ]
-        assert b"from collections import Counter" not in (files.root / "result.patch").read_bytes()
+        assert b"from collections import" not in (files.root / "result.patch").read_bytes()
         assert (files.root / "repo/verification/test_report_contract.py").read_bytes() == package.files[
             "verification/test_report_contract.py"
         ]
