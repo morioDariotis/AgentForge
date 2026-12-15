@@ -1,8 +1,8 @@
 # AF05 closure evidence
 
-**READY_FOR_FINAL_ACCEPTANCE** for the demonstrated local autonomous CLI scope. Independent closure acceptance remains pending.
+**AF05 ACCEPTED / MILESTONE PASS** on 2026-12-16 for the demonstrated bounded, linear, local autonomous CLI scope.
 
-Reviewed implementation baseline `592c69971758c9193bc1cfd0bf0f218c9188e269` on `review/AF05`. Accepted master `fd44c22bf07ed161dcee66955fa022d75ef90efd`. AgentForge portable plan revision 2 remains the historical project plan. The package's own revision 2 is a separate plan bound to the approved live session.
+The independent decision binds the reviewed closure checkpoint `3d9e2c49a2299e81d433ac7588f43ce2808a7151` on `review/AF05`, implementation baseline `592c69971758c9193bc1cfd0bf0f218c9188e269` and previous accepted master `fd44c22bf07ed161dcee66955fa022d75ef90efd`. The operator authorized fast-forward integration of this history and the acceptance record. AgentForge portable plan revision 2 remains the historical project plan. The package's own revision 2 is a separate plan bound to the approved live session.
 
 ## Objectives and implementation evidence
 
@@ -32,9 +32,9 @@ AF05 set out to run a bounded development package from one operator authorizatio
 | Native v4 | Repair exhausted the dynamic serialized context and stopped before escalation. R04 added deterministic compaction and settled resource classifications within existing budgets. Controlled runs verified compaction and escalation. [AF05.8-R04](AF05.8-R04.md) |
 | Native v5 | T02 repaired successfully. T03 lost gate feedback between a stopped repair and escalation on the same candidate. R05 retained authenticated diagnostics and approved excerpts for the exact snapshot and dependency events. Controlled native acceptance verified discard of the failed workspace and eventual completion. [AF05.8-R05](AF05.8-R05.md) |
 
-## AF04.2 documentation disposition
+## AF04.2 dependency acceptance
 
-The scoped evidence is consolidated here for independent closure review. The verified manual LAB.02 candidate `bf85aad1f4178a478a1bac19b9c8c90b7d0b2556` changed only `note.txt`, passed the authenticated file gate, recorded runtime acceptance event 19 and produced its exact local result ref. The receipt digest was `0b2d4f577d1591c6a973798ae045ef9d3ae126824059e8ff3f7b573dd65fa902`. The workspace and writer cleanup were recorded. The wizard-created lab had an authenticated FAIL and remained retry-pending. Its record supports the failure boundary. Offscreen desktop tests support the reviewed wizard, settings, task authoring, repair, local integration and navigation. The saved physical Playground metadata supports the reported inference execution and usage. Its transient response text and the remaining physical scenarios lack independent evidence. AF04.2-R01 remains the documented provisional dependency until the independent decision. Historical reports and runtime acceptance records retain their original scope. [AF04.2](AF04.2.md) · [AF04.2-R01](AF04.2-R01.md) · [AF04.2 physical evidence audit](AF05.md#af042-physical-evidence-audit)
+The independent decision on 2026-12-16 accepts the verified AF04.2 dependency at `aa782743deba30a33a66c3b19069d2f9a7a4b377` within its documented scope. The verified manual LAB.02 candidate `bf85aad1f4178a478a1bac19b9c8c90b7d0b2556` changed only `note.txt`, passed the authenticated file gate, recorded runtime acceptance event 19 and produced its exact local result ref. The receipt digest was `0b2d4f577d1591c6a973798ae045ef9d3ae126824059e8ff3f7b573dd65fa902`. The workspace and writer cleanup were recorded. The wizard-created lab had an authenticated FAIL and remained retry-pending. Its record supports the failure boundary. Offscreen desktop tests support the reviewed wizard, settings, task authoring, repair, local integration and navigation. The saved physical Playground metadata supports the reported inference execution and usage. Independent visual confirmation of its transient response text and the remaining physical Windows scenarios are still outstanding. Historical reports and runtime acceptance records retain their original scope. [AF04.2](AF04.2.md) · [AF04.2-R01](AF04.2-R01.md) · [AF04.2 physical evidence audit](AF05.md#af042-physical-evidence-audit)
 
 ## E03-Native v6 authenticated live result
 
