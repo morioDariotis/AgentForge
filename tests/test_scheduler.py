@@ -140,6 +140,56 @@ def test_three_task_chain_requires_authenticated_evidence_and_explicit_acceptanc
     assert set(runtime.RuntimeStore(service.runtime.path).view().accepted_dependencies()) == {"A", "B", "C"}
 
 
+@pytest.mark.parametrize("reason", ["repeated_call", "protocol", "context_limit", "request_limit"])
+def test_escalation_retains_exact_gate_evidence_after_unexported_failure(scheduler, monkeypatch, reason):
+    service, payloads, _ = scheduler
+    service.authorize_task("A", OPERATOR)
+    prerequisite = service.run(service.prepare("supervised").id)
+    service.review(prerequisite.id, ticket=service.review(prerequisite.id), decision=REVIEWER)
+    service.authorize_task("B", OPERATOR)
+    payloads["B"] = ("success", "wrong")
+    failed = service.run(service.prepare("supervised").id)
+    assert failed.classification == "candidate_failure"
+    original_run = agents.FakeAdapter.run
+
+    def failed_run(self, *args, **kwargs):
+        result = original_run(self, *args, **kwargs)
+        if reason == "protocol":
+            return result.model_copy(update={"protocol_failure": "invalid_call_count"})
+        if reason == "context_limit":
+            return result.model_copy(update={"resource_failure": reason})
+        return result
+
+    monkeypatch.setattr(agents.FakeAdapter, "run", failed_run)
+    payloads["B"] = ("failure", "")
+    service.authorize_task("B", OPERATOR)
+    repair = service.prepare("supervised", start=failed.candidate.sha, repair=OPERATOR)
+    stopped = service.run(repair.id)
+    assert stopped.classification == "implementation_failure" and stopped.candidate == failed.candidate
+    assert not stopped.paths and not stopped.receipts and not stopped.failures
+    service.authorize_task("B", OPERATOR)
+    escalation = service.prepare("supervised", start=stopped.candidate.sha, repair=OPERATOR)
+    prompt = json.loads(escalation.prompt)
+    assert prompt["mode"] == "escalation" and escalation.request.dependencies == failed.request.dependencies
+    assert [row["source"] for row in prompt["context"] if row["origin"] == "log"] == [
+        f"gate:bytes:{failed.failures[0].digest}",
+    ]
+    assert any("IMPLEMENTATION_FAILURE" in row["text"] for row in prompt["context"] if row["origin"] == "agent_output")
+    if reason == "protocol":
+        assert prompt["protocol_feedback"]["rule"] == "invalid_call_count"
+    if reason == "context_limit":
+        assert prompt["resource_feedback"]["reason"] == "context_limit"
+    dependencies = dict(failed.request.dependencies)
+    dependency = dependencies["A"]
+    changed = {"A": dependency.model_copy(update={"event_version": dependency.event_version + 1})}
+    for candidate, bindings in (
+        (failed.candidate.model_copy(update={"sha": prerequisite.candidate.sha}), dependencies),
+        (failed.candidate.model_copy(update={"plan_revision": 2}), dependencies),
+        (failed.candidate, changed),
+    ):
+        assert scheduling._repair_feedback((failed, stopped), stopped, candidate, bindings) is None
+
+
 @pytest.mark.parametrize(("scenario", "expected"), [
     ("external", "external"), ("permission", "permission"), ("timeout", "timeout"),
     ("uncertain", "uncertain"), ("malformed", "infrastructure"), ("cancel", "cancelled"),

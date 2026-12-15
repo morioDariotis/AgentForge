@@ -98,6 +98,17 @@ class RunRecord(TrustedModel):
     decision: Review | None = None
 
 
+def _repair_feedback(history, previous, candidate, dependencies):
+    if previous is None:
+        return None
+    return next((row for row in reversed(history)
+                 if row.stage == "stopped" and row.classification == "candidate_failure" and row.failures
+                 and row.task == previous.task and row.revision == candidate.plan_revision
+                 and row.candidate == candidate and row.request
+                 and row.request.project_id == previous.request.project_id
+                 and dict(row.request.dependencies) == dependencies), None)
+
+
 class FileOnlyVerifier:
     def run(self, argv, cwd, timeout, limit, cancel):
         raise GateError("No isolated command verifier is configured")
@@ -482,10 +493,7 @@ class Scheduler:
                     raise GateError("Prompt excerpt requires exact repository-read approval")
                 relative_path(name)
                 excerpts.append(read_excerpt(observed.worktree, name))
-            feedback = previous
-            if previous and previous.result and previous.result.resource_failure:
-                feedback = next((item for item in reversed(history) if item.failures and item.candidate == candidate
-                                 and item.request and dict(item.request.dependencies) == dependencies), previous)
+            feedback = _repair_feedback(history, previous, candidate, dependencies)
             if profile.provider == "native" and feedback and feedback.failures:
                 # The exact failed snapshot and its dependency events were checked above.
                 repair_paths = sorted((set(feedback.paths) & allowed_reads) - set(self.schedule.excerpts.get(chosen.id, ())))
@@ -506,6 +514,7 @@ class Scheduler:
                 prompt_mode, chosen, binding, limit=profile.limits.context_bytes, excerpts=tuple(excerpts),
                 prior_attempts=tuple(item.result for item in history[-5:] if item.result is not None),
                 evidence_store=self.evidence, failures=feedback.failures if feedback else (),
+                native_repair=profile.provider == "native",
             )
             if mandatory:
                 context = json.loads(manifest.prompt)["context"]

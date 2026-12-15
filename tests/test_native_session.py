@@ -60,8 +60,10 @@ def test_lint_package_preserves_original_contracts_and_limits():
 
 
 @pytest.mark.skipif(not os.environ.get("AF05_NATIVE_IMAGE"), reason="requires the reviewed immutable native Docker image")
-@pytest.mark.parametrize("lint_aligned", [False, True], ids=["original", "lint-aligned"])
-def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_aligned):
+@pytest.mark.parametrize("case", ["original", "lint-aligned", "continuity"])
+def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, case):
+    lint_aligned = case != "original"
+    continuity = case == "continuity"
     image = os.environ["AF05_NATIVE_IMAGE"]
     source, projects, controls, sessions, probe = [tmp_path / name for name in (
         "AF05-report-source", "projects", "controls", "sessions", "probe",
@@ -87,6 +89,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
     attempts = Counter()
     request_index = Counter()
     compacted = []
+    metrics_start = []
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -116,8 +119,21 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                         assert "F401" in gate["text"] and f"from collections import {previous_import}" in source_context["text"]
                         assert not (files.root / "result.patch").exists()
                     if lint_aligned and task_id == "T03":
-                        assert not next(item for item in task["workspace"] if item["path"] == target)["exists"]
-                        if attempts[task_id, model] > 1 or model == "fixture-strong":
+                        exists = next(item for item in task["workspace"] if item["path"] == target)["exists"]
+                        followup = attempts[task_id, model] > 1 or model == "fixture-strong"
+                        if continuity and followup:
+                            assert exists and "Avoid repeating an unchanged read" in task["purpose"]
+                            gate = next(row for row in task["context"] if row["source"].startswith("gate:lint:"))
+                            excerpt = next(row for row in task["context"] if row["source"] == target)
+                            assert "F401" in gate["text"] and "from collections import Counter" in excerpt["text"]
+                            assert "# discarded-repair" not in excerpt["text"]
+                            metrics_start.append((task["starting_candidate"], gate["source"]))
+                            if model == "fixture-strong":
+                                assert any("IMPLEMENTATION_FAILURE" in row["text"] for row in task["context"]
+                                           if row["source"].startswith("attempt:"))
+                        elif not continuity:
+                            assert not exists
+                        if not continuity and followup:
                             assert task["resource_feedback"]["reason"] == "output_limit"
                 key = (task_id, model, attempts[task_id, model])
                 index = request_index[key]
@@ -147,7 +163,8 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                         payload = ("def make_record(name, count):\n    return name\n" if attempts[task_id, model] == 1
                                    else "def make_record(name, count):\n    raise ValueError('invalid')\n")
                 long_repair = lint_aligned and key == ("T02", "fixture-fast", 2)
-                limited = lint_aligned and task_id == "T03" and model == "fixture-fast" and index == 2
+                limited = case == "lint-aligned" and task_id == "T03" and model == "fixture-fast" and index == 2
+                repeating = continuity and key == ("T03", "fixture-fast", 2)
                 if long_repair:
                     if index == 0:
                         name, args = "read_file", {"path": target}
@@ -168,7 +185,13 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                         assert json.loads(results[0]["content"])["text"] == MODULES[reads[0]].decode()
                     if task_id == "T03":
                         payload = payload.replace("return counts", "return counts  # refine")
+                    if continuity and key == ("T03", "fixture-fast", 1):
+                        payload = "from collections import Counter\n\n" + payload
+                    if repeating:
+                        payload += "\n# discarded-repair\n"
                     name, args = "write_file", {"path": target, "content": payload}
+                elif repeating:
+                    name, args = "read_file", {"path": target}
                 elif index == 2 and task_id == "T03":
                     name, args = "replace_text", {"path": target, "old": "return counts  # refine", "new": "return counts"}
                 else:
@@ -233,7 +256,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
         expected_starts += [("T03", "fixture-fast"), ("T03", "fixture-strong")]
     assert starts == [*expected_starts, ("T04", "fixture-fast"), ("T05", "fixture-fast")]
     assert ("T03", "fixture-strong" if lint_aligned else "fixture-fast", "replace_text") in calls
-    assert len(calls) == (34 if lint_aligned else 22)
+    assert len(calls) == {"original": 22, "lint-aligned": 34, "continuity": 39}[case]
     view = runtime.RuntimeStore(files.root / "runtime.sqlite").view()
     assert tuple(view.accepted_dependencies()) == package.order
     assert all(state.acceptance.decision.parent_authorization == settings.fingerprint(authorization)
@@ -252,9 +275,18 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
             ]
         assert ("T02", "fixture-fast", 2) in compacted
         assert attempts_report[2]["transport_evidence"]["native"]["compactions"] > 0
-        for attempt in attempts_report[4:6]:
+        stopped_attempts = attempts_report[5:6] if continuity else attempts_report[4:6]
+        for attempt in stopped_attempts:
             assert attempt["classification"] == "implementation_failure" and not attempt["gates"]
-            assert attempt["transport_evidence"]["native"]["terminal"] == "output_limit"
+            assert attempt["transport_evidence"]["native"]["terminal"] == (
+                "repeated_call" if continuity else "output_limit"
+            )
+        if continuity:
+            assert len(metrics_start) == 2 and metrics_start[0] == metrics_start[1]
+            assert [(gate["gate"], gate["outcome"]) for gate in attempts_report[4]["gates"]] == [
+                ("contract", "PASS"), ("lint", "FAIL"),
+            ]
+            assert b"# discarded-repair" not in (files.root / "result.patch").read_bytes()
         for attempt in (attempts_report[0], attempts_report[3], *attempts_report[6:]):
             assert [(gate["gate"], gate["outcome"]) for gate in attempt["gates"]] == [
                 ("contract", "PASS"), ("lint", "PASS"),
@@ -267,7 +299,7 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
                for row in attempts_report if row["classification"] != "implementation_failure")
     assert sum(row["transport_evidence"]["native"]["batches"] for row in attempts_report) == (4 if lint_aligned else 2)
     observed_turns = sum(request_index.values())
-    assert observed_turns == (36 if lint_aligned else 22)
+    assert observed_turns == {"original": 22, "lint-aligned": 36, "continuity": 39}[case]
     assert sum(row["usage"]["input_tokens"] for row in attempts_report) == observed_turns * 30
     assert sum(row["usage"]["output_tokens"] for row in attempts_report) == observed_turns * 10
     assert report["results"][0]["application_paths"] == sorted(MODULES)
@@ -281,7 +313,9 @@ def test_native_five_task_autonomous_acceptance(tmp_path, monkeypatch, lint_alig
         report["verified_toolchain"] = preview.native_image.model_dump(mode="json")
         report["removed_lifecycle_records"] = len(lifecycle)
         report["synthetic_request_count"] = observed_turns
+        if continuity:
+            report["retained_feedback"] = metrics_start
         path = Path(destination)
         if lint_aligned:
-            path = path.with_stem(path.stem + "-lint-aligned")
+            path = path.with_stem(path.stem + "-" + case)
         path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -123,6 +123,7 @@ def build_prompt(
     mode: Mode, task: Task, binding: PromptBinding, *, limit: int, instructions: str = "",
     excerpts: tuple[Excerpt, ...] = (), prior_attempts: tuple[AgentResult, ...] = (),
     evidence_store: EvidenceStore | None = None, failures: tuple[Receipt, ...] = (),
+    native_repair: bool = False,
 ) -> ContextManifest:
     if mode not in _PURPOSE or not 1 <= limit <= 262_144:
         raise GateError("Invalid prompt mode or byte budget")
@@ -162,6 +163,8 @@ def build_prompt(
             if not failures:
                 header["purpose"] = "Correct the previous model protocol failure and implement the approved task."
             header["protocol_feedback"] = {"rule": rule, "correction": CORRECTIONS[rule]}
+    if native_repair and mode in ("repair", "escalation"):
+        header["purpose"] += " Avoid repeating an unchanged read. Call finish when the intended edits are complete."
     if len(_encode(header)) > limit:
         raise GateError("Mandatory prompt binding exceeds the byte budget")
     for item in context:
