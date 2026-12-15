@@ -147,7 +147,7 @@ class Scheduler:
 
     def _root(self, view: View) -> Path:
         root = _directory(Path(view.repository))
-        observed = inspect_repository(root)
+        observed = inspect_repository(root, isolated=True)
         if (not observed.valid or observed.error or observed.git_root is None or observed.head != view.baseline_sha
                 or observed.dirty):
             raise GateError("Repository identity, cleanliness or accepted baseline changed")

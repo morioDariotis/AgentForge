@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -91,7 +92,7 @@ def _check_git_metadata(metadata: Path) -> None:
                     pending.append(path)
 
 
-def _git(root: Path, *args: str, allowed=(0,), input_data=None) -> subprocess.CompletedProcess:
+def _git(root: Path, *args: str, allowed=(0,), input_data=None, isolated=False) -> subprocess.CompletedProcess:
     from .session_budget import bounded_timeout
 
     executable = "git.exe" if os.name == "nt" else "git"
@@ -109,9 +110,14 @@ def _git(root: Path, *args: str, allowed=(0,), input_data=None) -> subprocess.Co
         GIT_NO_LAZY_FETCH="1",
         GIT_ALLOW_PROTOCOL="",
     )
+    options = ["-c", "core.fsmonitor=false"]
+    if isolated:
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+        options.extend(("--no-replace-objects", "-c", f"core.attributesFile={os.devnull}",
+                        "-c", f"core.excludesFile={os.devnull}"))
     try:
         result = subprocess.run(
-            [git, "-c", "core.fsmonitor=false", "-C", str(root), *args],
+            [git, *options, "-C", str(root), *args],
             env=env, input=input_data, capture_output=True, timeout=bounded_timeout(15), check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -158,8 +164,9 @@ def _integration(root: Path) -> str:
     return "valid"
 
 
-def inspect_repository(path: Path) -> RepositoryInspection:
+def inspect_repository(path: Path, *, isolated=False) -> RepositoryInspection:
     report = RepositoryInspection(str(path.absolute()))
+    git = partial(_git, isolated=isolated)
     try:
         root = _directory(path)
         report.selected_path = str(root)
@@ -182,41 +189,41 @@ def inspect_repository(path: Path) -> RepositoryInspection:
         else:
             raise RepositoryError("No Git worktree found at the selected directory")
 
-        git_root = _git(root, "rev-parse", "--show-toplevel").stdout.decode("utf-8").rstrip("\r\n")
+        git_root = git(root, "rev-parse", "--show-toplevel").stdout.decode("utf-8").rstrip("\r\n")
         report.git_root = str(_directory(Path(git_root)))
         if Path(report.git_root) != root or not root.samefile(report.git_root):
             raise UnsafePath("Select the Git worktree root explicitly")
         _entry(root / ".git", directory=True)
         report.valid = True
-        branch = _git(root, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+        branch = git(root, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
         if branch.returncode == 0:
             ref = branch.stdout.decode("utf-8").rstrip("\r\n")
             if not ref.startswith("refs/heads/"):
                 raise UnsafePath("HEAD points outside refs/heads")
             report.branch = ref.removeprefix("refs/heads/")
-        head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
+        head = git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
         if head.returncode == 0:
             report.head = head.stdout.decode("ascii").strip()
             report.head_state = "attached" if report.branch else "detached"
-        elif report.branch and _git(root, "show-ref", "--exists", ref, allowed=(0, 2)).returncode == 2:
+        elif report.branch and git(root, "show-ref", "--exists", ref, allowed=(0, 2)).returncode == 2:
             report.head_state = "unborn"
         else:
             raise RepositoryError("HEAD does not resolve to a commit")
 
         # Status may invoke clean filters or inspect nested submodule repositories.
-        index = _git(root, "ls-files", "--stage", "-z").stdout
+        index = git(root, "ls-files", "--stage", "-z").stdout
         if any(entry.startswith(b"160000 ") for entry in index.split(b"\0")):
             raise UnsafePath("Git submodules prevent safe status inspection")
-        flags = _git(root, "ls-files", "-v", "-z").stdout
+        flags = git(root, "ls-files", "-v", "-z").stdout
         # -v lowercases assume-unchanged tags. S marks skip-worktree.
         if any(tag[:1] == b"S" or tag[:1].islower() for tag in flags.split(b"\0")):
             raise UnsafePath("Git assume-unchanged or skip-worktree flags prevent safe status inspection")
-        tracked = _git(root, "ls-files", "-z").stdout
+        tracked = git(root, "ls-files", "-z").stdout
         if tracked:
-            attributes = _git(root, "check-attr", "-z", "--stdin", "filter", input_data=tracked).stdout
+            attributes = git(root, "check-attr", "-z", "--stdin", "filter", input_data=tracked).stdout
             if any(value not in (b"unspecified", b"unset") for value in attributes.split(b"\0")[2::3]):
                 raise UnsafePath("Tracked paths with Git filter attributes prevent safe status inspection")
-        status = _git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all")
+        status = git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all")
         report.dirty = bool(status.stdout)
         report.integration = _integration(root)
     except UnsafePath as exc:

@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -22,7 +23,13 @@ from .local_model_identity import LocalIdentity, observe_identity
 from .native_limits import request_budget
 from .native_worker import initial_messages, request_bytes
 from .prompt_builder import Excerpt, PromptBinding, _sensitive, build_prompt
-from .repository import _directory, _entry, _git, inspect_repository
+from .repository import (
+    _check_git_metadata,
+    _directory,
+    _entry,
+    _git,
+    inspect_repository,
+)
 from .runtime import Candidate, DependencyAcceptance, Review
 from .scheduler import _lock
 from .workspace_bundle import MAX_BUNDLE, MAX_FILE, SESSION_WRITE_MAX, paths_checked
@@ -32,6 +39,19 @@ from .worktree import _safe_paths
 STATE_LIMIT = 1_048_576
 SOURCE_LIMIT = 4_194_304
 MAX_TREE_FILES = 512
+_ATTRIBUTE_RULES = frozenset((
+    b"* text=auto",
+    b"*.py text eol=lf",
+    b"*.json text eol=lf",
+    b"*.md text eol=lf",
+    b"*.ps1 text eol=crlf",
+))
+_SOURCE_CONFIG = frozenset((
+    b"core.repositoryformatversion", b"core.filemode", b"core.bare", b"core.logallrefupdates",
+    b"core.symlinks", b"core.ignorecase", b"core.autocrlf", b"core.eol", b"core.safecrlf",
+    b"core.longpaths", b"user.name", b"user.email", b"commit.gpgsign",
+))
+_source_git = partial(_git, isolated=True)
 LOCAL_RELAY = ENDPOINT
 InfrastructurePolicy = Literal["stop", "retry-settled-once", "retry-provider", "retry-provider-and-pipe"]
 Outcome = Literal["AUTHORIZED", "RUNNING", "SUCCESS", "PARTIAL_SUCCESS", "BLOCKED", "CANCELLED",
@@ -131,27 +151,41 @@ class ProviderRetries(TrustedModel):
 
 @dataclass(frozen=True)
 class SourceSnapshot:
+    head: str
     tree: str
     files: dict[str, bytes]
 
 
-def source_snapshot(root: Path, package: DevelopmentPackage) -> SourceSnapshot:
+def source_snapshot(root: Path, package: DevelopmentPackage | None = None) -> SourceSnapshot:
     root = _directory(root)
-    observed = inspect_repository(root)
-    if (not observed.valid or observed.error or observed.dirty is not False or Path(observed.git_root) != root
-            or observed.head != package.manifest.baseline or root.name != package.manifest.repository):
+    git_dir = root / ".git"
+    _entry(git_dir, directory=True)
+    _check_git_metadata(git_dir)
+    if _entry(git_dir / "info" / "attributes", directory=False, missing=True) is not None:
+        raise GateError("Local Git info/attributes is unsupported for source import")
+    # Prevent repository setup from loading includes before the config subcommand handles --no-includes.
+    keys = _source_git(root, f"--git-dir={os.devnull}", "config", "--file", str(git_dir / "config"), "--no-includes",
+                       "--name-only", "--null", "--list").stdout.split(b"\0")[:-1]
+    if any(key not in _SOURCE_CONFIG and not (
+        (key.startswith(b"remote.") and key.rsplit(b".", 1)[-1] in (b"url", b"fetch", b"pushurl"))
+        or (key.startswith(b"branch.") and key.rsplit(b".", 1)[-1] in (b"remote", b"merge"))
+    ) for key in keys):
+        raise GateError("Unsupported local Git configuration for source import")
+    head = _source_git(root, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode("ascii").strip()
+    if package and (head != package.manifest.baseline or root.name != package.manifest.repository):
         raise GateError("Source repository name, cleanliness or exact baseline does not match the package")
-    head = observed.head
-    tree = _git(root, "--no-replace-objects", "rev-parse", head + "^{tree}").stdout.decode().strip()
-    listing = _git(root, "--no-replace-objects", "ls-tree", "-r", "-l", "-z", head).stdout
+    tree = _source_git(root, "rev-parse", head + "^{tree}").stdout.decode().strip()
+    listing = _source_git(root, "ls-tree", "-r", "-l", "-z", head).stdout
     rows = listing.split(b"\x00")[:-1]
     files, sizes, total = {}, [], 0
     for row in rows:
         metadata, raw_path = row.split(b"\t", 1)
         name = raw_path.decode("utf-8")
         mode, kind, oid, size = metadata.split()
-        if (mode, kind) != (b"100644", b"blob") or Path(name).name.casefold() == ".gitattributes":
-            raise GateError("AF05 source supports regular non-executable Git blobs without attribute files")
+        if (mode, kind) != (b"100644", b"blob"):
+            raise GateError("AF05 source supports only regular non-executable Git blobs")
+        if Path(name).name.casefold() == ".gitattributes" and name != ".gitattributes":
+            raise GateError("Only the exact root .gitattributes is supported for source import")
         length = int(size)
         sizes.append((name, oid, length))
         total += length
@@ -159,13 +193,32 @@ def source_snapshot(root: Path, package: DevelopmentPackage) -> SourceSnapshot:
         raise GateError("Source baseline exceeds the AF05 import limit")
     _safe_paths(tuple(name for name, _, _ in sizes))
     for name, oid, length in sizes:
-        data = _git(root, "--no-replace-objects", "cat-file", "blob", oid.decode("ascii")).stdout
+        data = _source_git(root, "cat-file", "blob", oid.decode("ascii")).stdout
         if len(data) != length:
             raise GateError("Source Git blob changed during inspection")
         files[name] = data
-    if _git(root, "rev-parse", "HEAD").stdout.decode().strip() != head:
+    if ".gitattributes" in files:
+        data = files[".gitattributes"]
+        rules = data.removesuffix(b"\n").split(b"\n")
+        if not set(rules) <= _ATTRIBUTE_RULES or len(rules) != len(set(rules)):
+            raise GateError("Unsupported tracked .gitattributes rule")
+    if files:
+        # Even ignored worktree attribute files can affect Git status. Compare the effective
+        # attributes of all approved paths before allowing Git to inspect the checkout.
+        names = b"".join(name.encode("utf-8") + b"\0" for name in files)
+        args = ("--all", "-z", "--stdin")
+        committed = _source_git(root, "check-attr", f"--source={head}", *args, input_data=names).stdout
+        checkout = _source_git(root, "check-attr", *args, input_data=names).stdout
+        if committed != checkout:
+            raise GateError("Source checkout supplies attributes outside the approved tree")
+    observed = inspect_repository(root, isolated=True)
+    if observed.error:
+        raise GateError(observed.error)
+    if not observed.valid or observed.dirty is not False or Path(observed.git_root) != root:
+        raise GateError("Source repository name, cleanliness or exact baseline does not match the package")
+    if observed.head != head or _source_git(root, "rev-parse", "HEAD").stdout.decode().strip() != head:
         raise GateError("Source HEAD changed during inspection")
-    return SourceSnapshot(tree, files)
+    return SourceSnapshot(head, tree, files)
 
 
 def preparation_inputs(package):
@@ -188,8 +241,11 @@ def _boundaries(package, snapshot):
         info = package.inventory.tasks[identifier]
         reads = tuple(sorted(set(info.reads) | set(task.scope)))
         if (set(info.reads) - known.keys() - set(task.scope)
-                or any(_sensitive(path) or Path(path).name.casefold() in ("opencode.json", "opencode.jsonc", "agents.md")
-                       for path in reads)):
+                or any(
+                    _sensitive(path) or Path(path).name.casefold() in (
+                        ".gitattributes", "opencode.json", "opencode.jsonc", "agents.md",
+                    ) for path in reads
+                )):
             raise GateError("Task reads must reference supported source paths or exact writable paths")
         paths_checked(reads)
         if any(known.get(path, 0) > MAX_FILE for path in reads) or (

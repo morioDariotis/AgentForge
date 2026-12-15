@@ -92,12 +92,14 @@ class Worktrees:
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         env.update(
             GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
-            GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
         )
         try:
             result = subprocess.run(
                 [self.git, "--no-pager", "--no-replace-objects", "-c", f"core.hooksPath={self.hooks}",
-                 "-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "-c", "commit.gpgsign=false",
+                 "-c", "core.fsmonitor=false", "-c", f"core.attributesFile={os.devnull}",
+                 "-c", f"core.excludesFile={os.devnull}",
+                 "-c", "core.longpaths=true", "-c", "commit.gpgsign=false",
                  "-c", "user.name=AgentForge Orchestrator", "-c", "user.email=agentforge@localhost",
                  "-C", str(root), *args],
                 capture_output=True, check=False, env=env, input=input_data, timeout=bounded_timeout(30),
@@ -148,7 +150,7 @@ class Worktrees:
     ) -> OwnedWorktree:
         self.hooks.mkdir(exist_ok=True)
         _directory(self.hooks)
-        report = inspect_repository(repository)
+        report = inspect_repository(repository, isolated=True)
         if report.error or not report.valid:
             raise GateError(report.error or "Invalid source repository")
         source = _directory(repository)

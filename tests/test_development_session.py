@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -22,7 +23,11 @@ adapter = import_module("agentforge.docker_adapter")
 codec = import_module("agentforge.workspace_bundle")
 verifier = import_module("agentforge.isolated_verifier")
 session_cli = import_module("agentforge.session_cli")
+session_results = import_module("agentforge.session_results")
 transport = import_module("agentforge.local_transport")
+
+PILOT_ATTRIBUTES = b"* text=auto\n*.py text eol=lf\n*.json text eol=lf\n*.md text eol=lf\n*.ps1 text eol=crlf\n"
+POWERSHELL_BLOB = b"Write-Output 'fixture'\n"
 
 
 def test_model_protocol_progress_does_not_invent_verification():
@@ -50,7 +55,7 @@ MODULES = {
 
 
 @pytest.fixture
-def session_factory(tmp_path, monkeypatch):
+def session_factory(tmp_path, monkeypatch, request):
     real_verifier = os.environ.get("AF05_VERIFY_REAL")
     docker = Path(shutil.which("docker")).resolve(strict=True) if real_verifier else tmp_path / "docker.exe"
     if not real_verifier:
@@ -64,7 +69,10 @@ def session_factory(tmp_path, monkeypatch):
     manager = worktrees.Worktrees(git_state)
     manager._git(root, "init", "-b", "fixture")
     (root / "README.md").write_bytes(b"# Controlled project\n")
-    manager._git(root, "add", "--", "README.md")
+    if getattr(request, "param", False):
+        (root / ".gitattributes").write_bytes(PILOT_ATTRIBUTES)
+        (root / "check.ps1").write_bytes(POWERSHELL_BLOB.replace(b"\n", b"\r\n"))
+    manager._git(root, "add", "--", ".")
     manager._git(root, "commit", "-m", "Fixture baseline")
     baseline = manager._git(root, "rev-parse", "HEAD").stdout.decode().strip()
     image = settings.CodingImage(id="sha256:" + "1" * 64, description="Fixture", opencode="2.4.3",
@@ -187,6 +195,116 @@ def session_factory(tmp_path, monkeypatch):
     return factory
 
 
+@pytest.mark.parametrize("session_factory", [True], indirect=True)
+def test_attributed_session_preserves_source_candidate_and_result(session_factory):
+    def read_powershell(_, __, inventory):
+        inventory["tasks"]["T01"]["reads"].append("check.ps1")
+
+    files, authorization, package, trace, responses = session_factory(mutate=read_powershell)
+    responses.append(b"VALUE = 1\n")
+    source = Path(authorization.preview.source)
+    original = development.source_snapshot(source, package)
+    assert original.files[".gitattributes"] == PILOT_ATTRIBUTES
+    assert original.files["check.ps1"] == POWERSHELL_BLOB
+    assert (source / "check.ps1").read_bytes() == POWERSHELL_BLOB.replace(b"\n", b"\r\n")
+
+    outcome = runner.execute_session(files, emit=lambda _: None)
+    assert outcome.outcome == "SUCCESS", outcome
+    assert all(".gitattributes" not in projection for _, _, _, projection in trace)
+    assert trace[0][3]["check.ps1"] == POWERSHELL_BLOB
+    _, _, progress = files.reopen()
+    root = files.root / "repo"
+    manager = worktrees.Worktrees(files.root / "trees", prepare=False)
+    assert manager._tree_entries(root, progress.staged_source) == manager._tree_entries(source, original.head)
+    assert (root / "check.ps1").read_bytes() == POWERSHELL_BLOB
+    scheduler, _ = runner._prepare(files, authorization, package, progress, original)
+    result = session_results.verify_published(files, scheduler, progress)
+    assert manager._tree_entries(root, result.commit) == manager._tree_entries(root, result.attempted)
+    assert manager._git(root, "show", f"{result.commit}:src/mod1.py").stdout == b"VALUE = 1\n"
+    for path in (".gitattributes", "check.ps1"):
+        assert manager._git(root, "show", f"{result.commit}:{path}").stdout == original.files[path]
+    patch = (files.root / "result.patch").read_bytes()
+    assert hashlib.sha256(patch).hexdigest() == result.patch
+    assert b"+VALUE = 1\n" in patch and b"diff --git a/.gitattributes" not in patch and b"check.ps1" not in patch
+    owned = manager.create(root, progress.preparation, start=result.attempted)
+    assert (Path(owned.root) / "check.ps1").read_bytes() == POWERSHELL_BLOB.replace(b"\n", b"\r\n")
+    candidate = runtime.Candidate(sha=result.attempted, baseline_sha=progress.preparation, plan_revision=1)
+    manager.observe(owned, candidate, ("src/mod1.py",))
+    assert manager.verifier_input(owned, candidate, ("check.ps1",), ()) == {"check.ps1": POWERSHELL_BLOB}
+    (Path(owned.root) / ".gitattributes").write_bytes(b"* text=auto\n")
+    with pytest.raises(ValueError, match="Protected candidate path"):
+        manager.checkpoint(owned, (".gitattributes",), "Attempt to edit attribute policy")
+    assert development.source_snapshot(source, package) == original
+    assert (source / "check.ps1").read_bytes() == POWERSHELL_BLOB.replace(b"\n", b"\r\n")
+
+
+@pytest.mark.parametrize(("path", "data", "reason"), [
+    (".gitattributes", b"* filter=program\n", "Unsupported tracked"),
+    (".gitattributes", b"* diff=program\n", "Unsupported tracked"),
+    (".gitattributes", b"* merge=program\n", "Unsupported tracked"),
+    (".gitattributes", b"* working-tree-encoding=UTF-16\n", "Unsupported tracked"),
+    (".gitattributes", b"* ident\n", "Unsupported tracked"),
+    (".gitattributes", b"*.py text eol=crlf\n", "Unsupported tracked"),
+    (".gitattributes", b"* text=auto\n* text=auto\n", "Unsupported tracked"),
+    ("sub/.gitattributes", b"* text=auto\n", "exact root"),
+    (".GITATTRIBUTES", b"* text=auto\n", "exact root"),
+])
+def test_source_rejects_unreviewed_attribute_rules(tmp_path, path, data, reason):
+    root = tmp_path / "source"
+    root.mkdir()
+    (tmp_path / "trees").mkdir()
+    manager = worktrees.Worktrees(tmp_path / "trees")
+    manager._git(root, "init", "--template=")
+    target = root / path
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(data)
+    blob = manager._git(root, "hash-object", "-w", "--no-filters", "--stdin", input_data=data).stdout.decode().strip()
+    manager._git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+    manager._git(root, "commit", "-m", "Unreviewed source rules")
+    with pytest.raises(ValueError, match=reason):
+        development.source_snapshot(root)
+
+
+@pytest.mark.parametrize("case", ["info", "include", "local-filter", "ignored", "global"])
+def test_source_does_not_inherit_extra_git_attributes(tmp_path, monkeypatch, case):
+    root = tmp_path / "source"
+    root.mkdir()
+    (tmp_path / "trees").mkdir()
+    manager = worktrees.Worktrees(tmp_path / "trees")
+    manager._git(root, "init", "--template=")
+    runner._write_tree(root, {".gitignore": b"sub/.gitattributes\n", ".gitattributes": PILOT_ATTRIBUTES,
+                              "sub/kept.py": b"VALUE = 1\n"})
+    manager._git(root, "add", "--", ".")
+    manager._git(root, "commit", "-m", "Isolated source rules")
+    extra = tmp_path / "attributes"
+    extra.write_bytes(b"* filter=external-program\n")
+    if case == "include":
+        manager._git(root, "config", "--local", "include.path", str(extra))
+    if case == "local-filter":
+        manager._git(root, "config", "--local", "filter.external-program.process", "should-never-run")
+    if case == "info":
+        (root / ".git" / "info").mkdir(exist_ok=True)
+        (root / ".git" / "info" / "attributes").write_bytes(extra.read_bytes())
+    if case == "ignored":
+        (root / "sub" / ".gitattributes").write_bytes(extra.read_bytes())
+    if case == "global":
+        config = tmp_path / ".gitconfig"
+        manager._git(root, "config", "--file", str(config), "core.attributesFile", str(extra))
+        default = tmp_path / ".config" / "git"
+        default.mkdir(parents=True)
+        (default / "attributes").write_bytes(extra.read_bytes())
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(default.parent))
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+        snapshot = development.source_snapshot(root)
+        assert snapshot.files["sub/kept.py"] == b"VALUE = 1\n"
+        check = manager._git(root, "check-attr", "filter", "--", "sub/kept.py")
+        assert check.stdout.strip().endswith(b": unspecified")
+    else:
+        with pytest.raises(ValueError, match="info/attributes|Unsupported local Git|outside the approved tree"):
+            development.source_snapshot(root)
+
+
 def test_serial_runner_uses_exact_session_approval_and_authenticates_pass(session_factory):
     files, authorization, package, trace, responses = session_factory()
     responses.append(b"VALUE = 1\n")
@@ -275,6 +393,7 @@ def test_partial_result_contains_only_verified_frontier(session_factory):
     assert len(trace) == 3
 
 
+@pytest.mark.parametrize("session_factory", [False, True], ids=("plain", "attributed"), indirect=True)
 def test_realistic_five_task_autonomous_acceptance(session_factory):
     files, authorization, package, trace, responses = session_factory(realistic=True)
     records, validation, metrics, report, api = MODULES.values()

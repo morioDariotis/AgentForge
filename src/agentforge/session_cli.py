@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from .development_package import GateInventory, Manifest, load_package, parse, scan
-from .development_session import SessionFiles, make_preview
+from .development_session import SessionFiles, make_preview, source_snapshot
 from .docker_backend import DockerBackend
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
@@ -25,7 +25,7 @@ from .native_limits import (
     request_budget,
 )
 from .native_tools import TOOL_BYTES
-from .repository import _directory, _entry, inspect_repository
+from .repository import _directory, _entry
 from .runtime import Review, RuntimeStore
 from .session_runner import execute_session
 from .workspace_settings import SettingsStore
@@ -35,11 +35,9 @@ def seal_package(root, source, identifier, name, version):
     files = scan(root)
     if "manifest.toml" in files:
         raise GateError("The package already has a manifest. Seal a new reviewed draft directory.")
-    observed = inspect_repository(source)
-    if not observed.valid or observed.error or observed.dirty is not False or Path(observed.git_root) != source:
-        raise GateError("Sealing requires the clean top level of the intended source repository")
+    snapshot = source_snapshot(source)
     header = {"package_id": identifier, "name": name, "version": version, "repository": source.name,
-              "baseline": observed.head, "integration": "local-result-branch"}
+              "baseline": snapshot.head, "integration": "local-result-branch"}
     lines = ["schema_version = 1", *(f"{key} = {json.dumps(value, ensure_ascii=False)}"
                                       for key, value in header.items()), "", "[files]"]
     lines.extend(f'{json.dumps(key)} = "{hashlib.sha256(data).hexdigest()}"' for key, data in sorted(files.items()))

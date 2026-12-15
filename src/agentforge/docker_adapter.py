@@ -218,11 +218,14 @@ class DockerAdapter:
                                                    accepted=(0, 1)).returncode == 0:
                 raise GateError("Writable path is ignored")
         worktrees._blob_rules(root, list(writes))
+        if self.gates.decision.source == "session-policy":
+            # Session projections use the same canonical bytes as the independent verifier,
+            # even when Git checks out a reviewed text file with CRLF on the host.
+            present = tuple(name for name in reads if name in tree or name not in writes)
+            files = worktrees.verifier_input(request.owned, request.candidate, present, ())
+            return view, state, root, files, writes, endpoints[0], observed.composition_digest
         files = {}
         for name in reads:
-            if name not in tree and name in writes and self.gates.decision.source == "session-policy":
-                # The same exact writable file can be absent initially and readable on repair.
-                continue
             if name not in tree or tree[name][0] != b"100644":
                 raise GateError("Projection requires a tracked non-executable regular file")
             with inside(root, name, directory=False).open("rb") as stream:
