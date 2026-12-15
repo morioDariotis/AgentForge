@@ -1,0 +1,2 @@
+# M02 interfaces
+Retain M01 domain and CLI APIs, use stdlib, and place immutable match records in qm/domain/match.py. Simulation uses local seeded Random, stable sorted player IDs and home-before-away processing. The core accepts explicit Squad snapshots, M01 Lineup assignments and Tactic presets. Rules are v1, from the pinned M02, RULES and SIMULATION documents. Read only the granted files. Use small targeted reads and edits and call finish after completing the scoped changes.

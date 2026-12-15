@@ -1,0 +1,360 @@
+{
+  "tasks": {
+    "T01": {
+      "reads": [
+        "qm/__init__.py",
+        "qm/domain/__init__.py",
+        "qm/domain/models.py",
+        "qm/sim/__init__.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "qm/__init__.py",
+            "qm/domain/__init__.py",
+            "qm/domain/match.py",
+            "qm/domain/models.py",
+            "qm/sim/__init__.py",
+            "qm/sim/scoring.py",
+            "verification/test_m02.py"
+          ],
+          "targets": [
+            "verification/test_m02.py"
+          ],
+          "required_tests": [
+            "verification/test_m02.py::test_scoring_transitions",
+            "verification/test_m02.py::test_rules_validation"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "qm/domain/match.py",
+            "qm/sim/scoring.py"
+          ],
+          "targets": [
+            "qm/domain/match.py",
+            "qm/sim/scoring.py"
+          ]
+        }
+      ]
+    },
+    "T02": {
+      "reads": [
+        "data/clubs.json",
+        "data/names.json",
+        "qm/__init__.py",
+        "qm/domain/__init__.py",
+        "qm/domain/match.py",
+        "qm/domain/models.py",
+        "qm/sim/__init__.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "data/clubs.json",
+            "data/names.json",
+            "qm/__init__.py",
+            "qm/domain/__init__.py",
+            "qm/domain/match.py",
+            "qm/domain/models.py",
+            "qm/sim/__init__.py",
+            "qm/sim/power.py",
+            "verification/test_m02.py"
+          ],
+          "targets": [
+            "verification/test_m02.py"
+          ],
+          "required_tests": [
+            "verification/test_m02.py::test_power_and_fatigue"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "qm/sim/power.py"
+          ],
+          "targets": [
+            "qm/sim/power.py"
+          ]
+        }
+      ]
+    },
+    "T03": {
+      "reads": [
+        "data/clubs.json",
+        "data/names.json",
+        "qm/__init__.py",
+        "qm/domain/__init__.py",
+        "qm/domain/match.py",
+        "qm/domain/models.py",
+        "qm/sim/__init__.py",
+        "qm/sim/power.py",
+        "qm/sim/scoring.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "data/clubs.json",
+            "data/names.json",
+            "qm/__init__.py",
+            "qm/domain/__init__.py",
+            "qm/domain/match.py",
+            "qm/domain/models.py",
+            "qm/sim/__init__.py",
+            "qm/sim/engine.py",
+            "qm/sim/power.py",
+            "qm/sim/scoring.py",
+            "verification/test_m02.py"
+          ],
+          "targets": [
+            "verification/test_m02.py"
+          ],
+          "required_tests": [
+            "verification/test_m02.py::test_engine_seeded_and_immutable",
+            "verification/test_m02.py::test_engine_controlled_roles_and_rng",
+            "verification/test_m02.py::test_lineup_validation_and_balance",
+            "verification/test_m02.py::test_tick_probability_thresholds",
+            "verification/test_m02.py::test_tick_probability_caps"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "qm/sim/engine.py"
+          ],
+          "targets": [
+            "qm/sim/engine.py"
+          ]
+        }
+      ]
+    },
+    "T04": {
+      "reads": [
+        "data/clubs.json",
+        "data/names.json",
+        "qm/__init__.py",
+        "qm/domain/__init__.py",
+        "qm/domain/match.py",
+        "qm/domain/models.py",
+        "qm/sim/__init__.py",
+        "qm/sim/engine.py",
+        "qm/sim/power.py",
+        "qm/sim/scoring.py"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "data/clubs.json",
+            "data/names.json",
+            "qm/__init__.py",
+            "qm/domain/__init__.py",
+            "qm/domain/match.py",
+            "qm/domain/models.py",
+            "qm/sim/__init__.py",
+            "qm/sim/engine.py",
+            "qm/sim/power.py",
+            "qm/sim/replay.py",
+            "qm/sim/scoring.py",
+            "verification/test_m02.py"
+          ],
+          "targets": [
+            "verification/test_m02.py"
+          ],
+          "required_tests": [
+            "verification/test_m02.py::test_replay_and_playoff"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "qm/sim/replay.py"
+          ],
+          "targets": [
+            "qm/sim/replay.py"
+          ]
+        }
+      ]
+    },
+    "T05": {
+      "reads": [
+        "data/README.md",
+        "data/clubs.json",
+        "data/lore_players.json",
+        "data/names.json",
+        "qm/__init__.py",
+        "qm/diagnostics.py",
+        "qm/domain/__init__.py",
+        "qm/domain/match.py",
+        "qm/domain/models.py",
+        "qm/domain/world.py",
+        "qm/sim/__init__.py",
+        "qm/sim/engine.py",
+        "qm/sim/power.py",
+        "qm/sim/replay.py",
+        "qm/sim/scoring.py",
+        "tasks/M00.md",
+        "tasks/M01.md",
+        "tasks/M02.md",
+        "tasks/M03.md",
+        "tasks/M04.md",
+        "tasks/M05.md",
+        "tasks/M06.md",
+        "tasks/M07.md",
+        "tasks/M08.md",
+        "tasks/M09.md"
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "kind": "pytest",
+          "inputs": [
+            "data/clubs.json",
+            "data/names.json",
+            "qm/__init__.py",
+            "qm/__main__.py",
+            "qm/diagnostics.py",
+            "qm/domain/__init__.py",
+            "qm/domain/match.py",
+            "qm/domain/models.py",
+            "qm/domain/world.py",
+            "qm/sim/__init__.py",
+            "qm/sim/engine.py",
+            "qm/sim/power.py",
+            "qm/sim/replay.py",
+            "qm/sim/scoring.py",
+            "verification/test_m02.py"
+          ],
+          "targets": [
+            "verification/test_m02.py"
+          ],
+          "required_tests": [
+            "verification/test_m02.py::test_match_cli"
+          ]
+        },
+        {
+          "id": "lint",
+          "kind": "ruff",
+          "inputs": [
+            "qm/__main__.py"
+          ],
+          "targets": [
+            "qm/__main__.py"
+          ]
+        }
+      ]
+    }
+  },
+  "final": [
+    {
+      "id": "original-m01",
+      "kind": "pytest",
+      "inputs": [
+        "data/README.md",
+        "data/clubs.json",
+        "data/lore_players.json",
+        "data/names.json",
+        "qm/__init__.py",
+        "qm/__main__.py",
+        "qm/diagnostics.py",
+        "qm/domain/__init__.py",
+        "qm/domain/match.py",
+        "qm/domain/models.py",
+        "qm/domain/world.py",
+        "qm/sim/__init__.py",
+        "qm/sim/engine.py",
+        "qm/sim/power.py",
+        "qm/sim/replay.py",
+        "qm/sim/scoring.py",
+        "tasks/M00.md",
+        "tasks/M01.md",
+        "tasks/M02.md",
+        "tasks/M03.md",
+        "tasks/M04.md",
+        "tasks/M05.md",
+        "tasks/M06.md",
+        "tasks/M07.md",
+        "tasks/M08.md",
+        "tasks/M09.md",
+        "verification/m01_blobs.py",
+        "verification/original_m01.py",
+        "verification/test_original_m01.py"
+      ],
+      "targets": [
+        "verification/test_original_m01.py"
+      ],
+      "required_tests": [
+        "verification/test_original_m01.py::test_original_m01_inventory"
+      ]
+    },
+    {
+      "id": "m02-integration",
+      "kind": "pytest",
+      "inputs": [
+        "data/clubs.json",
+        "data/names.json",
+        "qm/__init__.py",
+        "qm/__main__.py",
+        "qm/diagnostics.py",
+        "qm/domain/__init__.py",
+        "qm/domain/match.py",
+        "qm/domain/models.py",
+        "qm/domain/world.py",
+        "qm/sim/__init__.py",
+        "qm/sim/engine.py",
+        "qm/sim/power.py",
+        "qm/sim/replay.py",
+        "qm/sim/scoring.py",
+        "verification/test_m02.py"
+      ],
+      "targets": [
+        "verification/test_m02.py"
+      ],
+      "required_tests": [
+        "verification/test_m02.py::test_scoring_transitions",
+        "verification/test_m02.py::test_rules_validation",
+        "verification/test_m02.py::test_power_and_fatigue",
+        "verification/test_m02.py::test_engine_seeded_and_immutable",
+        "verification/test_m02.py::test_engine_controlled_roles_and_rng",
+        "verification/test_m02.py::test_lineup_validation_and_balance",
+        "verification/test_m02.py::test_tick_probability_thresholds",
+        "verification/test_m02.py::test_tick_probability_caps",
+        "verification/test_m02.py::test_replay_and_playoff",
+        "verification/test_m02.py::test_match_cli",
+        "verification/test_m02.py::test_changed_python_compiles"
+      ]
+    },
+    {
+      "id": "m02-lint",
+      "kind": "ruff",
+      "inputs": [
+        "qm/domain/match.py",
+        "qm/sim/scoring.py",
+        "qm/sim/power.py",
+        "qm/sim/engine.py",
+        "qm/sim/replay.py",
+        "qm/__main__.py"
+      ],
+      "targets": [
+        "qm/domain/match.py",
+        "qm/sim/scoring.py",
+        "qm/sim/power.py",
+        "qm/sim/engine.py",
+        "qm/sim/replay.py",
+        "qm/__main__.py"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "milestones": [
+    {
+      "id": "M02",
+      "title": "Deterministic Match Engine"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T01",
+      "milestone": "M02",
+      "title": "Match rules and scoring",
+      "objective": "Define immutable match types and pure scoring transitions.",
+      "spec": "tasks/T01.md",
+      "depends_on": [],
+      "scope": [
+        "qm/domain/match.py",
+        "qm/sim/scoring.py"
+      ],
+      "acceptance": [
+        "Validate periods and reproduce the 60:20 catch sequence."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        },
+        {
+          "id": "lint",
+          "type": "command",
+          "argv": [
+            "ruff"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T02",
+      "milestone": "M02",
+      "title": "Role power and tactics",
+      "objective": "Compute effective role ratings, fatigue, power and tactic factors.",
+      "spec": "tasks/T02.md",
+      "depends_on": [
+        "T01"
+      ],
+      "scope": [
+        "qm/sim/power.py"
+      ],
+      "acceptance": [
+        "Preserve exact role weights, fatigue, clamp and tactic factors."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        },
+        {
+          "id": "lint",
+          "type": "command",
+          "argv": [
+            "ruff"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T03",
+      "milestone": "M02",
+      "title": "Deterministic match engine",
+      "objective": "Simulate seeded matches with validated squads and complete event accounting.",
+      "spec": "tasks/T03.md",
+      "depends_on": [
+        "T02"
+      ],
+      "scope": [
+        "qm/sim/engine.py"
+      ],
+      "acceptance": [
+        "Verify deterministic events, custom periods, cooldown, exact thresholds, role absence and immutability."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        },
+        {
+          "id": "lint",
+          "type": "command",
+          "argv": [
+            "ruff"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T04",
+      "milestone": "M02",
+      "title": "Replay and score audit",
+      "objective": "Rebuild scoreboards from events and validate playoff tie comparisons.",
+      "spec": "tasks/T04.md",
+      "depends_on": [
+        "T03"
+      ],
+      "scope": [
+        "qm/sim/replay.py"
+      ],
+      "acceptance": [
+        "Reject corrupted events and preserve drawn scores during playoff comparison."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        },
+        {
+          "id": "lint",
+          "type": "command",
+          "argv": [
+            "ruff"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T05",
+      "milestone": "M02",
+      "title": "Match CLI",
+      "objective": "Expose the seeded match command while preserving the original CLI.",
+      "spec": "tasks/T05.md",
+      "depends_on": [
+        "T04"
+      ],
+      "scope": [
+        "qm/__main__.py"
+      ],
+      "acceptance": [
+        "Report exact score and event counts and reject invalid arguments."
+      ],
+      "gates": [
+        {
+          "id": "contract",
+          "type": "command",
+          "argv": [
+            "pytest"
+          ]
+        },
+        {
+          "id": "lint",
+          "type": "command",
+          "argv": [
+            "ruff"
+          ]
+        }
+      ]
+    }
+  ]
+}

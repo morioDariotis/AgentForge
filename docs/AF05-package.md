@@ -8,7 +8,17 @@ The manifest contains integer `schema_version = 1`, `package_id`, `name`, `versi
 
 `gates.json` has an object `tasks` keyed by task ID and a nonempty array `final`. Each task entry has optional `reads` and nonempty `gates`. A file gate has `id`, `kind: "file"`, `path`, and `text`. The latter represents exact UTF-8 bytes, including any explicit `\n`. Its portable declaration is `{"id":"NAME","type":"file"}`. The runner computes the predicate digest from those bytes. A command gate has `id`, `kind` of `pytest` or `ruff`, and exact `inputs` and `targets`. Its portable declaration uses `type: "command"` and `argv: ["pytest"]` or `["ruff"]`. For pytest, targets must be package-supplied trusted Python tests and `required_tests` must enumerate exact pytest node IDs. Do not supply conftest, package initializers, plugins or import roots. Tests must invoke candidate code through the reviewed subprocess contract. A final gate uses the same inventory shape and applies to the complete checkpoint.
 
-Only visible, portable ASCII package paths are supported. The importer rejects links, reparse points, hard-linked files, path collisions, duplicate JSON and TOML keys, unlisted files and oversized packages. Limits are 96 files, 512 KiB total, 64 KiB per member and 2 KiB per required Markdown document. Use UTF-8 and LF so the required context stays byte-exact. The source import supports 512 non-executable regular Git blobs totaling at most 4 MiB and rejects Git attribute files. A package can write at most 24 distinct files, and session-generated files are capped at 32 KiB each so later coding and verifier projections remain bounded without enlarging the container limits.
+Only visible, portable ASCII package paths are supported. The importer rejects links, reparse points, hard-linked files, path collisions, duplicate JSON and TOML keys, unlisted files and oversized packages. Limits are 96 files, 512 KiB total, 64 KiB per member and 2 KiB per required Markdown document. Use UTF-8 and LF so the required context stays byte-exact. The source import supports 512 non-executable regular Git blobs totaling at most 4 MiB. A package can write at most 24 distinct files, and session-generated files are capped at 32 KiB each so later coding and verifier projections remain bounded without enlarging the container limits.
+
+AF06.1a permits an exact root `.gitattributes` with unique literal rules from the following set. The file stays protected and outside coding projections. Nested attributes, local `.git/info/attributes`, custom drivers, filters, encodings and other unreviewed rules fail closed. Use the repository owner's Windows session with Git ownership checks enabled. Import reads canonical source blobs and requires the scratch index to reproduce the original tree, even when a host checkout renders PowerShell files with CRLF.
+
+```gitattributes
+* text=auto
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+```
 
 ## Authoring for independent review
 

@@ -1,0 +1,22 @@
+schema_version = 1
+package_id = "quidditch-m02"
+name = "Quidditch Manager M02"
+version = "1.0"
+repository = "quidditch manager"
+baseline = "28a50395415b908f15006f0c46615981f3c560b7"
+integration = "local-result-branch"
+
+[files]
+"ACCEPTANCE.md" = "e8dc5a3431bebd083a76bbdc9a975467352e098970e372939408762aada0a80b"
+"ARCHITECTURE.md" = "8344ee7283732b01d4f2aca63b4485b150664584991f60f02d4bbfee26477e7c"
+"gates.json" = "d4dc8ddd80b3cd4f2ff297ee2b9ab13190cdec267056aacab43682b51834d89e"
+"plan.json" = "95934dcb23c64a6bc997f06e1ba9a43bfdcc1f1dba92e621c5c81f58fcb71a5f"
+"tasks/T01.md" = "3cdfd6101a9da7bbfc8c93c29f752b2bcab8e8ad7f4d6db2656a21d667d307e6"
+"tasks/T02.md" = "4a6e42981db1f5853fbfcfbd037d8fba2c463199d01013d211bedeebb21a8958"
+"tasks/T03.md" = "496e42a92e245f9e70b570b61eab44bc0a3b41faf09dfeaf1423d97ba6f2605b"
+"tasks/T04.md" = "67df4d08361a716b549e095b6e00ccfd45d059bc563a577d7337e1c76b306da0"
+"tasks/T05.md" = "39438f1d53e23af71449b5ff81394384f8ed572b853d7271227598c4f9c461de"
+"verification/m01_blobs.py" = "bbec99f8ae5d2c8206d2eb3111cbc3147c8007b0fd1acef5ddf6d19461aaf90f"
+"verification/original_m01.py" = "c5e4bd1fda1ff68c5463a9919453a424f7353aacd0a113130cd576a15c8b5e93"
+"verification/test_m02.py" = "a54a0c20bb48a5c7da55df89ff1d8f2db5506a0c1c76638e17e7bf3b32807d9c"
+"verification/test_original_m01.py" = "926509c6609d83d8785685598762a4699fe0d12aba6f9d7d703586af71fa3326"

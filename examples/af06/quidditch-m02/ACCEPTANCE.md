@@ -1,0 +1,2 @@
+# M02 acceptance
+Independent functional and scoped Ruff gates cover each stage. The final candidate passes all 20 exact original unittest cases without skips, the M02 checks and Ruff on the six writable files. Preserve M01 data, tests and CLI. Review the local result and its receipts before recording M02 status or integrating. No league, economy, progression, GUI, data changes or new dependencies. The regular match can draw; playoff comparison is an independent helper.
