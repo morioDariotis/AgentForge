@@ -25,6 +25,7 @@ verifier = import_module("agentforge.isolated_verifier")
 session_cli = import_module("agentforge.session_cli")
 session_results = import_module("agentforge.session_results")
 transport = import_module("agentforge.local_transport")
+workflow = import_module("agentforge.workflow")
 
 PILOT_ATTRIBUTES = b"* text=auto\n*.py text eol=lf\n*.json text eol=lf\n*.md text eol=lf\n*.ps1 text eol=crlf\n"
 POWERSHELL_BLOB = b"Write-Output 'fixture'\n"
@@ -193,6 +194,62 @@ def session_factory(tmp_path, monkeypatch, request):
         return files, authorization, package, trace, responses
 
     return factory
+
+
+def test_workflow_compiles_runs_reviews_and_preserves_source(session_factory, tmp_path, monkeypatch):
+    preflight, authorization, catalog, trace, responses = session_factory()
+    source = Path(authorization.preview.source)
+    proposal = workflow.seed_proposal(source, preflight.package, "README.md")
+    compiled = workflow.compile_proposal(source, proposal, preflight.package)
+    assert workflow.compile_proposal(source, workflow.import_proposal(proposal.model_dump_json()), preflight.package).digest == compiled.digest
+    assert compiled.inventory == catalog.inventory
+    assert proposal.spec_digest.encode() in compiled.files["ARCHITECTURE.md"]
+    change = proposal.tasks[0].model_copy(update={"writes": ("rogue.py",)})
+    with pytest.raises(ValueError, match="write scopes"):
+        workflow.compile_proposal(source, proposal.model_copy(update={"tasks": (change,)}), preflight.package)
+    with pytest.raises(ValueError, match="milestone specification"):
+        workflow.compile_proposal(source, proposal.model_copy(update={"spec_digest": "0" * 64}), preflight.package)
+
+    cockpit = workflow.Workflow(tmp_path / "desktop")
+    monkeypatch.setattr(cockpit.settings, "load", lambda: SimpleNamespace(settings=authorization.preview.settings))
+    monkeypatch.setattr(workflow, "DockerBackend", runner.DockerBackend)
+    real_preview = workflow.make_preview
+    monkeypatch.setattr(workflow, "make_preview", lambda *args, **kwargs: real_preview(
+        *args, **kwargs, identify=lambda _, model: next(w.identity for w in authorization.preview.workers
+                                                      if w.identity.model == model)))
+    preview = cockpit.preview(source, compiled, executor="opencode", native_image=None, attempts=(2, 1),
+                               seconds=3600, attempt_seconds=120)
+    with pytest.raises(ValueError, match="exact current preview"):
+        cockpit.run(preview, compiled, "0" * 64, Event(), lambda _: None)
+    responses.append(b"VALUE = 1\n")
+    lines = []
+    outcome, result, report, patch, verdict, operator = cockpit.run(
+        preview, compiled, settings.fingerprint(preview), Event(), lines.append)
+    assert outcome.outcome == "SUCCESS" and result and not verdict and len(trace) == 1
+    assert "Final gate bytes" in "\n".join(lines)
+    assert "PASS" in report and "+VALUE = 1" in patch
+    decision = workflow.Disposition(session=preview.id, result=result, reviewer=operator, decision="accept")
+    with pytest.raises(ValueError, match="exact result"):
+        cockpit.decide(decision, "0" * 64)
+    cockpit.decide(decision, settings.fingerprint(decision))
+    assert cockpit.inspect(preview.id)[4] == decision
+    with pytest.raises(ValueError, match="current verified result"):
+        cockpit.decide(decision.model_copy(update={"decision": "reject"}), settings.fingerprint(
+            decision.model_copy(update={"decision": "reject"})))
+    assert development.source_snapshot(source).head == authorization.preview.baseline
+    assert not (source / "src").exists()
+    (cockpit.base / preview.id[:16] / "result.patch").write_bytes(b"forged")
+    with pytest.raises(ValueError, match="Published result or patch"):
+        cockpit.inspect(preview.id)
+
+
+def test_spec_kit_inputs_are_plain_bounded_documents(tmp_path):
+    for name in ("spec.md", "plan.md", "tasks.md"):
+        (tmp_path / name).write_text(f"Review {name}", encoding="utf-8")
+    assert "## tasks.md\nReview tasks.md" in workflow.spec_kit_artifacts(tmp_path)
+    (tmp_path / "plan.md").write_bytes(b"a" * 16_385)
+    with pytest.raises(ValueError, match="safe read boundary"):
+        workflow.spec_kit_artifacts(tmp_path)
 
 
 @pytest.mark.parametrize("session_factory", [True], indirect=True)

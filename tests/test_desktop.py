@@ -71,6 +71,32 @@ def test_controls_do_not_execute_without_exact_preview(application, tmp_path):
     window.close()
 
 
+def test_workflow_dialog_delivers_progress_and_prevents_close_while_running(application, tmp_path):
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "desktop")
+    window.open_workflow()
+    dialog = window.workflow_dialog
+    entered, settled = Event(), []
+
+    def operation(emit, cancel):
+        emit("Verifying fixture")
+        entered.set()
+        assert cancel.wait(5)
+        return "settled"
+
+    try:
+        dialog.job(operation, settled.append, cancellable=True)
+        wait(application, lambda: entered.is_set() and "Verifying fixture" in dialog.events.toPlainText())
+        assert not dialog.close()
+        assert not window.close()
+        assert dialog.cancel_button.isEnabled() and not dialog.tabs.isEnabled()
+        dialog.cancel_button.click()
+        wait(application, lambda: settled == ["settled"])
+        assert dialog.tabs.isEnabled() and dialog.close()
+    finally:
+        dialog.cancel()
+        window.close()
+
+
 def test_switching_project_invalidates_preview_and_approval(application, tmp_path):
     window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "state")
     window.preview, window.approved, window.preview_origin = object(), "old", window._paths()

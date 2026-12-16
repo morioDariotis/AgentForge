@@ -227,3 +227,14 @@ def parse(files: dict[str, bytes]) -> DevelopmentPackage:
 
 def load_package(root: Path) -> DevelopmentPackage:
     return parse(scan(root))
+
+
+def seal_bytes(files, *, repository, baseline, identifier, name, version):
+    if "manifest.toml" in files:
+        raise GateError("The package already has a manifest. Seal a new reviewed draft directory.")
+    header = {"package_id": identifier, "name": name, "version": version, "repository": repository,
+              "baseline": baseline, "integration": "local-result-branch"}
+    lines = ["schema_version = 1", *(f"{key} = {json.dumps(value, ensure_ascii=False)}"
+                                      for key, value in header.items()), "", "[files]"]
+    lines.extend(f'{json.dumps(key)} = "{hashlib.sha256(data).hexdigest()}"' for key, data in sorted(files.items()))
+    return parse({**files, "manifest.toml": ("\n".join(lines) + "\n").encode()})

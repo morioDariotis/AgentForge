@@ -1,6 +1,5 @@
 """Operator commands for validating and running one authorized local package."""
 
-import hashlib
 import json
 import math
 import signal
@@ -9,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
-from .development_package import GateInventory, Manifest, load_package, parse, scan
+from .development_package import GateInventory, Manifest, load_package, scan, seal_bytes
 from .development_session import SessionFiles, make_preview, source_snapshot
 from .docker_backend import DockerBackend
 from .gate_engine import redact
@@ -36,15 +35,10 @@ def seal_package(root, source, identifier, name, version):
     if "manifest.toml" in files:
         raise GateError("The package already has a manifest. Seal a new reviewed draft directory.")
     snapshot = source_snapshot(source)
-    header = {"package_id": identifier, "name": name, "version": version, "repository": source.name,
-              "baseline": snapshot.head, "integration": "local-result-branch"}
-    lines = ["schema_version = 1", *(f"{key} = {json.dumps(value, ensure_ascii=False)}"
-                                      for key, value in header.items()), "", "[files]"]
-    lines.extend(f'{json.dumps(key)} = "{hashlib.sha256(data).hexdigest()}"' for key, data in sorted(files.items()))
-    files["manifest.toml"] = ("\n".join(lines) + "\n").encode()
-    package = parse(files)
+    package = seal_bytes(files, repository=source.name, baseline=snapshot.head,
+                         identifier=identifier, name=name, version=version)
     with (_directory(root) / "manifest.toml").open("xb") as file:
-        file.write(files["manifest.toml"])
+        file.write(package.files["manifest.toml"])
     return package
 
 

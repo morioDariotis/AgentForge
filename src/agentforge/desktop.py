@@ -128,6 +128,7 @@ class Desktop(QMainWindow):
         self.guided_origin = None
         self.guided_settings = None
         self.experiment_dialog = None
+        self.workflow_dialog = None
         self.form_drafts = {}
         self.editing_task = None
         self.preferred_milestone = None
@@ -164,6 +165,9 @@ class Desktop(QMainWindow):
         self.home_primary.setProperty("primary", True)
         self.home_primary.clicked.connect(self._home_action)
         home.addWidget(self.home_primary)
+        workflow_button = QPushButton("Autonomous development")
+        workflow_button.clicked.connect(self.open_workflow)
+        home.addWidget(workflow_button)
         self.home_recent = QLabel("No saved projects yet.")
         self.home_recent.setWordWrap(True)
         home.addWidget(self.home_recent)
@@ -383,6 +387,14 @@ class Desktop(QMainWindow):
             self.new_experiment()
         else:
             self.navigation.setCurrentRow(4)
+
+    def open_workflow(self):
+        from .workflow_dialog import WorkflowDialog
+
+        if self.workflow_dialog is None:
+            self.workflow_dialog = WorkflowDialog(self, Job)
+        self.workflow_dialog.show()
+        self.workflow_dialog.raise_()
 
     def _settings_page(self, layout):
         layout.addWidget(QLabel("Review the local environment once, then reuse it for each experiment."))
@@ -1704,7 +1716,9 @@ class Desktop(QMainWindow):
                 self._job(export, lambda _: self.statusBar().showMessage("Report saved"))
 
     def closeEvent(self, event):
-        if self.started is not None or self.lab_cancel is not None:
+        if self.started is not None or self.lab_cancel is not None or (
+            self.workflow_dialog and self.workflow_dialog.active
+        ):
             self.statusBar().showMessage("Wait for the active attempt or cancel it before closing.")
             event.ignore()
         else:
