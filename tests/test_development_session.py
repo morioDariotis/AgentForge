@@ -352,6 +352,8 @@ def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_p
         return True
 
     monkeypatch.setattr(dialog, "confirm", approve)
+    inspected = []
+    monkeypatch.setattr(dialog, "show_text", lambda *content: inspected.append(content))
     try:
         dialog.source.setText(str(source))
         dialog.catalog.setText(str(preflight.package))
@@ -371,6 +373,9 @@ def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_p
         buttons["Preview structured proposal"].click()
         settled()
         assert dialog.architect_review and len(calls) == 1, dialog.status.text()
+        assert "Proposal schema" not in dialog.architect_content.toPlainText()
+        buttons["Advanced request inspection"].click()
+        assert "Proposal schema" in inspected[-1][1] and "README.md" in inspected[-1][1]
         buttons["Approve and send"].click()
         settled()
         assert dialog.tasks.topLevelItemCount() == 1 and len(calls) == 2, dialog.status.text()

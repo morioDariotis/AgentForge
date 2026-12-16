@@ -99,6 +99,7 @@ class WorkflowDialog(QDialog):
         self.buttons(self.architect, ("Preview structured proposal", self.preview_architect),
                      ("Preview requirements discussion", lambda: self.preview_architect(discussion=True)),
                      ("Approve and send", self.generate_architect))
+        self.buttons(self.architect, ("Advanced request inspection", self.inspect_architect))
 
         self.execution = self.page("Execution")
         self.buttons(self.execution, ("Compile and preview", self.preview), ("Advanced execution inspection", self.advanced_execution),
@@ -413,8 +414,20 @@ class WorkflowDialog(QDialog):
         self.architect_review = review
         paid = self.inference.policy.model("architect")
         destination = f"{self.inference.policy.endpoint} / {paid.model}" if paid else review.identity.model
-        self.architect_content.setPlainText(f"Review {review.purpose} request to {destination}\n"
-                                            f"Approval digest {fingerprint(review)}\n\n{review.prompt}")
+        extra = self.architect_paths.text().strip()
+        self.architect_content.setPlainText(
+            f"Review {review.purpose} request to {destination}\n"
+            f"Repository {review.source}\nBaseline {review.baseline}\n"
+            f"Tracked milestone {review.spec or 'None selected'}\n"
+            f"Additional tracked context {extra or 'None'}\n"
+            f"{len(review.prompt.encode())} bytes include the objective and reviewed catalog.\n\n"
+            "Use Advanced request inspection to read the exact outbound text and approval details."
+        )
+
+    def inspect_architect(self):
+        review = self.architect_review
+        if review:
+            self.show_text("Exact architecture request", f"Approval digest {fingerprint(review)}\n\n{review.prompt}")
 
     def generate_architect(self):
         review, inference = self.architect_review, self.inference
