@@ -26,6 +26,8 @@ session_cli = import_module("agentforge.session_cli")
 session_results = import_module("agentforge.session_results")
 transport = import_module("agentforge.local_transport")
 workflow = import_module("agentforge.workflow")
+inference_module = import_module("agentforge.inference")
+inference_fixture = import_module("test_inference")
 
 PILOT_ATTRIBUTES = b"* text=auto\n*.py text eol=lf\n*.json text eol=lf\n*.md text eol=lf\n*.ps1 text eol=crlf\n"
 POWERSHELL_BLOB = b"Write-Output 'fixture'\n"
@@ -134,6 +136,19 @@ def session_factory(tmp_path, monkeypatch, request):
             payload = codec.decode(json.dumps(material["files"]).encode())
             assert all(not name.startswith(("verification/", "af-package/")) for name in payload)
             trace.append((identity.model, prompt, tuple(material["writes"]), dict(payload)))
+            provider_text = None
+            if self.inference:
+                # The controlled worker sends its bound task prompt over the host route.
+                stage = "escalation" if identity.model == "af-cloud-escalation" else "implementation"
+                output = bytearray()
+                self.inference.exchange(
+                    identity, stage, identity.endpoint, identity.model, "POST", "/v1/chat/completions",
+                    json.dumps({"model": identity.model, "messages": [{"role": "user", "content": material["prompt"]}],
+                                "max_tokens": 500}).encode(), timeout=10, cancel=cancel,
+                    start=lambda _: None, write=output.extend,
+                )
+                provider_text = json.loads(output)["choices"][0]["message"]["content"]
+                assert b"fixture-openai-credential" not in seed
             def cleanup_record(response):
                 owner = self.state / run_id
                 owner.mkdir()
@@ -152,7 +167,7 @@ def session_factory(tmp_path, monkeypatch, request):
                 self._store(owner / "workspace.json", workspace)
 
             for name in material["writes"]:
-                response = responses.pop(0)
+                response = provider_text.encode() if provider_text is not None else responses.pop(0)
                 if isinstance(response, dict):
                     payload.update(response)
                 elif isinstance(response, Exception):
@@ -194,6 +209,101 @@ def session_factory(tmp_path, monkeypatch, request):
         return files, authorization, package, trace, responses
 
     return factory
+
+
+def test_hybrid_architect_and_verified_escalation_share_budget(session_factory, tmp_path, monkeypatch):
+    preflight, authorization, _, trace, _ = session_factory()
+    source = Path(authorization.preview.source)
+    review_settings = authorization.preview.settings.model_copy(update={"chain": ("fast",)})
+    proposal = workflow.seed_proposal(source, preflight.package, "README.md")
+    calls = []
+
+    def reply(model, content, options):
+        response = {"model": model, "choices": [{"message": {"role": "assistant", "content": content},
+                                                "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 130, "completion_tokens": 47, "total_tokens": 177}}
+        options["start"]("application/json")
+        options["write"](json.dumps(response).encode())
+
+    def cloud(host, port, path, body, *, authorization, **options):
+        request = json.loads(body)
+        assert host == "provider.invalid" and port == 443 and path.endswith("/chat/completions")
+        assert authorization == "fixture-openai-credential" and authorization not in body.decode()
+        calls.append(request["model"])
+        if request["model"] == "fixture-plan":
+            assert "README.md" in request["messages"][0]["content"]
+            reply(request["model"], proposal.model_dump_json(), options)
+        else:
+            assert "escalation" in request["messages"][0]["content"]
+            reply(request["model"], "VALUE = 1\n", options)
+
+    def local(_, model, _method, _path, body, **options):
+        assert b"fixture-openai-credential" not in body
+        calls.append(model)
+        reply(model, "VALUE = -2\n", options)
+
+    base = inference_fixture.build_policy()
+    paid = tuple(model.model_copy(update={"input_ceiling": 32_768}) for model in base.paid)
+    policy = base.model_copy(update={"paid": paid, "budget": base.budget.model_copy(
+        update={"micros": 100_000, "tokens": 120_000, "seconds": 900, "requests": 3})})
+    session = inference_module.InferenceSession(policy, "fixture-openai-credential", send_cloud=cloud, send_local=local)
+    cockpit = workflow.Workflow(tmp_path / "desktop")
+    monkeypatch.setattr(cockpit.settings, "load", lambda: SimpleNamespace(settings=review_settings))
+    monkeypatch.setattr(workflow, "DockerBackend", runner.DockerBackend)
+    real_preview = workflow.make_preview
+    monkeypatch.setattr(workflow, "make_preview", lambda *args, **kwargs: real_preview(
+        *args, **kwargs, identify=lambda _, model: next(w.identity for w in authorization.preview.workers
+                                                      if w.identity.model == model)))
+    architect = cockpit.architect_preview(source, preflight.package, "README.md", (),
+                                          "Develop and verify the component", "", session)
+    with pytest.raises(ValueError, match="exact, current"):
+        cockpit.generate_proposal(architect, "0" * 64, preflight.package, session, Event())
+    assert not calls
+    generated = cockpit.generate_proposal(architect, settings.fingerprint(architect), preflight.package, session, Event())
+    with pytest.raises(ValueError, match="consumed"):
+        cockpit.generate_proposal(architect, settings.fingerprint(architect), preflight.package, session, Event())
+    package = workflow.compile_proposal(source, generated, preflight.package)
+    preview = cockpit.preview(source, package, executor="opencode", native_image=None, attempts=(1, 1),
+                               seconds=900, attempt_seconds=120, inference=session)
+    assert preview.inference_ledger == architect.ledger
+    lines = []
+    outcome, result, report, patch, _, operator = cockpit.run(
+        preview, package, settings.fingerprint(preview), Event(), lines.append, session)
+    assert outcome.outcome == "SUCCESS", (outcome, lines, report)
+    assert calls == ["fixture-plan", "fast", "fixture-code"]
+    assert [row[1]["mode"] for row in trace] == ["initial", "escalation"]
+    assert "+VALUE = 1" in patch
+    decision = workflow.Disposition(session=preview.id, result=result, reviewer=operator, decision="accept")
+    cockpit.decide(decision, settings.fingerprint(decision))
+    assert cockpit.inspect(preview.id)[4] == decision
+    ledger = session.ledger.summary()
+    assert [row["role"] for row in ledger["requests"]] == ["architect", "implementation", "escalation"]
+    assert all(row["input_tokens"] == 130 for row in ledger["requests"])
+    assert "fixture-openai-credential" not in report + preview.model_dump_json()
+    persisted = json.loads((cockpit.base / f"planning-{architect.ledger}.json").read_bytes())
+    assert persisted["requests"] == ledger["requests"]
+
+
+def test_cloud_only_preview_never_selects_a_local_model(session_factory):
+    preflight, authorization, package, _, _ = session_factory()
+    example = inference_fixture.build_policy()
+    cloud = inference_module.InferencePolicy(
+        mode="CLOUD", endpoint=example.endpoint, budget=example.budget,
+        paid=(example.paid[0], example.paid[1].model_copy(update={"role": "implementation"}),
+              example.paid[1].model_copy(update={"role": "repair", "model": "fixture-repair"})),
+    )
+    controlled = inference_module.InferenceSession(cloud, "fixture-credential")
+    old = authorization.preview
+    backend = runner.DockerBackend(Path(old.settings.docker.path), preflight.base)
+
+    def reject_local(*_):
+        pytest.fail("Cloud-only workflow tried to select a local worker")
+
+    preview = development.make_preview(Path(old.source), package, old.settings, backend, max_seconds=300,
+                                       identify=reject_local, attempts=(1, 2), inference=controlled)
+    assert [(row.profile_model, row.attempts) for row in preview.workers] == [
+        ("cloud/implementation", 1), ("cloud/repair", 2),
+    ]
 
 
 def test_workflow_compiles_runs_reviews_and_preserves_source(session_factory, tmp_path, monkeypatch):

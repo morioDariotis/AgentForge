@@ -17,6 +17,7 @@ from .development_package import CommandCheck, DevelopmentPackage, load_package
 from .docker_backend import DockerBackend
 from .gate_engine import redact
 from .gate_spec import GateError, TrustedModel, canonical_bytes, fingerprint
+from .inference import InferencePolicy, PaidRole
 from .laboratory import ENDPOINT
 from .local_approval import Digest, GitSha, ImageId, RunId
 from .local_model_identity import LocalIdentity, observe_identity
@@ -61,6 +62,11 @@ Outcome = Literal["AUTHORIZED", "RUNNING", "SUCCESS", "PARTIAL_SUCCESS", "BLOCKE
 class Worker(TrustedModel):
     identity: LocalIdentity
     attempts: Annotated[int, Field(ge=1, le=4)]
+    cloud_role: PaidRole | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @property
+    def profile_model(self):
+        return "cloud/" + self.cloud_role if self.cloud_role else "ollama/" + self.identity.model
 
 
 class TaskBoundary(TrustedModel):
@@ -95,6 +101,8 @@ class SessionPreview(TrustedModel):
     expires: datetime
     executor: Executor = Field(default="opencode", exclude_if=lambda value: value == "opencode")
     native_image: NativeImage | None = Field(default=None, exclude_if=lambda value: value is None)
+    inference_policy: InferencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
+    inference_ledger: RunId | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_executor(self):
@@ -102,6 +110,19 @@ class SessionPreview(TrustedModel):
             raise ValueError("Native sessions require an exact native image and toolchain")
         if self.executor == "native" and self.infrastructure not in ("stop", "retry-settled-once"):
             raise ValueError("OpenCode provider recovery is unavailable for native sessions")
+        if bool(self.inference_policy) != bool(self.inference_ledger):
+            raise ValueError("An accounted inference policy must bind the workflow ledger")
+        cloud = tuple(worker.cloud_role for worker in self.workers if worker.cloud_role)
+        if cloud and (self.executor != "opencode" or self.inference_policy is None):
+            raise ValueError("Cloud coding requires an explicitly approved OpenCode session")
+        if self.inference_policy:
+            policy = self.inference_policy
+            expected = tuple(name for name in ("implementation", "repair", "escalation") if policy.model(name))
+            if (cloud != expected or any(worker.identity != policy.route_identity(worker.cloud_role)
+                                         for worker in self.workers if worker.cloud_role)
+                    or (policy.mode == "CLOUD" and len(cloud) != len(self.workers))
+                    or (policy.mode == "HYBRID" and (len(self.workers) == 1 or self.workers[-1].cloud_role != "escalation"))):
+                raise ValueError("Worker routes differ from the approved execution profile")
         return self
 
     @property
@@ -301,7 +322,7 @@ def invocation(check: CommandCheck, verifier: VerifierImage, digest):
 
 def make_preview(source, package, settings, backend, *, max_seconds, attempt_seconds=120, attempts=None,
                  infrastructure: InfrastructurePolicy = "stop", executor: Executor = "opencode",
-                 native_image: str | None = None, identify=observe_identity):
+                 native_image: str | None = None, identify=observe_identity, inference=None):
     from .isolated_verifier import DockerVerifier
 
     settings.validate_paths()
@@ -330,12 +351,21 @@ def make_preview(source, package, settings, backend, *, max_seconds, attempt_sec
                 if not DockerVerifier.tools_available(backend, spec):
                     raise GateError(f"Approved offline {check.kind} verifier or toolchain is unavailable")
                 commands.append(spec)
-    limits = attempts if attempts is not None else (2, *(1 for _ in settings.chain[1:]))
+    policy = inference.policy if inference is not None else None
+    local = settings.chain if policy is None or policy.mode != "CLOUD" else ()
+    cloud_roles = tuple(name for name in ("implementation", "repair", "escalation")
+                        if policy and policy.model(name))
+    count = len(local) + len(cloud_roles)
+    limits = attempts if attempts is not None else (2, *(1 for _ in range(count - 1)))
+    if not 1 <= count <= 4 or len(limits) != count:
+        raise GateError("Supply one attempt count per worker in the approved chain, up to four workers")
     workers = tuple(Worker(identity=identify(LOCAL_RELAY, model), attempts=limit)
-                    for model, limit in zip(settings.chain, limits, strict=True))
+                    for model, limit in zip(local, limits[:len(local)], strict=True))
     if any((row.identity.model, row.identity.endpoint) != (model, LOCAL_RELAY)
-           for row, model in zip(workers, settings.chain, strict=True)):
+           for row, model in zip(workers, local, strict=True)):
         raise GateError("Model observation differs from the approved local model name or endpoint")
+    workers += tuple(Worker(identity=policy.route_identity(role), attempts=limit, cloud_role=role)
+                     for role, limit in zip(cloud_roles, limits[len(local):], strict=True))
     if native:
         inputs = preparation_inputs(package)
         for boundary in boundaries:
@@ -348,7 +378,8 @@ def make_preview(source, package, settings, backend, *, max_seconds, attempt_sec
                           source_tree=snapshot.tree, package_digest=package.digest, settings_digest=fingerprint(settings),
                           settings=settings, workers=workers, source_limits=boundaries,
                           max_seconds=max_seconds, attempt_seconds=attempt_seconds, infrastructure=infrastructure,
-                          expires=datetime.now(UTC) + timedelta(minutes=15), executor=executor, native_image=native)
+                          expires=datetime.now(UTC) + timedelta(minutes=15), executor=executor, native_image=native,
+                          inference_policy=policy, inference_ledger=inference.ledger.id if inference else None)
 
 
 class SessionFiles:

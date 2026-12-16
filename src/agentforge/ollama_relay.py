@@ -125,6 +125,16 @@ def relay_chat(
     """Stream Ollama bytes to a trusted sink. Errors contain no upstream response body."""
     host, port = loopback(endpoint)
     approved = validate_request(method, path, body, model)
+    return exchange_chat(host, port, CHAT_PATH, approved, timeout=timeout, cancel=cancel, start=start,
+                         write=write, observe=observe, cleanup_failure=cleanup_failure, phase=phase)
+
+
+def exchange_chat(
+    host, port, path, body, *, timeout, cancel, start, write, observe=None,
+    cleanup_failure=None, phase=lambda _: None, authorization=None,
+):
+    """Transport for already validated Chat Completions requests. No redirects or retries."""
+    provider = "OpenAI-compatible provider" if authorization is not None else "Ollama"
     if observe:
         observe("authorized", 1)
     if not 0 < timeout <= 300:
@@ -137,7 +147,8 @@ def relay_chat(
             raise RelayError("Inference cancelled or timed out")
         return budget
 
-    connection = http.client.HTTPConnection(host, port, timeout=min(remaining(), 5))
+    connector = http.client.HTTPSConnection if authorization is not None else http.client.HTTPConnection
+    connection = connector(host, port, timeout=min(remaining(), 5))
     done = Event()
     watcher = None
     response_scope = ExitStack()
@@ -148,7 +159,7 @@ def relay_chat(
         phase("upstream.exchange")
         transport = connection.sock
         if transport is None:
-            raise RelayError("Ollama connection did not expose a socket")
+            raise RelayError(f"{provider} connection did not expose a socket")
 
         def interrupt() -> None:
             while not done.wait(timeout=0.1):
@@ -164,18 +175,21 @@ def relay_chat(
         transport.settimeout(remaining())
         if observe:
             observe("forwarded", 1)
-        connection.request("POST", CHAT_PATH, body=approved, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if authorization is not None:
+            headers["Authorization"] = "Bearer " + authorization
+        connection.request("POST", path, body=body, headers=headers)
         transport.settimeout(remaining())
         response = response_scope.enter_context(connection.getresponse())
         if observe:
             observe("http_status", response.status)
         if response.status != 200:
-            raise RelayError(f"Ollama returned HTTP {response.status}")
+            raise RelayError(f"{provider} returned HTTP {response.status}")
         kind = response.headers.get_content_type()
         if kind not in ("application/json", "text/event-stream"):
-            raise RelayError("Ollama returned an unsupported content type")
+            raise RelayError(f"{provider} returned an unsupported content type")
         if response.length is not None and response.length > MAX_RESPONSE:
-            raise RelayError("Ollama response exceeds the byte limit")
+            raise RelayError(f"{provider} response exceeds the byte limit")
         remaining()
         start(kind)
         size = 0
@@ -185,18 +199,18 @@ def relay_chat(
             remaining()
             if not block:
                 if response.length:
-                    raise RelayError("Ollama response ended before its declared length")
+                    raise RelayError(f"{provider} response ended before its declared length")
                 return size
             size += len(block)
             if size > MAX_RESPONSE:
-                raise RelayError("Ollama response exceeds the byte limit")
+                raise RelayError(f"{provider} response exceeds the byte limit")
             write(block)
             if response.length == 0:
                 return size
     except (OSError, http.client.HTTPException) as exc:
         failed = True
         reason = "Inference cancelled or timed out" if cancel.is_set() or time.monotonic() >= deadline else (
-            "Ollama transport failed"
+            f"{provider} transport failed"
         )
         raise RelayError(reason) from exc
     except BaseException:
@@ -214,11 +228,11 @@ def relay_chat(
             try:
                 watcher.join(timeout=1)
                 if watcher.is_alive():
-                    raise RuntimeError("Ollama cancellation watcher did not stop")
+                    raise RuntimeError(f"{provider} cancellation watcher did not stop")
             except (OSError, RuntimeError) as exc:
                 cleanup_errors.append(("upstream.watcher_join", exc))
         if cleanup_failure is not None:
             for operation, exc in cleanup_errors:
                 cleanup_failure(operation, exc)
         if cleanup_errors and not failed:
-            raise RelayError("Ollama transport cleanup failed") from cleanup_errors[0][1]
+            raise RelayError(f"{provider} transport cleanup failed") from cleanup_errors[0][1]

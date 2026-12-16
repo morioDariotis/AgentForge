@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from threading import Event
 from time import sleep
@@ -74,6 +75,12 @@ class DockerBackend:
         self.state = state
         self.executor = executor or LocalExecutor()
         self._native_images: dict[str, tuple[str, str]] = {}
+        self.inference = None
+
+    def cloud_identity(self, profile):
+        if self.inference is None or not profile.startswith("cloud/"):
+            raise DockerBoundaryError("No approved cloud inference session is available")
+        return self.inference.policy.route_identity(profile.removeprefix("cloud/"))
 
     def _docker(self, argv, *, timeout=10, limit=8192, cancel=None):
         return self.executor.run(
@@ -556,9 +563,20 @@ class DockerBackend:
                         result = replace(result, status="ERROR", detail="Verifier container exit unconfirmed")
             else:
                 def revalidate() -> None:
+                    if self.inference and relay.version == "openai-compatible":
+                        role = relay.model.removeprefix("af-cloud-")
+                        if self.inference.policy.route_identity(role) != relay:
+                            raise RelayError("The approved cloud model or gateway policy changed")
+                        return
                     if observe_identity(relay.endpoint, relay.model) != relay:
                         raise RelayError("The approved local model identity changed")
 
+                inference = None
+                if self.inference and seed is not None:
+                    mode = json.loads(json.loads(seed)["prompt"])["mode"]
+                    role = (relay.model.removeprefix("af-cloud-") if relay.version == "openai-compatible"
+                            else "implementation" if mode == "initial" else mode)
+                    inference = partial(self.inference.exchange, relay, role)
                 result = supervise(
                     self._command(("container", "start", "--attach", "--interactive", container)),
                     self.state, relay.endpoint, relay.model, timeout=timeout, limit=limit, cancel=cancel,
@@ -567,6 +585,7 @@ class DockerBackend:
                     compact_events=volume is not None or synthetic_probe,
                     **({"seed": seed} if seed is not None else {}),
                     **({"progress": progress} if progress is not None else {}),
+                    **({"inference": inference} if inference is not None else {}),
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             if relay is None:

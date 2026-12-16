@@ -79,6 +79,7 @@ def supervise(
     seed: bytes | None = None,
     progress: Callable[[int, int], None] | None = None,
     compact_events: bool = False,
+    inference=None,
 ) -> AttachedResult:
     """Supervise a protocol frontend. The caller still owns container reconciliation."""
     if cancel.is_set():
@@ -139,7 +140,8 @@ def supervise(
                 child.stdin.flush()
             count, _ = dispatch(child.stdout, child.stdin, endpoint, model, deadline=deadline, cancel=stop,
                                 revalidate=revalidate, observe=observe, phase=phase,
-                                cleanup_failure=lambda name, exc: cleanup_errors.append((name, exc)))
+                                cleanup_failure=lambda name, exc: cleanup_errors.append((name, exc)),
+                                inference=inference)
             if require_inference and not count:
                 raise ProtocolError("No inference requests received")
         except Exception as exc:  # noqa: BLE001 - a dead protocol worker must never look successful.
@@ -301,6 +303,7 @@ def dispatch(
     observe: Callable[[str, int], None] | None = None,
     phase: Callable[[str], None] = lambda _: None,
     cleanup_failure: Callable[[str, Exception], None] | None = None,
+    inference=None,
 ) -> tuple[int, int]:
     """Dispatch one attempt. The caller must supervise the pipes and close them on timeout."""
     identifier = total = 0
@@ -339,7 +342,7 @@ def dispatch(
             if revalidate is not None:
                 revalidate()
             phase("upstream.exchange")
-            relay_chat(
+            (inference or relay_chat)(
                 endpoint, model, "POST", CHAT_PATH, body, timeout=min(300, deadline - time.monotonic()),
                 cancel=cancel, observe=observe, start=start, write=write, cleanup_failure=cleanup_failure, phase=phase,
             )

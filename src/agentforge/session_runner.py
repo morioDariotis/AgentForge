@@ -32,6 +32,7 @@ from .gate_spec import (
     TrustedModel,
     fingerprint,
 )
+from .inference import InferenceReport
 from .local_approval import Digest, GitSha, RunId
 from .native_worker import CORRECTIONS
 from .repository import _directory, _entry
@@ -86,7 +87,8 @@ def trusted_gates(checks, preview):
 def _schedule(authorization, package, baseline):
     preview = authorization.preview
     scoped, gates, documents = {}, {}, {}
-    names = tuple(f"local-{index}" for index in range(1, len(preview.workers) + 1))
+    names = tuple(f"cloud-{worker.cloud_role}" if worker.cloud_role else f"local-{index}"
+                  for index, worker in enumerate(preview.workers, 1))
     for row in preview.source_limits:
         definitions, policy = trusted_gates(package.inventory.tasks[row.task].gates, preview)
         gates[row.task] = GateApproval(
@@ -101,7 +103,7 @@ def _schedule(authorization, package, baseline):
         )
         decision = authorization.derive("capabilities", row.task)
         profiles = {name: ProfileEntry(
-            provider=preview.executor, model="ollama/" + worker.identity.model, max_attempts=worker.attempts,
+            provider=preview.executor, model=worker.profile_model, max_attempts=worker.attempts,
             timeout_seconds=preview.attempt_seconds, output_bytes=preview.output_bytes, context_bytes=preview.context_bytes,
             requested=grants, approvals=tuple(CapabilityApproval(grant=grant, decision_ref=decision.reference)
                                               for grant in grants),
@@ -128,7 +130,7 @@ def _stage(manager, root, paths):
         manager._git(root, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul", input_data=names)
 
 
-def _prepare(files, authorization, package, progress, snapshot):
+def _prepare(files, authorization, package, progress, snapshot, inference=None):
     root = files.root / "repo"
     trees = files.root / "trees"
     if progress.preparation is None:
@@ -176,9 +178,12 @@ def _prepare(files, authorization, package, progress, snapshot):
     if _entry(key, directory=False).st_size != 32 or key.lstat().st_nlink != 1:
         raise GateError("Invalid trusted verifier key")
     executable = Path(authorization.preview.settings.docker.path)
+    coding = DockerBackend(executable, _directory(files.root / "coding"))
+    if inference is not None:
+        coding.inference = inference
     scheduler = Scheduler(runtime, manager, EvidenceStore(files.root / "evidence", key.read_bytes()),
                           _schedule(authorization, package, progress.preparation),
-                          DockerBackend(executable, _directory(files.root / "coding")),
+                          coding,
                           DockerBackend(executable, _directory(files.root / "verify")))
     scheduler._root(view)
     return scheduler, progress
@@ -191,8 +196,8 @@ def _grant(authorization, run):
     boundary = next(row for row in preview.source_limits if row.task == run.task)
     expected_version = preview.native_image.version if preview.native_image else preview.settings.coding.opencode
     expected_digest = preview.native_image.digest if preview.native_image else preview.settings.coding.binary_digest
-    if (run.approval.identity not in {row.identity for row in preview.workers}
-            or run.request.profile.model != "ollama/" + run.approval.identity.model
+    if ((run.approval.identity, run.request.profile.model) not in {
+            (row.identity, row.profile_model) for row in preview.workers}
             or run.request.profile.provider != preview.executor or run.approval.executor != preview.executor
             or run.approval.image != preview.coding_image
             or (run.approval.native_version or run.approval.opencode_version) != expected_version
@@ -409,7 +414,7 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
         label = "native · " if window.approval.executor == "native" else ""
         emit(f"{label}{window.approval.identity.model} · attempt {failures + 1}/{selected.max_attempts} · {window.id}")
         budget.admit(allowance - 30)
-        if window.approval.executor == "native":
+        if window.approval.executor == "native" or authorization.preview.inference_policy:
             active = scheduler.run(window.id, digest=grant.launch, cancel=cancel,
                                    emit=lambda event: emit(event.text) if event.kind == "progress" else None)
         else:
@@ -442,7 +447,7 @@ def _loop(files, authorization, package, scheduler, budget, emit):
     return frontier, "RUNNING", "All task gates passed. Final verification is pending."
 
 
-def execute_session(files, *, cancel=None, emit=print, resume=False):
+def execute_session(files, *, cancel=None, emit=print, resume=False, inference=None):
     from .session_results import final_gates, publish_local, report, verify_published
 
     cancel = cancel if cancel is not None else Event()
@@ -480,10 +485,21 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
             return progress
         if progress.outcome != "AUTHORIZED" and not resume:
             return progress
+        if authorization.preview.inference_policy is not None:
+            if (inference is None or inference.policy != authorization.preview.inference_policy
+                    or inference.ledger.id != authorization.preview.inference_ledger
+                    or inference.source != (authorization.preview.source, authorization.preview.baseline)
+                    or progress.outcome != "AUTHORIZED"):
+                raise GateError("Metered execution requires the original live workflow ledger and its exact approval")
+            inference.ledger.attach(lambda data: files.save("inference.json", InferenceReport.model_validate(data)))
+        elif inference is not None:
+            raise GateError("Inference policy was not part of this session approval")
         source = Path(authorization.preview.source)
         lock_name = hashlib.sha256(os.path.normcase(str(source)).encode()).hexdigest()[:24]
         with _lock(files.base / f"source-{lock_name}.lock"):
             budget = Budget(authorization, files, cancel)
+            if inference is not None:
+                budget.deadline = min(budget.deadline, inference.ledger.deadline)
             scheduler = None
             try:
                 with budget.active():
@@ -497,7 +513,9 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
                         snapshot = source_snapshot(source, package)
                         if snapshot.tree != authorization.preview.source_tree:
                             raise GateError("Original source tree no longer matches the authorized baseline")
-                        scheduler, progress = _prepare(files, authorization, package, progress, snapshot)
+                        scheduler, progress = (_prepare(files, authorization, package, progress, snapshot)
+                                               if inference is None else _prepare(
+                                                   files, authorization, package, progress, snapshot, inference))
                         active = scheduler.dry_run()["current"]
                         if resume and active and active.stage not in ("prepared", "stopped"):
                             try:
@@ -505,6 +523,8 @@ def execute_session(files, *, cancel=None, emit=print, resume=False):
                             except (OSError, ValueError) as exc:
                                 raise InterruptedError(str(exc)) from exc
                         frontier, outcome, reason = _loop(files, authorization, package, scheduler, budget, emit)
+                        if inference and inference.ledger.denied and outcome not in ("INTERRUPTED", "CANCELLED"):
+                            outcome, reason = "BUDGET_EXHAUSTED", "Shared inference budget cannot cover the next request"
                         if outcome == "RUNNING":
                             progress, outcome, reason = final_gates(
                                 files, authorization, package, scheduler, progress, frontier, budget, emit,

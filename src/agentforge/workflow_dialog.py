@@ -6,6 +6,7 @@ from threading import Event
 
 from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
+from .inference import InferencePolicy, InferenceSession
 from .workflow import (
     Disposition,
     Proposal,
@@ -46,6 +47,7 @@ class WorkflowDialog(QDialog):
         self.desktop, self.job_type = desktop, job_type
         self.workflow = Workflow(desktop.local_state)
         self.active = self.approval = self.result = self.chat = None
+        self.inference = self.architect_review = None
         self.session = None
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -78,6 +80,9 @@ class WorkflowDialog(QDialog):
         self.architect_model = QLineEdit()
         self.architect_model.setPlaceholderText("Name of a local Ollama model")
         self.architect.addWidget(self.architect_model)
+        self.architect_paths = QLineEdit()
+        self.architect_paths.setPlaceholderText("Additional tracked paths, separated by commas")
+        self.architect.addWidget(self.architect_paths)
         self.question = QPlainTextEdit()
         self.question.setPlaceholderText("Describe the objective or ask about the selected milestone.")
         self.architect.addWidget(self.question)
@@ -86,6 +91,8 @@ class WorkflowDialog(QDialog):
         self.buttons(self.architect, ("Load Spec Kit documents", self.open_spec_kit))
         self.buttons(self.architect, ("Preview local discussion", self.plan_chat), ("Send approved text", self.send_chat),
                      ("Use response as proposal", self.adopt))
+        self.buttons(self.architect, ("Preview structured proposal", self.preview_architect),
+                     ("Approve and generate", self.generate_architect))
         self.answer = ""
 
         self.execution = self.page("Execution")
@@ -99,7 +106,7 @@ class WorkflowDialog(QDialog):
         self.attempt_time = QLineEdit("300")
         form.addRow("Coding harness", self.executor)
         form.addRow("Native image ID", self.image)
-        form.addRow("Attempts per local model", self.attempts)
+        form.addRow("Attempts per worker in order", self.attempts)
         form.addRow("Execution budget (seconds)", self.duration)
         form.addRow("Attempt limit (seconds)", self.attempt_time)
         self.buttons(self.execution, ("Compile and preview", self.preview), ("Inspect package file", self.inspect_member),
@@ -117,8 +124,31 @@ class WorkflowDialog(QDialog):
         self.diff = QPlainTextEdit(readOnly=True)
         self.results.addWidget(self.report)
         self.results.addWidget(self.diff)
+        profiles = self.page("Profiles and budget")
+        form = QFormLayout()
+        profiles.addLayout(form)
+        self.mode = QComboBox()
+        self.mode.addItems(["LOCAL", "HYBRID", "CLOUD"])
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key.setPlaceholderText("Host-only credential for this workflow")
+        form.addRow("Execution profile", self.mode)
+        form.addRow("Cloud API key", self.key)
+        self.policy_text = QPlainTextEdit()
+        self.policy_text.setPlainText(json.dumps({
+            "budget": {"micros": 0, "tokens": 1_000_000, "requests": 120, "seconds": 7200},
+            "endpoint": None, "paid": [],
+        }, indent=2))
+        profiles.addWidget(self.policy_text)
+        self.buttons(profiles, ("Apply profiles and start budget", self.apply_policy),
+                     ("Copy profile schema", self.copy_policy_schema))
+        self.profile_state = QLabel("Legacy local configuration. Apply to share a workflow budget.")
+        self.profile_state.setWordWrap(True)
+        profiles.addWidget(self.profile_state)
+        self.mode.currentTextChanged.connect(self.invalidate_policy)
+        self.policy_text.textChanged.connect(self.invalidate_policy)
         for field in (self.source, self.catalog, self.spec, self.image, self.attempts, self.duration, self.attempt_time,
-                      self.architect_model, self.question, self.proposal):
+                      self.architect_model, self.architect_paths, self.question, self.proposal):
             field.textChanged.connect(self.invalidate)
         self.executor.currentTextChanged.connect(self.invalidate)
 
@@ -151,8 +181,34 @@ class WorkflowDialog(QDialog):
             field.setText(path)
 
     def invalidate(self, *_):
-        self.approval = self.chat = None
+        self.approval = self.chat = self.architect_review = None
         self.preview_text.clear()
+
+    def invalidate_policy(self, *_):
+        self.inference = None
+        self.invalidate()
+        self.profile_state.setText("Apply the edited profile before previewing a workflow.")
+
+    @staticmethod
+    def copy_policy_schema():
+        QApplication.clipboard().setText(json.dumps(InferencePolicy.model_json_schema(), indent=2))
+
+    def apply_policy(self):
+        if self.inference is not None:
+            self.status.setText("The displayed policy already has a workflow budget.")
+            return
+        try:
+            raw = json.loads(self.policy_text.toPlainText())
+            raw["mode"] = self.mode.currentText()
+            policy = InferencePolicy.model_validate_json(json.dumps(raw))
+            self.inference = InferenceSession(policy, self.key.text() or None)
+        except (ValueError, TypeError):
+            self.status.setText("Review the profile schema, HTTPS endpoint, role names, limits and host-only API key.")
+            return
+        self.key.clear()
+        self.invalidate()
+        self.profile_state.setText(f"{policy.mode} workflow budget {self.inference.ledger.id}. "
+                                   "Cloud requests still require exact context-transfer approval.")
 
     def job(self, operation, done, *, cancellable=False):
         if self.active:
@@ -198,6 +254,9 @@ class WorkflowDialog(QDialog):
 
     def reject(self):
         if not self.active:
+            self.key.clear()
+            self.inference = None
+            self.invalidate()
             super().reject()
 
     def closeEvent(self, event):
@@ -229,6 +288,9 @@ class WorkflowDialog(QDialog):
             self.job(lambda *_: spec_kit_artifacts(Path(folder)), self.question.setPlainText)
 
     def plan_chat(self):
+        if self.inference or self.mode.currentText() != "LOCAL":
+            self.status.setText("Use the structured proposal flow to include planning in the workflow budget.")
+            return
         source, spec = Path(self.source.text()), self.spec.text().strip()
         text, model = self.question.toPlainText(), self.architect_model.text().strip()
         def prepare(*_):
@@ -267,11 +329,46 @@ class WorkflowDialog(QDialog):
             answer = self.answer
             self.job(lambda *_: import_proposal(answer), self.show_proposal)
 
+    def preview_architect(self):
+        inference = self.inference
+        if inference is None:
+            self.status.setText("Apply a profile and shared budget first.")
+            return
+        source, catalog = Path(self.source.text()), Path(self.catalog.text())
+        spec, model, objective = self.spec.text().strip(), self.architect_model.text().strip(), self.question.toPlainText()
+        paths = tuple(name.strip() for name in self.architect_paths.text().split(",") if name.strip())
+        self.job(lambda *_: self.workflow.architect_preview(source, catalog, spec, paths, objective, model, inference),
+                 self.show_architect_preview)
+
+    def show_architect_preview(self, review):
+        self.architect_review = review
+        paid = self.inference.policy.model("architect")
+        destination = f"{self.inference.policy.endpoint} · {paid.model}" if paid else review.identity.model
+        self.architect_content.setPlainText(f"Send exact text to {destination}\n"
+                                            f"Approval digest {fingerprint(review)}\n\n{review.prompt}")
+
+    def generate_architect(self):
+        review, inference = self.architect_review, self.inference
+        if review is None or inference is None:
+            return
+        digest, catalog = fingerprint(review), Path(self.catalog.text())
+        title = "Approve external repository context transfer" if inference.policy.model("architect") else (
+            "Approve local architecture request"
+        )
+        if self.confirm(title, digest) and self.architect_review is review and self.inference is inference:
+            self.architect_review = None
+            self.job(lambda _, cancel: self.workflow.generate_proposal(review, digest, catalog, inference, cancel),
+                     self.show_proposal, cancellable=True)
+
     def preview(self):
         source_text, catalog_text = self.source.text().strip(), self.catalog.text().strip()
         raw = self.proposal.toPlainText()
         executor, image = self.executor.currentText(), self.image.text().strip()
         attempts, duration, attempt_time = self.attempts.text(), self.duration.text(), self.attempt_time.text()
+        inference = self.inference
+        if inference is None and self.mode.currentText() != "LOCAL":
+            self.status.setText("Apply the selected cloud profile and shared budget first.")
+            return
         def prepare(*_):
             if not source_text or not catalog_text:
                 raise GateError("Select the source repository and verification catalog")
@@ -279,7 +376,7 @@ class WorkflowDialog(QDialog):
             package = compile_proposal(source, import_proposal(raw), catalog)
             preview = self.workflow.preview(source, package, executor=executor, native_image=image or None,
                                             attempts=tuple(int(x) for x in attempts.split(",")),
-                                            seconds=int(duration), attempt_seconds=int(attempt_time))
+                                            seconds=int(duration), attempt_seconds=int(attempt_time), inference=inference)
             return preview, package
         self.approval = None
         self.job(prepare, self.show_preview)
@@ -296,6 +393,14 @@ class WorkflowDialog(QDialog):
                 "scopes": [row.model_dump(mode="json") for row in preview.source_limits],
                 "plan": json.loads(package.files["plan.json"]), "gates": json.loads(package.files["gates.json"]),
                 "files": package.manifest.files}
+        if preview.inference_policy:
+            data["inference_policy"] = preview.inference_policy.model_dump(mode="json")
+            data["remaining_workflow_budget"] = self.inference.ledger.summary()
+            if any(worker.cloud_role for worker in preview.workers):
+                data["external_transfer"] = (
+                    "The external endpoint receives task instructions, approved file projections, tool calls and results, "
+                    "generated edits and relevant verification diagnostics on paid attempts. Review exact scopes above."
+                )
         self.preview_text.setPlainText(json.dumps(data, indent=2))
 
     def inspect_member(self):
@@ -314,14 +419,17 @@ class WorkflowDialog(QDialog):
         if not self.approval:
             return
         approved = self.approval
+        inference = self.inference
         preview, package = approved
         digest = fingerprint(preview)
-        if self.confirm("Approve autonomous local execution", digest) and self.approval is approved:
+        title = ("Approve budgeted execution and external repository context transfer"
+                 if any(worker.cloud_role for worker in preview.workers) else "Approve autonomous local execution")
+        if self.confirm(title, digest) and self.approval is approved and self.inference is inference:
             self.approval = None
             self.session = preview.id
             self.result = None
             self.events.clear()
-            self.job(lambda emit, cancel: self.workflow.run(preview, package, digest, cancel, emit),
+            self.job(lambda emit, cancel: self.workflow.run(preview, package, digest, cancel, emit, inference),
                      self.show_result, cancellable=True)
 
     def open_session(self):
@@ -334,8 +442,7 @@ class WorkflowDialog(QDialog):
         progress, result, report, patch, verdict, operator = value
         self.result = (result, operator) if result and not verdict else None
         decision = f"\nOperator decision: {verdict.decision}\n" if verdict else ""
-        self.report.setPlainText(f"{progress.outcome}\n{decision}Provider charges: local-only. "
-                                 f"Actual monetary cost unknown.\n\n{report}")
+        self.report.setPlainText(f"{progress.outcome}\n{decision}Provider bill unavailable.\n\n{report}")
         self.diff.setPlainText(patch)
         self.tabs.setCurrentIndex(3)
 

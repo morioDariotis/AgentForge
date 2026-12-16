@@ -107,6 +107,7 @@ def _host_policy_digest() -> str:
         "worktree.py", "acceptance.py", "agent_profiles.py", "gate_engine.py", "providers.py",
         "gate_spec.py", "isolated_verifier.py", "diagnostics.py",
         "native_limits.py", "native_worker.py", "native_tools.py", "native_diagnostics.py",
+        "inference.py",
     ):
         digest.update((directory / name).read_bytes())
     return digest.hexdigest()
@@ -181,8 +182,11 @@ class DockerAdapter:
         ):
             raise GateError("Prompt manifest does not describe this exact task, snapshot, and scope")
         profile = request.profile
+        cloud = bool(profile.model and profile.model.startswith("cloud/"))
         if (profile.provider != self.executor or profile.role != "worker" or profile.model is None
-                or not profile.model.startswith("ollama/") or profile.limits.timeout > 300):
+                or not (profile.model.startswith("ollama/") or cloud and self.executor == "opencode"
+                        and self.gates.decision.source == "session-policy")
+                or profile.limits.timeout > 300):
             raise GateError("A bounded profile matching the local executor is required")
         grants = {(grant.capability, grant.scope) for grant in profile.requested}
         if grants != {(item.grant.capability, item.grant.scope) for item in profile.approvals}:
@@ -279,7 +283,11 @@ class DockerAdapter:
                 raise DockerBoundaryError("Pinned offline verifier toolchain is missing or could not be verified")
         version, toolchain = (self.backend.native_toolchain(image) if self.executor == "native"
                               else self.backend.toolchain(image))
-        identity = observe_identity(endpoint, request.profile.model.removeprefix("ollama/"))
+        cloud = request.profile.model.startswith("cloud/")
+        identity = (self.backend.cloud_identity(request.profile.model) if cloud
+                    else observe_identity(endpoint, request.profile.model.removeprefix("ollama/")))
+        if endpoint != identity.endpoint:
+            raise GateError("The effective inference relay differs from the exact approved endpoint")
         if self.executor == "native":
             content = initial_messages(prompt, self._native_reads(request), writes,
                                        {name: len(blob) for name, blob in files.items()})
@@ -296,7 +304,7 @@ class DockerAdapter:
                            context_length=identity.context_length),
             )),
         )
-        if eligibility.status != "unknown_effective_capabilities":
+        if not cloud and eligibility.status != "unknown_effective_capabilities":
             raise GateError(eligibility.detail)
         # A second preview for the same attempt cannot create a fresh consumption slot.
         run_id = hashlib.sha256(json.dumps([
@@ -429,7 +437,7 @@ class DockerAdapter:
                 seed=self._approved_seed(request, files, prompt, writes),
                 persist=lambda result, archive: self._import(request, prompt, result, archive, sink, cancel),
                 **({"progress": lambda received, completed: sink.send(
-                    "progress", f"Local inference requests: {completed} completed, {received} received",
+                    "progress", f"Inference requests: {completed} completed, {received} received",
                 )} if self.report_progress else {}),
             )
         except DockerWriterFailure as exc:
