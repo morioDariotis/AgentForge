@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 from importlib import import_module
 from pathlib import Path
 from threading import Event
@@ -304,6 +305,95 @@ def test_cloud_only_preview_never_selects_a_local_model(session_factory):
     assert [(row.profile_model, row.attempts) for row in preview.workers] == [
         ("cloud/implementation", 1), ("cloud/repair", 2),
     ]
+
+
+def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_path, monkeypatch):
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    desktop = import_module("agentforge.desktop")
+    dialogs = import_module("agentforge.workflow_dialog")
+    application = widgets.QApplication.instance() or widgets.QApplication(["AgentForge", "-platform", "offscreen"])
+    preflight, authorization, _, trace, _ = session_factory()
+    source = Path(authorization.preview.source)
+    window = desktop.Desktop(source, None, local_state=tmp_path / "desktop")
+    window.open_workflow()
+    dialog = window.workflow_dialog
+    proposal = workflow.seed_proposal(source, preflight.package, "README.md")
+    calls = []
+
+    def cloud(host, port, path, body, *, authorization, start, write, **_):
+        request = json.loads(body)
+        assert (host, port, path) == ("api.deepseek.com", 443, "/chat/completions")
+        assert authorization == "fixture-openai-credential" and authorization not in body.decode()
+        assert request["model"] == "deepseek-flash" and request["thinking"] == {"type": "disabled"}
+        calls.append(request["model"])
+        text = {1: "Confirm the required behavior in the catalog.", 2: proposal.model_dump_json(),
+                3: "VALUE = 1\n"}[len(calls)]
+        start("application/json")
+        write(json.dumps({"model": "deepseek-flash", "choices": [{"message": {"role": "assistant", "content": text},
+                                                                 "finish_reason": "stop"}],
+                          "usage": {"prompt_tokens": 130, "completion_tokens": 47}}).encode())
+
+    def settled():
+        deadline = time.monotonic() + 120
+        while dialog.active is not None and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(.01)
+        assert dialog.active is None
+
+    monkeypatch.setattr(dialogs, "InferenceSession",
+                        lambda policy, key: inference_module.InferenceSession(policy, key, send_cloud=cloud))
+    monkeypatch.setattr(dialog.workflow.settings, "load", lambda: SimpleNamespace(settings=authorization.preview.settings))
+    monkeypatch.setattr(workflow, "DockerBackend", runner.DockerBackend)
+    buttons = {button.text(): button for button in dialog.findChildren(widgets.QPushButton)}
+    confirmed = []
+
+    def approve(title, digest):
+        confirmed.append((title, digest))
+        return True
+
+    monkeypatch.setattr(dialog, "confirm", approve)
+    try:
+        dialog.source.setText(str(source))
+        dialog.catalog.setText(str(preflight.package))
+        dialog.spec.setCurrentText("README.md")
+        dialog.question.setPlainText("Implement and verify the component.")
+        dialog.profiles.mode.setCurrentText("CLOUD")
+        dialog.profiles.money.setValue(1)
+        dialog.profiles.key.setText("fixture-openai-credential")
+        buttons["Apply profiles and start budget"].click()
+        buttons["Preview requirements discussion"].click()
+        settled()
+        assert dialog.architect_review and not calls, dialog.status.text()
+        buttons["Approve and send"].click()
+        settled()
+        assert "required behavior" in dialog.architect_content.toPlainText()
+        assert dialog.proposal is None
+        buttons["Preview structured proposal"].click()
+        settled()
+        assert dialog.architect_review and len(calls) == 1, dialog.status.text()
+        buttons["Approve and send"].click()
+        settled()
+        assert dialog.tasks.topLevelItemCount() == 1 and len(calls) == 2, dialog.status.text()
+        buttons["Compile and preview"].click()
+        settled()
+        assert dialog.approval and "Verify" in dialog.preview_text.toPlainText(), dialog.status.text()
+        assert "$1.000000" in dialog.preview_text.toPlainText() and len(calls) == 2
+        buttons["Approve and run"].click()
+        settled()
+        assert dialog.result and "SUCCESS" in dialog.report.toPlainText(), dialog.status.text()
+        assert "+VALUE = 1" in dialog.diff.toPlainText()
+        assert "531 reported tokens" in dialog.report.toPlainText()
+        assert len(trace) == 1
+        buttons["Accept result"].click()
+        settled()
+        assert "Operator decision: accept" in dialog.report.toPlainText(), dialog.status.text()
+        assert len({digest for _, digest in confirmed}) == 4
+        assert calls == ["deepseek-flash"] * 3
+        assert not (source / "src/value.py").exists()
+    finally:
+        dialog.cancel()
+        dialog.close()
+        window.close()
 
 
 def test_workflow_compiles_runs_reviews_and_preserves_source(session_factory, tmp_path, monkeypatch):

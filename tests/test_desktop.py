@@ -97,6 +97,76 @@ def test_workflow_dialog_delivers_progress_and_prevents_close_while_running(appl
         window.close()
 
 
+def test_execution_presets_round_trip_without_credentials(application, tmp_path, monkeypatch):
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "desktop")
+    window.open_workflow()
+    dialog = window.workflow_dialog
+    fields = dialog.profiles
+    try:
+        fields.roles["architect"][1].setCurrentText("local-architect")
+        fields.roles["implementation"][1].setCurrentText("local-worker")
+        policy, workers, architect, attempts, harness, _ = fields.configuration()
+        assert (policy.mode, workers, architect, attempts, harness) == (
+            "LOCAL", ("local-worker",), "local-architect", (1,), "opencode",
+        )
+        fields.mode.setCurrentText("HYBRID")
+        fields.roles["architect"][0].setCurrentIndex(1)
+        policy, workers, _, _, _, _ = fields.configuration()
+        assert workers == ("local-worker",)
+        assert [model.role for model in policy.paid] == ["architect", "escalation"]
+        fields.mode.setCurrentText("CLOUD")
+        fields.money.setValue(1)
+        fields.key.setText("non-persistent-fixture-credential")
+        names = iter(("Flash development", "Flash copy", "Flash renamed"))
+        monkeypatch.setattr(dialog, "ask_text", lambda *_: (next(names), True))
+        buttons = {button.text(): button for button in dialog.findChildren(widgets.QPushButton)}
+        buttons["Save as…"].click()
+        buttons["Duplicate…"].click()
+        buttons["Rename…"].click()
+        assert {fields.saved.itemText(i) for i in range(fields.saved.count())} == {"Flash development", "Flash renamed"}
+        fields.mode.setCurrentText("LOCAL")
+        buttons["Load"].click()
+        policy, workers, _, attempts, harness, _ = fields.configuration()
+        assert (policy.mode, workers, attempts, harness) == ("CLOUD", (), (1,), "opencode")
+        assert policy.budget.micros == 1_000_000
+        assert [model.model for model in policy.paid] == ["deepseek-flash", "deepseek-flash"]
+        assert all(model.protocol == "deepseek-flash-non-thinking" for model in policy.paid)
+        assert not fields.key.text()
+        assert "non-persistent-fixture-credential" not in (tmp_path / "desktop/execution-profiles.ini").read_text()
+    finally:
+        dialog.close()
+        window.close()
+
+
+def test_gui_model_listing_requires_consent_and_displays_success(application, tmp_path, monkeypatch):
+    profile_module = import_module("agentforge.operator_profiles")
+    window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "desktop")
+    window.open_workflow()
+    dialog = window.workflow_dialog
+    requested = []
+    try:
+        dialog.profiles.key.setText("test-list-credential")
+        button = next(button for button in dialog.findChildren(widgets.QPushButton)
+                      if button.text() == "Check cloud model listing")
+
+        def listing(endpoint, key, expected, cancel):
+            requested.append((endpoint, key, expected))
+            return ("deepseek-flash",)
+
+        monkeypatch.setattr(profile_module, "check_cloud", listing)
+        monkeypatch.setattr(dialog, "ask", lambda *_: False)
+        button.click()
+        assert not requested
+        monkeypatch.setattr(dialog, "ask", lambda *_: True)
+        button.click()
+        wait(application, lambda: dialog.active is None)
+        assert requested == [("https://api.deepseek.com", "test-list-credential", "deepseek-flash")]
+        assert "1 advertised models" in dialog.profiles.state.text()
+    finally:
+        dialog.close()
+        window.close()
+
+
 def test_switching_project_invalidates_preview_and_approval(application, tmp_path):
     window = desktop.Desktop(tmp_path, None, local_state=tmp_path / "state")
     window.preview, window.approved, window.preview_origin = object(), "old", window._paths()
