@@ -40,6 +40,7 @@ class PaidModel(TrustedModel):
     input_micros_per_million: Money
     output_micros_per_million: Money
     token_field: Literal["max_tokens", "max_completion_tokens"] = "max_completion_tokens"
+    protocol: Literal["deepseek-flash-non-thinking"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def alias(self):
@@ -65,7 +66,14 @@ class InferencePolicy(TrustedModel):
         if bool(self.paid) != bool(self.endpoint):
             raise ValueError("Paid roles require one explicit HTTPS endpoint")
         if self.endpoint:
-            endpoint_parts(self.endpoint)
+            host, port, path = endpoint_parts(self.endpoint)
+            for model in self.paid:
+                if model.protocol:
+                    if ((host, port, path) != ("api.deepseek.com", 443, "/chat/completions")
+                            or model.model != "deepseek-flash" or model.token_field != "max_tokens"):
+                        raise ValueError("The DeepSeek Flash profile requires the official endpoint, deepseek-flash and max_tokens")
+                elif host == "api.deepseek.com":
+                    raise ValueError("Official DeepSeek routes require the explicit Flash non-thinking protocol")
         return self
 
     def model(self, role):
@@ -188,7 +196,7 @@ class BudgetLedger:
                 "requests": [dict(row) for row in self.rows]}
 
 
-def _usage(data, kind, expected, alias=None):
+def _usage(data, kind, expected, alias=None, *, non_thinking=False):
     """Read usage and normalize only the model name in an approved cloud response."""
     if kind == "application/json":
         rows = [json.loads(data)]
@@ -205,6 +213,11 @@ def _usage(data, kind, expected, alias=None):
             if row.get("model") != expected or "error" in row:
                 raise RelayError("Response did not identify the approved cloud model")
             row["model"] = alias
+            if non_thinking and any(
+                choice.get(key, {}).get("reasoning_content")
+                for choice in row.get("choices", []) for key in ("message", "delta")
+            ):
+                raise RelayError("DeepSeek returned thinking content under a non-thinking approval")
         usage = row.get("usage")
         if usage is not None:
             if counts is not None or not isinstance(usage, dict):
@@ -268,6 +281,14 @@ class InferenceSession:
             payload[paid.token_field] = output_limit
             for message in payload["messages"]:
                 message.pop("reasoning_content", None)
+            if paid.protocol:
+                tools = payload.get("tools", [])
+                if not isinstance(tools, list) or any(
+                    not isinstance(tool, dict) or tool.get("type") != "function" or set(tool) != {"type", "function"}
+                    for tool in tools
+                ):
+                    raise RelayError("The DeepSeek profile permits client function tools only")
+                payload["thinking"] = {"type": "disabled"}
             if payload.get("stream"):
                 payload["stream_options"] = {"include_usage": True}
             else:
@@ -303,7 +324,8 @@ class InferenceSession:
             if kind is None:
                 raise RelayError("Missing completion content type")
             try:
-                counts, data = _usage(bytes(response), kind, paid.model if paid else model, paid.alias if paid else None)
+                counts, data = _usage(bytes(response), kind, paid.model if paid else model,
+                                      paid.alias if paid else None, non_thinking=bool(paid and paid.protocol))
             except (ValueError, KeyError, TypeError, RecursionError) as exc:
                 if paid:
                     raise RelayError("Cloud response or usage record is malformed") from exc

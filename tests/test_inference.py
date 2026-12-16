@@ -150,7 +150,8 @@ def test_https_request_has_exact_path_and_never_follows_redirect(monkeypatch):
 
 
 @pytest.mark.skipif(os.environ.get("AF071_CLOUD_DOCKER") != "1", reason="requires the approved OpenCode image")
-def test_real_opencode_uses_metered_cloud_alias_without_network_or_credentials(tmp_path):
+@pytest.mark.parametrize("deepseek", [False, True])
+def test_real_opencode_uses_metered_cloud_alias_without_network_or_credentials(tmp_path, deepseek):
     docker = import_module("agentforge.docker_backend")
     bundle = import_module("agentforge.workspace_bundle")
     adapter = import_module("agentforge.docker_adapter")
@@ -163,15 +164,24 @@ def test_real_opencode_uses_metered_cloud_alias_without_network_or_credentials(t
                                                   for item in base.paid),
                                      "budget": inference.SpendLimit(micros=300_000, tokens=300_000,
                                                                     requests=8, seconds=180)})
-    identity = policy.route_identity("escalation")
+    if deepseek:
+        fixture = import_module("agentforge.deepseek_probe").policy(300000, 1200000)
+        policy = fixture.model_copy(update={"budget": policy.budget.model_copy(
+            update={"micros": 3500000, "tokens": 9000000})})
+    role = "implementation" if deepseek else "escalation"
+    identity = policy.route_identity(role)
     requests = []
     credential = "placeholder-host-only-credential"
 
     def upstream(host, port, path, body, *, authorization, start, write, **transport):
-        assert (host, port, path, authorization) == ("provider.invalid", 443, "/api/v1/chat/completions", credential)
+        expected = ("api.deepseek.com", 443, "/chat/completions") if deepseek else (
+            "provider.invalid", 443, "/api/v1/chat/completions")
+        assert (host, port, path) == expected and authorization == credential
         assert credential.encode() not in body
         payload = json.loads(body)
-        assert payload["model"] == "fixture-code"
+        assert payload["model"] == ("deepseek-flash" if deepseek else "fixture-code")
+        if deepseek:
+            assert payload["thinking"] == {"type": "disabled"} and "max_tokens" in payload
         tools = tuple(item["function"]["name"] for item in payload.get("tools", ()))
         tool_results = sum(message["role"] == "tool" for message in payload["messages"])
         requests.append((tools, tool_results))
@@ -186,7 +196,17 @@ def test_real_opencode_uses_metered_cloud_alias_without_network_or_credentials(t
                 observe(name, 1)
             observe("http_status", 200)
         start("text/event-stream")
-        write(data.replace(sample.MODEL.encode(), b"fixture-code"))
+        if deepseek:
+            chunks = [json.loads(line[5:]) for line in data.splitlines()
+                      if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"]
+            usage = chunks.pop()["usage"]
+            chunks[-1]["usage"] = usage
+            for chunk in chunks:
+                chunk["model"] = "deepseek-flash"
+                write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+            write(b"data: [DONE]\n\n")
+        else:
+            write(data.replace(sample.MODEL.encode(), b"fixture-code"))
 
     engine.inference = inference.InferenceSession(policy, credential, send_cloud=upstream)
     seed = adapter.DockerAdapter._seed(
@@ -209,5 +229,5 @@ def test_real_opencode_uses_metered_cloud_alias_without_network_or_credentials(t
     assert any(tools and results for tools, results in requests)
     ledger = engine.inference.ledger.summary()
     assert len(ledger["requests"]) == len(requests)
-    assert all(row["state"] == "reported" and row["role"] == "escalation" for row in ledger["requests"])
+    assert all(row["state"] == "reported" and row["role"] == role for row in ledger["requests"])
     assert credential not in json.dumps(ledger)
