@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -64,6 +65,9 @@ class WorkflowDialog(QDialog):
         layout.addWidget(heading)
         self.stage_bar = QHBoxLayout()
         layout.addLayout(self.stage_bar)
+        self.workflow_summary = QLabel("Select a project and apply an execution profile.")
+        self.workflow_summary.setWordWrap(True)
+        layout.addWidget(self.workflow_summary)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
         self.status = QLabel("Select a clean repository and a verification catalog.")
@@ -120,8 +124,8 @@ class WorkflowDialog(QDialog):
         self.tasks.setHeaderLabels(["Task", "Dependencies", "Writable files", "Verification"])
         self.tasks.setColumnWidth(2, 300)
         self.planning.addWidget(self.tasks)
-        self.inspector = QLabel("Select a task to inspect its objective, scope and acceptance criteria.")
-        self.inspector.setWordWrap(True)
+        self.inspector = QPlainTextEdit("Select a task to inspect its objective, scope and acceptance criteria.", readOnly=True)
+        self.inspector.setMaximumHeight(130)
         self.planning.addWidget(self.inspector)
         self.tasks.currentItemChanged.connect(self.inspect_task)
 
@@ -138,6 +142,8 @@ class WorkflowDialog(QDialog):
                      ("Index selected files (optional)", self.index_context))
         self.context = QTreeWidget()
         self.context.setHeaderLabels(["Include tracked file", "Symbols / imports", "Bytes"])
+        self.context.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.context.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.context.setMaximumHeight(155)
         self.context.itemChanged.connect(self.invalidate)
         self.architect.addWidget(self.context)
@@ -200,7 +206,7 @@ class WorkflowDialog(QDialog):
                      ("Authorize baseline checks", self.check_baseline),
                      ("Approve catalog and seal", self.approve_catalog))
         self.stage_buttons = {}
-        for index, name in ((0, "1  Objective & plan"), (1, "2  Architecture"), (6, "3  Verification"),
+        for index, name in ((0, "1  Objective and plan"), (1, "2  Architecture"), (6, "3  Verification"),
                             (2, "4  Execution"), (3, "5  Result"), (4, "Providers"), (5, "Profiles")):
             button = QPushButton(name)
             button.clicked.connect(lambda _, page=index: self.tabs.setCurrentIndex(page))
@@ -232,6 +238,16 @@ class WorkflowDialog(QDialog):
         self.events.setVisible(not self.events.isVisible())
 
     def refresh_run_state(self):
+        project = Path(self.source.text()).name or "No project"
+        if self.inference:
+            ledger = self.inference.ledger.summary()
+            remaining = ledger["budget"]["micros"] - sum(row["charged_micros"] for row in ledger["requests"])
+            self.workflow_summary.setText(f"{project}  |  {self.inference.policy.mode}  |  "
+                                          f"${remaining / 1e6:.4f} budget remaining  |  "
+                                          f"{len(ledger['requests'])}/{ledger['budget']['requests']} requests  |  "
+                                          f"{ledger['remaining_seconds']}s left")
+        else:
+            self.workflow_summary.setText(f"{project}  |  Apply an execution profile and budget before planning.")
         identifier = self.session
         if not identifier or self.active is None or self.monitor_job is not None:
             return
@@ -286,11 +302,11 @@ class WorkflowDialog(QDialog):
 
     def inspect_task(self, current, _previous):
         if current is None or self.proposal is None:
-            self.inspector.setText("Select a task to inspect its scope.")
+            self.inspector.setPlainText("Select a task to inspect its scope.")
             return
         task = self.proposal.tasks[self.tasks.indexOfTopLevelItem(current)]
-        self.inspector.setText(f"{task.objective}\nReads: {', '.join(task.reads) or 'None'}\n"
-                               f"Writes: {', '.join(task.writes)}\nAcceptance: " + "\n".join(task.acceptance))
+        self.inspector.setPlainText(f"{task.objective}\nReads: {', '.join(task.reads) or 'None'}\n"
+                                    f"Writes: {', '.join(task.writes)}\nAcceptance: " + "\n".join(task.acceptance))
 
     def suggest_context(self):
         source, objective = Path(self.source.text()), self.question.toPlainText()
@@ -870,6 +886,11 @@ class WorkflowDialog(QDialog):
                     "generated edits and relevant verification diagnostics on paid attempts. Review the scopes below."
                 )
         self.preview_data = data
+        self.run_state.setText("Execution preview ready. No worker has been launched.")
+        self.run_tasks.clear()
+        for task in self.proposal.tasks:
+            names = ", ".join(gate["id"] for gate in data["gates"]["tasks"][task.id]["gates"])
+            self.run_tasks.addTopLevelItem(QTreeWidgetItem([f"{task.id} {task.title}", "PLANNED", names]))
         lines = [f"Repository  {preview.source}", f"Baseline  {preview.baseline}",
                  f"Coding harness  {preview.executor}", f"Attempt timeout  {preview.attempt_seconds}s"]
         for worker in preview.workers:

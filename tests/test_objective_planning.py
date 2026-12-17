@@ -16,13 +16,13 @@ def test_context_candidates_rank_symbols_and_exclude_sensitive_or_binary_files()
         ".env": b"SCORING=secret\n",
         "opencode.json": b'{"value":"scoring"}',
         "src/binary.py": b"\x00scoring",
-        "tests/test_scoring.py": b"def test_goal(): pass\n",
+        "tests/test_scoring.py": b"def test_goal(): pass\nclass TestGoal:\n    def test_limit(self): pass\n",
     })
     rows = planning.context_candidates(snapshot, "score goal scoring")
     assert rows[0][1] == "qm/sim/scoring.py"
     assert rows[0][2] == ("floor", "score_goal")
     assert not {".env", "opencode.json", "src/binary.py"} & {row[1] for row in rows}
-    assert planning.test_inventory(snapshot) == (("tests/test_scoring.py", ("test_goal",)),)
+    assert planning.test_inventory(snapshot) == (("tests/test_scoring.py", ("test_goal", "TestGoal::test_limit")),)
 
 
 def test_indexer_result_only_exposes_symbols_from_exact_projection():

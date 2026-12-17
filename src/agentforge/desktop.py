@@ -355,7 +355,10 @@ class Desktop(QMainWindow):
         hub = self._tab(pages, "Projects")
         self._title(hub, "Projects", "Choose a repository to start or continue a development objective.")
         self.workbench_projects = QListWidget()
+        self.workbench_projects.setObjectName("project-list")
         hub.addWidget(self.workbench_projects)
+        self.project_empty = QLabel("No registered projects. Browse to a clean Git repository to start.")
+        hub.addWidget(self.project_empty)
         self.workbench_projects.itemDoubleClicked.connect(lambda _: self.open_workbench_project())
         hub.addLayout(self._buttons(("Open selected project", self.open_workbench_project),
                                     ("Browse repository…", self.browse_workbench_project)))
@@ -377,7 +380,7 @@ class Desktop(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_elapsed)
         self.timer.start(250)
-        self.statusBar().showMessage("Select a repository and load its local scheduler configuration.")
+        self.statusBar().showMessage("Select a registered repository or browse to another clean Git checkout.")
         if self.library.directory.exists():
             self._job(lambda _: self.library.entries(), self._projects_list)
         if configuration:
@@ -430,6 +433,7 @@ class Desktop(QMainWindow):
         for button in self.workspace_buttons:
             button.hide()
         self.pages.setCurrentWidget(self.workflow_dialog)
+        self.statusBar().showMessage("Review the current workflow stage before authorizing an operation.")
         if self.navigation.currentRow() not in (1, 2):
             with QSignalBlocker(self.navigation):
                 self.navigation.setCurrentRow(1)
@@ -446,9 +450,10 @@ class Desktop(QMainWindow):
             self.open_workflow()
             if self.workflow_dialog is None or self.workflow_dialog.active:
                 return
-            self.workflow_dialog.source.setText(item.text())
+            source = item.data(Qt.ItemDataRole.UserRole)
+            self.workflow_dialog.source.setText(source)
             self.workflow_dialog.tabs.setCurrentIndex(0)
-            self.save_selection("project", item.text())
+            self.save_selection("project", source)
 
     def browse_workbench_project(self):
         path = QFileDialog.getExistingDirectory(self, "Select a project repository")
@@ -819,7 +824,11 @@ class Desktop(QMainWindow):
         self.workbench_projects.clear()
         for row in rows:
             self.saved_projects.addItem(row["repo"], row)
-            self.workbench_projects.addItem(row["repo"])
+            item = QListWidgetItem(self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon),
+                                   f"{Path(row['repo']).name}\n{row['repo']}")
+            item.setData(Qt.ItemDataRole.UserRole, row["repo"])
+            self.workbench_projects.addItem(item)
+        self.project_empty.setVisible(not rows)
         if rows:
             selected = self.saved_selection("project")
             self.workbench_projects.setCurrentRow(next((i for i, row in enumerate(rows) if row["repo"] == selected), 0))

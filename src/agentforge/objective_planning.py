@@ -75,7 +75,7 @@ def context_text(path, data):
 
 def context_candidates(snapshot, objective):
     """Rank only safe, bounded tracked text; use Python's AST for symbols and imports."""
-    words = set(re.findall(r"[a-z0-9_]{3,}", objective.casefold()))
+    words = set(re.findall(r"[a-z0-9]{3,}", objective.casefold()))
     ranked = []
     for path, data in snapshot.files.items():
         text = context_text(path, data)
@@ -91,10 +91,10 @@ def context_candidates(snapshot, objective):
                         symbols.extend(alias.name for alias in node.names)
             except (SyntaxError, RecursionError):
                 pass
-        path_words = set(re.findall(r"[a-z0-9_]{3,}", path.casefold()))
-        symbol_words = {word.casefold() for word in symbols}
+        path_words = set(re.findall(r"[a-z0-9]{3,}", path.casefold()))
+        symbol_words = {word for symbol in symbols for word in re.findall(r"[a-z0-9]{3,}", symbol.casefold())}
         score = 5 * len(words & path_words) + 3 * len(words & symbol_words)
-        score += len(words & set(re.findall(r"[a-z0-9_]{3,}", text.casefold())))
+        score += len(words & set(re.findall(r"[a-z0-9]{3,}", text.casefold())))
         ranked.append((score, path, tuple(symbols[:20]), len(data)))
     return tuple(sorted(ranked, key=lambda row: (-row[0], row[1]))[:40])
 
@@ -113,8 +113,11 @@ def test_inventory(snapshot):
             nodes = ast.parse(text).body
         except (UnicodeError, SyntaxError, RecursionError):
             continue
-        names = tuple(node.name for node in nodes if isinstance(node, ast.FunctionDef)
-                      and node.name.startswith("test_"))
+        names = [node.name for node in nodes if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")]
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                names.extend(f"{node.name}::{method.name}" for method in node.body
+                             if isinstance(method, ast.FunctionDef) and method.name.startswith("test_"))
         if names:
-            discovered.append((path, names))
+            discovered.append((path, tuple(names)))
     return tuple(sorted(discovered)[:32])

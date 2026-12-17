@@ -20,6 +20,9 @@ def apply_theme(app):
     app.setProperty("agentForgeDark", True)
     app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     app.setStyle("Fusion")
+    font = app.font()
+    font.setPointSizeF(max(10.5, font.pointSizeF()))
+    app.setFont(font)
     palette = QPalette()
     role = QPalette.ColorRole
     for key, color in {
@@ -45,6 +48,7 @@ def apply_theme(app):
         }}
         QWidget#sidebar QListWidget {{ background: {PANEL}; border: 0; }}
         QWidget#sidebar QListWidget::item {{ padding: 12px 9px; margin: 3px 0; border-radius: 6px; }}
+        QListWidget#project-list::item {{ padding: 12px; margin: 3px; border-radius: 6px; }}
         QComboBox QAbstractItemView::item, QMenu::item {{ padding: 5px 8px; }}
         QAbstractItemView::item:selected, QAbstractItemView::item:hover, QMenu::item:selected {{
             background: {SELECTED}; color: {TEXT};
