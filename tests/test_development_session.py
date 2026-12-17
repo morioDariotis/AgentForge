@@ -189,7 +189,9 @@ def session_factory(tmp_path, monkeypatch, request):
 
     monkeypatch.setattr(runner, "DockerBackend", ControlledDocker)
 
-    def factory(tasks=1, *, realistic=False, **options):
+    def factory(tasks=1, *, realistic=False, unpackaged=False, **options):
+        if unpackaged:
+            return root, reviewed, trace, responses
         if realistic:
             package_root = tmp_path / "package"
             template = Path(__file__).parents[1] / "examples/af05/report-pipeline"
@@ -213,6 +215,125 @@ def session_factory(tmp_path, monkeypatch, request):
         return files, authorization, package, trace, responses
 
     return factory
+
+
+def test_workbench_new_objective_without_package(session_factory, tmp_path, monkeypatch):
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    desktop = import_module("agentforge.desktop")
+    dialogs = import_module("agentforge.workflow_dialog")
+    application = widgets.QApplication.instance() or widgets.QApplication(["AgentForge", "-platform", "offscreen"])
+    source, reviewed, trace, _ = session_factory(unpackaged=True)
+    window = desktop.Desktop(source, None, local_state=tmp_path / "desktop")
+    window._projects_list(window.library.remember(source, None))
+    window.open_workbench_project()
+    dialog = window.workflow_dialog
+    assert window.pages.currentWidget() is dialog and not dialog.isWindow()
+    assert not (tmp_path / "package").exists()
+    calls = []
+    task = {"title": "Immutable record", "objective": "Create a frozen record type",
+            "writes": ["src/records.py"], "reads": [], "acceptance": ["Record has name and count"],
+            "instructions": "Expose a frozen dataclass Record(name, count)."}
+    fixture = (
+        "import subprocess\nimport sys\n\n\n"
+        "def test_record():\n"
+        "    code = \"import sys; sys.path.insert(0, '/workspace/src'); from records import Record; "
+        "r = Record('name', 2); assert (r.name, r.count) == ('name', 2)\"\n"
+        "    assert subprocess.run([sys.executable, '-IB', '-c', code], timeout=5).returncode == 0\n"
+    )
+    checks = [
+        {"id": "behavior", "kind": "pytest", "inputs": ["src/records.py", "verification/test_record.py"],
+         "targets": ["verification/test_record.py"], "required_tests": ["verification/test_record.py::test_record"]},
+        {"id": "lint", "kind": "ruff", "inputs": ["src/records.py"], "targets": ["src/records.py"]},
+        {"id": "negative-baseline", "kind": "file", "path": "src/records.py",
+         "text": MODULES["src/records.py"].decode()},
+    ]
+    proposal = {"name": "Records feature", "architecture": "A small pure Python record.",
+                "requirements": "Expose the immutable record.", "tasks": [task]}
+    verification = {"task_gates": [checks], "final": checks,
+                    "fixtures": [{"path": "verification/test_record.py", "contents": fixture}]}
+
+    def cloud(host, port, path, body, *, authorization, start, write, **_):
+        request = json.loads(body)
+        assert authorization == "fixture-openai-credential" and request["model"] == "deepseek-flash"
+        calls.append(request["messages"][0]["content"])
+        text = {1: "Clarify the record fields.", 2: json.dumps(proposal), 3: json.dumps(verification),
+                4: "VALUE = 0\n"}.get(
+            len(calls), MODULES["src/records.py"].decode())
+        start("application/json")
+        write(json.dumps({"model": "deepseek-flash", "choices": [{"message": {"role": "assistant", "content": text},
+                                                                 "finish_reason": "stop"}],
+                          "usage": {"prompt_tokens": 130, "completion_tokens": 47}}).encode())
+
+    def settled():
+        deadline = time.monotonic() + 180
+        while dialog.active is not None and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(.01)
+        assert dialog.active is None, dialog.status.text()
+
+    monkeypatch.setattr(dialogs, "InferenceSession",
+                        lambda policy, key: inference_module.InferenceSession(policy, key, send_cloud=cloud))
+    monkeypatch.setattr(dialog.workflow.settings, "load", lambda: SimpleNamespace(settings=reviewed))
+    monkeypatch.setattr(workflow, "DockerBackend", runner.DockerBackend)
+    approvals = []
+    monkeypatch.setattr(dialog, "confirm", lambda title, digest: approvals.append((title, digest)) or True)
+    buttons = {button.text(): button for button in dialog.findChildren(widgets.QPushButton)}
+    before = development.source_snapshot(source)
+    try:
+        dialog.planning_mode.setCurrentText("New objective")
+        dialog.question.setPlainText("Create an immutable Python record with name and count.")
+        dialog.profiles.mode.setCurrentText("CLOUD")
+        dialog.profiles.roles["implementation"][2].setValue(2)
+        dialog.profiles.key.setText("fixture-openai-credential")
+        buttons["Apply profiles and start budget"].click()
+        buttons["Suggest tracked context"].click()
+        settled()
+        assert dialog.context.topLevelItemCount() and dialog.context_baseline == before.head
+        buttons["Preview requirements discussion"].click()
+        settled()
+        assert not calls
+        buttons["Approve and send"].click()
+        settled()
+        assert "Clarify" in dialog.architect_content.toPlainText()
+        buttons["Preview structured proposal"].click()
+        settled()
+        buttons["Approve and send"].click()
+        settled()
+        assert dialog.objective_draft and dialog.proposal.tasks[0].writes == ("src/records.py",), dialog.status.text()
+        buttons["Preview verification authoring"].click()
+        settled()
+        buttons["Approve and send"].click()
+        settled()
+        assert dialog.catalog_review and "test_record" in dialog.verification_summary.toPlainText(), dialog.status.text()
+        buttons["Compile and preview"].click()
+        assert dialog.approval is None
+        buttons["Authorize baseline checks"].click()
+        settled()
+        assert "unavailable on baseline" in dialog.verification_summary.toPlainText()
+        assert "FAIL against original bytes" in dialog.verification_summary.toPlainText()
+        if os.environ.get("AF05_VERIFY_REAL"):
+            assert "exact isolated collection PASS" in dialog.verification_summary.toPlainText()
+        buttons["Approve catalog and seal"].click()
+        settled()
+        assert dialog.sealed_catalog and (dialog.sealed_catalog / "manifest.toml").is_file(), dialog.status.text()
+        assert dialog.sealed_catalog.with_suffix(".approval.json").is_file()
+        buttons["Compile and preview"].click()
+        settled()
+        assert dialog.approval and dialog.approval[1].digest == dialog.catalog_review.package, dialog.status.text()
+        buttons["Approve and run"].click()
+        settled()
+        assert dialog.result and "SUCCESS" in dialog.report.toPlainText(), dialog.status.text()
+        buttons["Accept result"].click()
+        settled()
+        assert "Operator decision: accept" in dialog.report.toPlainText()
+        assert len(calls) == 5 and len(trace) == 2 and len(approvals) == 7
+        state = dialog.workflow.live_state(dialog.session)
+        assert state["tasks"][0][2] == "ACCEPTED" and state["frontier"] and state["attempt"]
+        assert development.source_snapshot(source) == before
+    finally:
+        dialog.cancel()
+        dialog.close()
+        window.close()
 
 
 def test_hybrid_architect_and_verified_escalation_share_budget(session_factory, tmp_path, monkeypatch):

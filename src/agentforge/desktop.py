@@ -23,7 +23,7 @@ from .project_workspace import (
     gate_declarations,
 )
 from .readiness import next_task, progress, readiness
-from .repository import initialize_repository, inspect_repository
+from .repository import _directory, _entry, initialize_repository, inspect_repository
 from .result_integration import integrate_result, preview_integration
 from .runtime import Review
 from .scheduler_cli import SchedulerFiles, json_value, load_scheduler
@@ -35,6 +35,7 @@ from .workspace_settings import DesktopSettings, SettingsStore, discover_environ
 from PySide6.QtCore import (
     QObject,
     QRunnable,
+    QSettings,
     QSignalBlocker,
     Qt,
     QThreadPool,
@@ -57,12 +58,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -100,7 +103,7 @@ class Desktop(QMainWindow):
 
         apply_theme(QApplication.instance())
         self.setWindowTitle("AgentForge")
-        self.resize(1100, 750)
+        self.resize(1260, 820)
         self.loader = scheduler_loader
         self.pool = QThreadPool(self)
         self.jobs = []
@@ -142,7 +145,7 @@ class Desktop(QMainWindow):
         shell.setContentsMargins(0, 0, 0, 0)
         rail = QWidget()
         rail.setObjectName("sidebar")
-        rail.setFixedWidth(160)
+        rail.setFixedWidth(180)
         navigation = QVBoxLayout(rail)
         navigation.setContentsMargins(12, 16, 12, 12)
         brand = QLabel("AgentForge")
@@ -180,7 +183,7 @@ class Desktop(QMainWindow):
         self.overview = self._text(overview)
         self.overview.setPlainText("Open or create a project to see its plan, readiness and execution blockers.")
         overview.addLayout(self._buttons(("Refresh project status", self.refresh),))
-        project_layout = self._tab(pages, "Projects", scroll=True)
+        project_layout = self._tab(pages, "Project runtime", scroll=True)
         self._title(project_layout, "Projects", "Open a saved project or select an existing repository.")
         self.saved_projects = QComboBox()
         project_layout.addWidget(self.saved_projects)
@@ -348,11 +351,24 @@ class Desktop(QMainWindow):
         settings_layout = self._tab(pages, "Settings", scroll=True)
         self._title(settings_layout, "Environment setup", "Review installed tools, local models and pinned images.")
         self._settings_page(settings_layout)
-        self.navigation.addItems(["Home", "Projects", "Laboratory", "Analytics", "Settings"])
+        settings_layout.addLayout(self._buttons(("Configure providers and execution profiles", self.open_profiles),))
+        hub = self._tab(pages, "Projects")
+        self._title(hub, "Projects", "Choose a repository to start or continue a development objective.")
+        self.workbench_projects = QListWidget()
+        hub.addWidget(self.workbench_projects)
+        self.workbench_projects.itemDoubleClicked.connect(lambda _: self.open_workbench_project())
+        hub.addLayout(self._buttons(("Open selected project", self.open_workbench_project),
+                                    ("Browse repository…", self.browse_workbench_project)))
+        for title, icon in (("Projects", QStyle.StandardPixmap.SP_DirIcon),
+                            ("Development", QStyle.StandardPixmap.SP_FileDialogDetailedView),
+                            ("Sessions", QStyle.StandardPixmap.SP_FileIcon),
+                            ("Settings", QStyle.StandardPixmap.SP_ComputerIcon),
+                            ("Advanced", QStyle.StandardPixmap.SP_FileDialogListView)):
+            self.navigation.addItem(QListWidgetItem(self.style().standardIcon(icon), title))
         self.navigation.currentTextChanged.connect(self._navigate)
         self.workspace_buttons = []
-        for name in ("Projects", "Overview", "Plan", "Execution", "Results", "Agents"):
-            button = QPushButton(name if name != "Agents" else "Advanced")
+        for name in ("Home", "Project runtime", "Overview", "Plan", "Execution", "Results", "Agents", "Laboratory", "Analytics"):
+            button = QPushButton(name)
             button.clicked.connect(lambda _, page=name: self._navigate(page))
             self.workspace_routes.addWidget(button)
             self.workspace_buttons.append(button)
@@ -368,12 +384,25 @@ class Desktop(QMainWindow):
             self.refresh()
 
     def _navigate(self, name):
-        project = name in ("Projects", "Overview", "Plan", "Execution", "Results", "Agents")
-        for button in self.workspace_buttons:
-            button.setVisible(project)
-        if project and self.navigation.currentRow() != 1:
+        if self.workflow_dialog and self.workflow_dialog.active and name not in ("Development", "Sessions"):
             with QSignalBlocker(self.navigation):
                 self.navigation.setCurrentRow(1)
+            self.statusBar().showMessage("Wait for the active operation or cancel it in Development.")
+            return
+        if name in ("Development", "Sessions"):
+            self.open_workflow()
+            if name == "Sessions" and self.workflow_dialog is not None and not self.workflow_dialog.active:
+                self.workflow_dialog.tabs.setCurrentIndex(3)
+            return
+        if name == "Advanced":
+            name = "Home"
+        project = name in ("Home", "Project runtime", "Overview", "Plan", "Execution", "Results", "Agents",
+                           "Laboratory", "Analytics")
+        for button in self.workspace_buttons:
+            button.setVisible(project)
+        if project:
+            with QSignalBlocker(self.navigation):
+                self.navigation.setCurrentRow(4)
         for index in range(self.pages.count()):
             if self.pages.tabText(index) == name:
                 self.pages.setCurrentIndex(index)
@@ -386,15 +415,73 @@ class Desktop(QMainWindow):
         if self.settings:
             self.new_experiment()
         else:
-            self.navigation.setCurrentRow(4)
+            self.navigation.setCurrentRow(3)
 
     def open_workflow(self):
         from .workflow_dialog import WorkflowDialog
 
+        if self.started is not None or self.lab_cancel is not None:
+            self.statusBar().showMessage("Settle the active legacy operation before opening Development.")
+            return
         if self.workflow_dialog is None:
             self.workflow_dialog = WorkflowDialog(self, Job)
+            self.workflow_dialog.setWindowFlags(Qt.WindowType.Widget)
+            self.pages.addTab(self.workflow_dialog, "Development")
+        for button in self.workspace_buttons:
+            button.hide()
+        self.pages.setCurrentWidget(self.workflow_dialog)
+        if self.navigation.currentRow() not in (1, 2):
+            with QSignalBlocker(self.navigation):
+                self.navigation.setCurrentRow(1)
         self.workflow_dialog.show()
-        self.workflow_dialog.raise_()
+
+    def open_profiles(self):
+        self.open_workflow()
+        if self.workflow_dialog is not None and not self.workflow_dialog.active:
+            self.workflow_dialog.tabs.setCurrentIndex(4)
+
+    def open_workbench_project(self):
+        item = self.workbench_projects.currentItem()
+        if item is not None:
+            self.open_workflow()
+            if self.workflow_dialog is None or self.workflow_dialog.active:
+                return
+            self.workflow_dialog.source.setText(item.text())
+            self.workflow_dialog.tabs.setCurrentIndex(0)
+            self.save_selection("project", item.text())
+
+    def browse_workbench_project(self):
+        path = QFileDialog.getExistingDirectory(self, "Select a project repository")
+        if path:
+            self.open_workflow()
+            if self.workflow_dialog is None or self.workflow_dialog.active:
+                return
+            self.workflow_dialog.source.setText(path)
+            self.workflow_dialog.register_project()
+            self.workflow_dialog.tabs.setCurrentIndex(0)
+
+    def selection_store(self):
+        path = self.local_state / "workbench-selection.ini"
+        if self.local_state.exists():
+            _directory(self.local_state)
+            info = _entry(path, directory=False, missing=True)
+            if info and (info.st_nlink != 1 or info.st_size > 8192):
+                raise GateError("Workbench selection storage is unsafe.")
+        return QSettings(str(path), QSettings.Format.IniFormat)
+
+    def saved_selection(self, key):
+        try:
+            return self.selection_store().value(key, "", type=str)
+        except (ValueError, OSError):
+            return ""
+
+    def save_selection(self, key, value):
+        try:
+            preferences = self.selection_store()
+            preferences.setValue(key, value)
+            preferences.sync()
+        except (ValueError, OSError):
+            self.statusBar().showMessage("Local workbench selection could not be saved.")
 
     def _settings_page(self, layout):
         layout.addWidget(QLabel("Review the local environment once, then reuse it for each experiment."))
@@ -729,8 +816,13 @@ class Desktop(QMainWindow):
 
     def _projects_list(self, rows):
         self.saved_projects.clear()
+        self.workbench_projects.clear()
         for row in rows:
             self.saved_projects.addItem(row["repo"], row)
+            self.workbench_projects.addItem(row["repo"])
+        if rows:
+            selected = self.saved_selection("project")
+            self.workbench_projects.setCurrentRow(next((i for i, row in enumerate(rows) if row["repo"] == selected), 0))
         self.home_recent.setText("Recent projects\n" + "\n".join(row["repo"] for row in rows[:5])
                                  if rows else "No saved projects yet.")
 

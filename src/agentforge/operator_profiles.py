@@ -179,6 +179,8 @@ class OperatorProfiles:
         self.provider_preset()
         self.refresh_roles()
         self.refresh_saved()
+        if self.ui.desktop.saved_selection("profile") == self.saved.currentText() and self.saved.currentText():
+            self.load()
 
     def provider_preset(self):
         flash = self.provider.currentText() == DEEPSEEK
@@ -302,6 +304,9 @@ class OperatorProfiles:
         self.saved.clear()
         try:
             self.saved.addItems(self.store().childKeys())
+            selected = self.ui.desktop.saved_selection("profile")
+            if self.saved.findText(selected) >= 0:
+                self.saved.setCurrentText(selected)
         except ValueError:
             self.state.setText("Local execution profile storage could not be opened safely.")
 
@@ -357,6 +362,7 @@ class OperatorProfiles:
             return False
         self.refresh_saved()
         self.saved.setCurrentText(name)
+        self.ui.desktop.save_selection("profile", name)
         return True
 
     def load(self):
@@ -382,6 +388,7 @@ class OperatorProfiles:
                 for field, value in zip(fields[2:], limits, strict=True):
                     field.setValue(value)
             self.key.clear()
+            self.ui.desktop.save_selection("profile", name)
             self.state.setText("Profile loaded. Enter any required API credential, then apply.")
         except (ValueError, KeyError, TypeError):
             self.state.setText("The saved profile could not be loaded.")

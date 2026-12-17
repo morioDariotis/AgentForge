@@ -3,14 +3,14 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 
-BACKGROUND = "#17191D"
-PANEL = "#1E2127"
-INPUT = "#262A32"
-SELECTED = "#343C49"
-BORDER = "#3B424D"
+BACKGROUND = "#14181F"
+PANEL = "#1B222C"
+INPUT = "#202A36"
+SELECTED = "#31445B"
+BORDER = "#354454"
 TEXT = "#E5E7EB"
 SECONDARY = "#A0A8B5"
-ACCENT = "#528BDB"
+ACCENT = "#64A5F0"
 ERROR = "#E57373"
 
 
@@ -35,8 +35,8 @@ def apply_theme(app):
     app.setStyleSheet(f"""
         QWidget, QDialog, QMessageBox {{ background: {BACKGROUND}; color: {TEXT}; }}
         QWidget#sidebar, QStatusBar, QGroupBox, QMenu {{ background: {PANEL}; color: {TEXT}; }}
-        QLabel#brand {{ font-size: 20px; font-weight: bold; padding: 7px; }}
-        QLabel[title="true"] {{ font-size: 24px; font-weight: bold; }}
+        QLabel#brand {{ font-size: 22px; font-weight: bold; padding: 10px 6px; }}
+        QLabel[title="true"] {{ font-size: 26px; font-weight: bold; padding: 3px 0 8px; }}
         QLabel[formError="true"] {{ color: {ERROR}; }}
         QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
         QListWidget, QTreeWidget, QTableWidget, QComboBox QAbstractItemView {{
@@ -44,13 +44,13 @@ def apply_theme(app):
             selection-background-color: {SELECTED}; selection-color: {TEXT};
         }}
         QWidget#sidebar QListWidget {{ background: {PANEL}; border: 0; }}
-        QWidget#sidebar QListWidget::item {{ padding: 10px 8px; }}
+        QWidget#sidebar QListWidget::item {{ padding: 12px 9px; margin: 3px 0; border-radius: 6px; }}
         QComboBox QAbstractItemView::item, QMenu::item {{ padding: 5px 8px; }}
         QAbstractItemView::item:selected, QAbstractItemView::item:hover, QMenu::item:selected {{
             background: {SELECTED}; color: {TEXT};
         }}
-        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: 4px; }}
-        QPushButton {{ padding: 6px 9px; }}
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: 5px 7px; }}
+        QPushButton {{ padding: 7px 10px; }}
         QPushButton:hover, QComboBox:hover {{ background: {SELECTED}; color: {TEXT}; }}
         QPushButton:pressed, QPushButton:checked {{ background: #2A466B; color: {TEXT}; }}
         QPushButton[primary="true"] {{ background: #264D7D; color: {TEXT}; font-weight: bold; }}
