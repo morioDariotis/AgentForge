@@ -11,6 +11,28 @@ from threading import Thread
 
 BRIDGE = Path(__file__).with_name("container_bridge.py")
 EVENT_PREFIX = b"AF05_BRIDGE "
+EVENT_BYTES = 8192
+EVENT_SCAN_BYTES = 2 * 1024 * 1024
+
+
+def provider_events(stream):
+    """Drain oversized diagnostic records in bounded chunks without killing OpenCode."""
+    scanned = 0
+    while line := stream.readline(EVENT_BYTES + 1):
+        scanned += len(line)
+        if scanned > EVENT_SCAN_BYTES:
+            raise ValueError("Provider diagnostic scan limit")
+        if len(line) > EVENT_BYTES:
+            while not line.endswith(b"\n"):
+                line = stream.readline(EVENT_BYTES + 1)
+                scanned += len(line)
+                if scanned > EVENT_SCAN_BYTES:
+                    raise ValueError("Provider diagnostic scan limit")
+                if not line:
+                    break
+            yield None
+        else:
+            yield line
 
 
 def bridge_event(event: str, **fields: int) -> None:
@@ -113,16 +135,20 @@ def run(model: str, prompt: str, context: str, *, read_paths=("result.txt",), wr
             cwd="/workspace", env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         ) as worker:
-            while line := worker.stdout.readline(8193):
-                if len(line) > 8192:
-                    worker.kill()
-                    status = worker.wait()
-                    print(f"AF03_PROVIDER_EXIT {status}", file=sys.stderr, flush=True)
-                    bridge_event("provider_event_limit")
-                    return 3
-                refused |= connection_error(line)
-                sys.stderr.buffer.write(b"AF03_EVENT " + base64.b64encode(line) + b"\n")
-                sys.stderr.buffer.flush()
+            try:
+                for line in provider_events(worker.stdout):
+                    if line is None:
+                        bridge_event("provider_event_omitted")
+                        continue
+                    refused |= connection_error(line)
+                    sys.stderr.buffer.write(b"AF03_EVENT " + base64.b64encode(line) + b"\n")
+                    sys.stderr.buffer.flush()
+            except ValueError:
+                worker.kill()
+                status = worker.wait()
+                print(f"AF03_PROVIDER_EXIT {status}", file=sys.stderr, flush=True)
+                bridge_event("provider_event_limit")
+                return 3
             status = worker.wait()
             if status and refused:
                 # Probe only the literal approved endpoint. This records the

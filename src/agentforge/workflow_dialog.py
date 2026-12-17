@@ -10,7 +10,6 @@ from .gate_engine import redact
 from .gate_spec import GateError, fingerprint
 from .inference import InferenceSession
 from .operator_profiles import NATIVE_IMAGE, OperatorProfiles
-from .repository import _directory
 from .workflow import (
     Disposition,
     Proposal,
@@ -118,6 +117,12 @@ class WorkflowDialog(QDialog):
         self.reject_button = result_controls.itemAt(2).widget()
         self.accept_button.setEnabled(False)
         self.reject_button.setEnabled(False)
+        recovery_controls = self.buttons(self.results, ("Reconcile ownership", lambda: self.recover("reconcile")),
+                                         ("Retry / resume verified frontier", lambda: self.recover("retry")))
+        self.reconcile_button = recovery_controls.itemAt(0).widget()
+        self.retry_button = recovery_controls.itemAt(1).widget()
+        self.reconcile_button.setEnabled(False)
+        self.retry_button.setEnabled(False)
         self.report = QPlainTextEdit(readOnly=True)
         self.diff = QPlainTextEdit(readOnly=True)
         self.results.addWidget(self.report)
@@ -580,21 +585,24 @@ class WorkflowDialog(QDialog):
                 self.reject_button.setEnabled(False)
                 self.job(lambda *_: self.workflow.inspect(identifier, graphical=True), self.show_result)
 
-        def recent(*_):
-            if not self.workflow.base.exists():
-                return []
-            root = _directory(self.workflow.base)
-            return sorted((entry.name for entry in root.iterdir()
-                           if len(entry.name) == 32 and all(char in "0123456789abcdef" for char in entry.name)),
-                          reverse=True)
-
-        self.job(recent, display)
+        self.job(lambda *_: self.workflow.sessions(), display)
 
     def show_result(self, value):
         progress, result, (report, ledger), patch, verdict, operator = value
         self.result = (result, operator) if result and not verdict else None
         self.accept_button.setEnabled(self.result is not None and progress.outcome == "SUCCESS")
         self.reject_button.setEnabled(self.result is not None)
+        self.reconcile_button.setEnabled(progress.outcome == "INTERRUPTED")
+        self.retry_button.setEnabled(progress.outcome in ("BLOCKED", "INTERRUPTED"))
+        if progress.outcome in ("BLOCKED", "INTERRUPTED"):
+            report += ("\n\nReview the attempt, transport and cleanup details above. "
+                       "Use Reconcile ownership only after prior execution has stopped. "
+                       "Retry requires verified cleanup, a current authorization and remaining budget. "
+                       "An expired or unavailable cloud budget requires a fresh approved session.")
+            if "provider_event_limit" in report:
+                report += ("\nThe coding helper stopped after its provider diagnostic limit. "
+                           "Select the repaired, independently verified coding image in Desktop Settings "
+                           "before preparing a new session.")
         decision = f"\nOperator decision: {verdict.decision}\n" if verdict else ""
         if ledger:
             summary = "\n".join(self.budget_lines(ledger.model_dump(mode="json")))
@@ -602,6 +610,21 @@ class WorkflowDialog(QDialog):
         self.report.setPlainText(f"{progress.outcome}\n{decision}\n{report}")
         self.diff.setPlainText(patch)
         self.tabs.setCurrentIndex(3)
+
+    def recover(self, action):
+        identifier, inference = self.session, self.inference
+        if not identifier:
+            return
+
+        def display(approval):
+            title = ("Authorize ownership reconciliation (no inference)" if action == "reconcile"
+                     else "Authorize retry from the verified frontier (may incur charges)")
+            if self.confirm(title, fingerprint(approval)) and self.session == identifier and self.inference is inference:
+                self.job(lambda emit, cancel: self.workflow.recover(
+                    approval, fingerprint(approval), cancel, emit, inference), self.show_result,
+                    cancellable=action == "retry")
+
+        self.job(lambda *_: self.workflow.recovery_preview(identifier, action, inference), display)
 
     def decide(self, action):
         if not self.result:

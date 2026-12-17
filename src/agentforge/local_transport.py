@@ -318,6 +318,16 @@ def dispatch(
         if kind != b"Q" or sequence != identifier + 1 or sequence > REQUEST_LIMIT:
             raise ProtocolError("Invalid request order or attempt request limit exceeded")
         identifier = sequence
+        upstream_recorded = False
+
+        def track(kind, value):
+            nonlocal upstream_recorded
+            if kind == "upstream_finished":
+                if upstream_recorded or value != 1:
+                    raise ProtocolError("Duplicate upstream completion")
+                upstream_recorded = True
+            if observe:
+                observe(kind, value)
 
         def reserve(size: int) -> None:
             nonlocal total
@@ -344,7 +354,8 @@ def dispatch(
             phase("upstream.exchange")
             (inference or relay_chat)(
                 endpoint, model, "POST", CHAT_PATH, body, timeout=min(300, deadline - time.monotonic()),
-                cancel=cancel, observe=observe, start=start, write=write, cleanup_failure=cleanup_failure, phase=phase,
+                cancel=cancel, observe=track if observe else None, start=start, write=write,
+                cleanup_failure=cleanup_failure, phase=phase,
             )
         except RelayError as exc:
             try:
@@ -354,8 +365,8 @@ def dispatch(
                     cleanup_failure("stdin.write_error", failure)
             raise ProtocolError(f"Inference was not completed: {exc}") from exc
         else:
-            if observe:
-                observe("upstream_finished", 1)
+            if observe and not upstream_recorded:
+                track("upstream_finished", 1)
             phase("stdin.write_completion")
             send(writer, b"Z", sequence)
             if observe:

@@ -66,6 +66,37 @@ def test_cloud_framing_keeps_credential_and_provider_endpoint_out_of_workspace()
     assert (row["input_tokens"], row["output_tokens"], row["estimated_micros"], row["state"]) == (15, 3, 21, "reported")
 
 
+def test_paid_response_header_failure_preserves_upstream_completion():
+    policy = build_policy()
+    identity = policy.route_identity("escalation")
+    events = []
+
+    def upstream(*_, start, write, observe, **kwargs):
+        observe("authorized", 1)
+        observe("forwarded", 1)
+        start("application/json")
+        write(json.dumps({"model": "fixture-code", "choices": [],
+                          "usage": {"prompt_tokens": 15, "completion_tokens": 3}}).encode())
+
+    session = inference.InferenceSession(policy, "fixture", send_cloud=upstream)
+    incoming = BytesIO()
+    bridge.send(incoming, b"Q", 1, json.dumps({"model": identity.model,
+                "messages": [{"role": "user", "content": "fixture"}]}).encode())
+    incoming.seek(0)
+
+    class ClosedWriter(BytesIO):
+        def write(self, data):
+            raise OSError(22, "Invalid argument")
+
+    with pytest.raises(OSError):
+        transport.dispatch(incoming, ClosedWriter(), identity.endpoint, identity.model,
+                           deadline=monotonic() + 10, cancel=Event(),
+                           observe=lambda key, count: events.append((key, count)),
+                           inference=lambda *args, **kwargs: session.exchange(identity, "escalation", *args, **kwargs))
+    assert ("upstream_finished", 1) in events and ("completed", 1) not in events
+    assert session.ledger.summary()["requests"][0]["state"] == "reported"
+
+
 def test_budget_reserves_atomically_and_keeps_interrupted_cost_unknown():
     reservations = []
     policy = build_policy(micros=8552)

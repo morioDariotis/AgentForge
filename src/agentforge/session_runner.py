@@ -257,9 +257,9 @@ def _failure(scheduler, record, cancel):
     return "BLOCKED", f"Attempt stopped ({category})"
 
 
-def _infrastructure_retry(files, authorization, scheduler, prior):
+def _infrastructure_retry(files, authorization, scheduler, prior, *, manual=False):
     policy = authorization.preview.infrastructure
-    if (policy == "stop" or prior.classification != "infrastructure"
+    if (policy == "stop" and not manual or prior.classification != "infrastructure"
             or prior.request is None or prior.approval is None or prior.receipts
             or prior.candidate != prior.request.candidate or prior.paths):
         return None
@@ -315,8 +315,16 @@ def _infrastructure_retry(files, authorization, scheduler, prior):
         reservation = next((entry for entry in entries if entry.task == prior.task), None)
         if reservation is None and len(entries) >= 2:
             return None
-    elif (policy in ("retry-settled-once", "retry-provider-and-pipe") and execution.get("status") == "ERROR"
-          and execution.get("frontend_exit") == 0 and execution.get("retryable_close") is True):
+    elif ((policy in ("retry-settled-once", "retry-provider-and-pipe") and execution.get("status") == "ERROR"
+           and execution.get("frontend_exit") == 0 and execution.get("retryable_close") is True)
+          or (manual and execution.get("status") in ("ERROR", "EXITED")
+              and type(execution.get("frontend_exit")) is int
+              and isinstance(execution.get("inference"), dict)
+              and type(execution.get("upstream_finished")) is int
+              and execution["upstream_finished"] == execution["inference"].get("forwarded")
+              and isinstance(execution.get("pipe_cleanup"), dict)
+              and all(execution["pipe_cleanup"].get(name) in ("closed", "closed_with_error")
+                      for name in ("stdin", "stdout", "stderr")))):
         approved = InfrastructureRetry(**binding)
         saved = files.root / "infra-retry.json"
         reservation = (files.read(saved.name, InfrastructureRetry)
@@ -330,7 +338,7 @@ def _infrastructure_retry(files, authorization, scheduler, prior):
     return approved
 
 
-def _attempts(files, authorization, scheduler, task, frontier, active, budget, emit):
+def _attempts(files, authorization, scheduler, task, frontier, active, budget, emit, manual_retry=None):
     root = Path(scheduler.runtime.view().repository)
     journal = root / ".git" / "agentforge-scheduler"
     cancel = budget.cancel
@@ -346,7 +354,8 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             return prior, None, None
         infra = None
         if prior and prior.stage == "stopped" and prior.classification not in RETRY:
-            infra = _infrastructure_retry(files, authorization, scheduler, prior)
+            infra = _infrastructure_retry(files, authorization, scheduler, prior,
+                                          manual=manual_retry == fingerprint(prior))
             if infra is None:
                 outcome, reason = _failure(scheduler, prior, cancel)
                 return None, outcome, reason
@@ -425,7 +434,7 @@ def _attempts(files, authorization, scheduler, task, frontier, active, budget, e
             emit(message)
 
 
-def _loop(files, authorization, package, scheduler, budget, emit):
+def _loop(files, authorization, package, scheduler, budget, emit, manual_retry=None):
     journal = Path(scheduler.runtime.view().repository) / ".git" / "agentforge-scheduler"
     frontier = None
     for index, identifier in enumerate(package.order, 1):
@@ -435,7 +444,8 @@ def _loop(files, authorization, package, scheduler, budget, emit):
             continue
         active = scheduler.dry_run()["current"]
         emit(f"[{index:02}/{len(package.order):02}] {view.task(identifier).title}")
-        record, outcome, reason = _attempts(files, authorization, scheduler, identifier, frontier, active, budget, emit)
+        record, outcome, reason = _attempts(files, authorization, scheduler, identifier, frontier, active, budget, emit,
+                                            manual_retry)
         if record is None:
             return frontier, outcome, reason
         _check_saved_grant(files, authorization, record)
@@ -447,12 +457,17 @@ def _loop(files, authorization, package, scheduler, budget, emit):
     return frontier, "RUNNING", "All task gates passed. Final verification is pending."
 
 
-def execute_session(files, *, cancel=None, emit=print, resume=False, inference=None):
+def execute_session(files, *, cancel=None, emit=print, resume=False, inference=None, recovery=None):
     from .session_results import final_gates, publish_local, report, verify_published
 
     cancel = cancel if cancel is not None else Event()
     with files.lock():
         authorization, package, progress = files.reopen()
+        if recovery is not None and (
+                recovery.action != "retry" or recovery.session != authorization.preview.id
+                or recovery.authorization != fingerprint(authorization) or recovery.progress != fingerprint(progress)
+                or progress.outcome not in ("BLOCKED", "INTERRUPTED") or datetime.now(UTC) >= authorization.deadline):
+            raise GateError("The retry approval, session state or deadline changed.")
         if progress.outcome in ("SUCCESS", "PARTIAL_SUCCESS"):
             if resume:
                 root = Path(authorization.preview.source)
@@ -489,9 +504,16 @@ def execute_session(files, *, cancel=None, emit=print, resume=False, inference=N
             if (inference is None or inference.policy != authorization.preview.inference_policy
                     or inference.ledger.id != authorization.preview.inference_ledger
                     or inference.source != (authorization.preview.source, authorization.preview.baseline)
-                    or progress.outcome != "AUTHORIZED"):
+                    or progress.outcome != "AUTHORIZED" and (not resume or recovery is None)):
                 raise GateError("Metered execution requires the original live workflow ledger and its exact approval")
-            inference.ledger.attach(lambda data: files.save("inference.json", InferenceReport.model_validate(data)))
+            if progress.outcome == "AUTHORIZED":
+                inference.ledger.attach(lambda data: files.save("inference.json", InferenceReport.model_validate(data)))
+            else:
+                saved = files.read("inference.json", InferenceReport)
+                current = InferenceReport.model_validate(inference.ledger.summary())
+                if (saved.model_dump(exclude={"remaining_seconds"}) != current.model_dump(exclude={"remaining_seconds"})
+                        or inference.ledger.persist is None or inference.ledger.failed or inference.ledger.denied):
+                    raise GateError("Original live usage ledger is unavailable or no longer authorizes requests")
         elif inference is not None:
             raise GateError("Inference policy was not part of this session approval")
         source = Path(authorization.preview.source)
@@ -517,12 +539,19 @@ def execute_session(files, *, cancel=None, emit=print, resume=False, inference=N
                                                if inference is None else _prepare(
                                                    files, authorization, package, progress, snapshot, inference))
                         active = scheduler.dry_run()["current"]
+                        if recovery is not None:
+                            if (active is None or active.stage != "stopped"
+                                    or fingerprint(active) != recovery.attempt
+                                    or recovery.authorization != fingerprint(authorization)):
+                                raise GateError("Recovery approval no longer binds the exact stopped attempt")
+                            files.save(f"recovery-{active.id}.json", recovery)
                         if resume and active and active.stage not in ("prepared", "stopped"):
                             try:
                                 scheduler.recover(active.id, authorization.derive("recovery", active.id))
                             except (OSError, ValueError) as exc:
                                 raise InterruptedError(str(exc)) from exc
-                        frontier, outcome, reason = _loop(files, authorization, package, scheduler, budget, emit)
+                        frontier, outcome, reason = _loop(files, authorization, package, scheduler, budget, emit,
+                                                          recovery.attempt if recovery else None)
                         if inference and inference.ledger.denied and outcome not in ("INTERRUPTED", "CANCELLED"):
                             outcome, reason = "BUDGET_EXHAUSTED", "Shared inference budget cannot cover the next request"
                         if outcome == "RUNNING":
@@ -535,11 +564,16 @@ def execute_session(files, *, cancel=None, emit=print, resume=False, inference=N
                                 progress = progress.model_copy(update={"result": "result.json"})
                                 files.save("progress.json", progress)
                         elif frontier and outcome == "BLOCKED" and not budget.cancel.is_set():
-                            budget.admit(30)
-                            publish_local(files, authorization, package, scheduler, progress, frontier, partial=True)
-                            progress = progress.model_copy(update={"result": "partial.json"})
-                            files.save("progress.json", progress)
-                            outcome = "PARTIAL_SUCCESS"
+                            current = scheduler.dry_run()["current"]
+                            if (inference is not None and current is not None
+                                    and _infrastructure_retry(files, authorization, scheduler, current, manual=True)):
+                                reason += ". Verified predecessors retained for an explicitly approved retry."
+                            else:
+                                budget.admit(30)
+                                publish_local(files, authorization, package, scheduler, progress, frontier, partial=True)
+                                progress = progress.model_copy(update={"result": "partial.json"})
+                                files.save("progress.json", progress)
+                                outcome = "PARTIAL_SUCCESS"
             except BudgetExhausted as exc:
                 outcome, reason = "BUDGET_EXHAUSTED", str(exc)
             except (InterruptedError, KeyboardInterrupt) as exc:

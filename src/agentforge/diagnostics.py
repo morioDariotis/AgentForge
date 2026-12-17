@@ -24,7 +24,8 @@ _CATEGORIES = {
     "completed": "Read the independently verified candidate and gate results.",
 }
 BRIDGE_EVENTS = {
-    "bridge_starting": (), "provider_started": (), "provider_event_limit": (), "bridge_refused": (),
+    "bridge_starting": (), "provider_started": (), "provider_event_limit": (), "provider_event_omitted": (),
+    "bridge_refused": (),
     "bridge_shutdown": ("exit",), "bridge_exited_early": ("exit",), "bridge_failed": (),
     "route_rejected": ("status",), "client_disconnected": ("sequence",), "request": ("sequence",),
     "relay_failed": ("sequence", "status"), "response_written": ("sequence",), "response_incomplete": ("sequence",),

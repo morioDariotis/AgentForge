@@ -335,6 +335,10 @@ class InferenceSession:
             raise
         self.ledger.settle(row, paid, counts)
         if paid:
+            # The entire upstream response was received and the trusted ledger
+            # settled before the first byte is delivered to the coding frontend.
+            if observe := transport.get("observe"):
+                observe("upstream_finished", 1)
             if cancel.is_set() or not self.ledger.remaining():
                 raise RelayError("Cloud completion arrived after cancellation or budget expiry")
             start(kind)

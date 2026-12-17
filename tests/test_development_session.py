@@ -141,13 +141,16 @@ def session_factory(tmp_path, monkeypatch, request):
             if self.inference:
                 # The controlled worker sends its bound task prompt over the host route.
                 stage = "escalation" if identity.model == "af-cloud-escalation" else "implementation"
-                output = bytearray()
-                self.inference.exchange(
-                    identity, stage, identity.endpoint, identity.model, "POST", "/v1/chat/completions",
-                    json.dumps({"model": identity.model, "messages": [{"role": "user", "content": material["prompt"]}],
-                                "max_tokens": 500}).encode(), timeout=10, cancel=cancel,
-                    start=lambda _: None, write=output.extend,
-                )
+                simulated = getattr(responses[0], "result", None) if responses else None
+                turns = simulated.inference["forwarded"] if isinstance(simulated, transport.AttachedResult) else 1
+                for _ in range(turns):
+                    output = bytearray()
+                    self.inference.exchange(
+                        identity, stage, identity.endpoint, identity.model, "POST", "/v1/chat/completions",
+                        json.dumps({"model": identity.model, "messages": [{"role": "user", "content": material["prompt"]}],
+                                    "max_tokens": 500}).encode(), timeout=10, cancel=cancel,
+                        start=lambda _: None, write=output.extend,
+                    )
                 provider_text = json.loads(output)["choices"][0]["message"]["content"]
                 assert b"fixture-openai-credential" not in seed
             def cleanup_record(response):
@@ -168,7 +171,7 @@ def session_factory(tmp_path, monkeypatch, request):
                 self._store(owner / "workspace.json", workspace)
 
             for name in material["writes"]:
-                response = provider_text.encode() if provider_text is not None else responses.pop(0)
+                response = provider_text.encode() if provider_text is not None and not responses else responses.pop(0)
                 if isinstance(response, dict):
                     payload.update(response)
                 elif isinstance(response, Exception):
@@ -216,7 +219,6 @@ def test_hybrid_architect_and_verified_escalation_share_budget(session_factory, 
     preflight, authorization, _, trace, _ = session_factory()
     source = Path(authorization.preview.source)
     review_settings = authorization.preview.settings.model_copy(update={"chain": ("fast",)})
-    proposal = workflow.seed_proposal(source, preflight.package, "README.md")
     calls = []
 
     def reply(model, content, options):
@@ -233,7 +235,8 @@ def test_hybrid_architect_and_verified_escalation_share_budget(session_factory, 
         calls.append(request["model"])
         if request["model"] == "fixture-plan":
             assert "README.md" in request["messages"][0]["content"]
-            reply(request["model"], proposal.model_dump_json(), options)
+            reply(request["model"], json.dumps({"architecture": "Reviewed component.",
+                                               "instructions": ["Keep the reviewed gate contract."]}), options)
         else:
             assert "escalation" in request["messages"][0]["content"]
             reply(request["model"], "VALUE = 1\n", options)
@@ -307,12 +310,49 @@ def test_cloud_only_preview_never_selects_a_local_model(session_factory):
     ]
 
 
+def test_metered_retry_preserves_verified_predecessor(session_factory, tmp_path, monkeypatch):
+    _, authorization, package, trace, responses = session_factory(tasks=2)
+    source = Path(authorization.preview.source)
+    cockpit = workflow.Workflow(tmp_path / "desktop")
+    monkeypatch.setattr(cockpit.settings, "load", lambda: SimpleNamespace(settings=authorization.preview.settings))
+    monkeypatch.setattr(workflow, "DockerBackend", runner.DockerBackend)
+    real_preview = workflow.make_preview
+    monkeypatch.setattr(workflow, "make_preview", lambda *args, **kwargs: real_preview(
+        *args, **kwargs, identify=lambda _, model: next(w.identity for w in authorization.preview.workers
+                                                      if w.identity.model == model)))
+    policy = inference_module.InferencePolicy(mode="LOCAL", budget=inference_module.SpendLimit(
+        micros=0, tokens=120000, requests=10, seconds=1200))
+
+    def local(_, model, _method, _path, body, *, start, write, **kwargs):
+        start("application/json")
+        write(json.dumps({"model": model, "choices": [{"message": {"role": "assistant", "content": "fixture"},
+                                                      "finish_reason": "stop"}],
+                          "usage": {"prompt_tokens": 130, "completion_tokens": 47}}).encode())
+
+    inference = inference_module.InferenceSession(policy, None, send_local=local)
+    responses.extend([b"VALUE = 1\n", _settled_pipe_error(), b"VALUE = 2\n"])
+    preview = cockpit.preview(source, package, executor="opencode", native_image=None, attempts=(1, 1),
+                               seconds=1200, attempt_seconds=120, inference=inference)
+    outcome, result, *_ = cockpit.run(preview, package, settings.fingerprint(preview), Event(), lambda _: None,
+                                      inference)
+    assert outcome.outcome == "BLOCKED" and result is None and len(trace) == 2, outcome
+    files = development.SessionFiles(cockpit.base, preview.id)
+    before = runtime.RuntimeStore(files.root / "runtime.sqlite").view().tasks["T01"].acceptance
+    assert before
+    approval = cockpit.recovery_preview(preview.id, "retry", inference)
+    with pytest.raises(ValueError, match="exact recovery"):
+        cockpit.recover(approval, "0" * 64, Event(), lambda _: None, inference)
+    progress, result, *_ = cockpit.recover(approval, settings.fingerprint(approval), Event(), lambda _: None, inference)
+    assert progress.outcome == "SUCCESS" and result and len(trace) == 3, progress
+    assert runtime.RuntimeStore(files.root / "runtime.sqlite").view().tasks["T01"].acceptance == before
+
+
 def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_path, monkeypatch):
     widgets = pytest.importorskip("PySide6.QtWidgets")
     desktop = import_module("agentforge.desktop")
     dialogs = import_module("agentforge.workflow_dialog")
     application = widgets.QApplication.instance() or widgets.QApplication(["AgentForge", "-platform", "offscreen"])
-    preflight, authorization, _, trace, _ = session_factory()
+    preflight, authorization, _, trace, responses = session_factory()
     source = Path(authorization.preview.source)
     window = desktop.Desktop(source, None, local_state=tmp_path / "desktop")
     window.open_workflow()
@@ -326,8 +366,11 @@ def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_p
         assert authorization == "fixture-openai-credential" and authorization not in body.decode()
         assert request["model"] == "deepseek-flash" and request["thinking"] == {"type": "disabled"}
         calls.append(request["model"])
-        text = {1: "Confirm the required behavior in the catalog.", 2: proposal.model_dump_json(),
-                3: "VALUE = 1\n"}[len(calls)]
+        text = {1: "Confirm the required behavior in the catalog.",
+                2: json.dumps({"architecture": "Reviewed component.", "instructions": ["Implement the task."],
+                               "reads": ["unauthorized.py"]}),
+                3: json.dumps({"architecture": "Reviewed component.", "instructions": ["Implement the task."]}),
+                }.get(len(calls), "VALUE = 1\n")
         start("application/json")
         write(json.dumps({"model": "deepseek-flash", "choices": [{"message": {"role": "assistant", "content": text},
                                                                  "finish_reason": "stop"}],
@@ -361,6 +404,7 @@ def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_p
         dialog.question.setPlainText("Implement and verify the component.")
         dialog.profiles.mode.setCurrentText("CLOUD")
         dialog.profiles.money.setValue(1)
+        dialog.profiles.requests.setValue(20)
         dialog.profiles.key.setText("fixture-openai-credential")
         buttons["Apply profiles and start budget"].click()
         buttons["Preview requirements discussion"].click()
@@ -378,22 +422,46 @@ def test_qt_deepseek_workflow_requires_distinct_approvals(session_factory, tmp_p
         assert "Proposal schema" in inspected[-1][1] and "README.md" in inspected[-1][1]
         buttons["Approve and send"].click()
         settled()
-        assert dialog.tasks.topLevelItemCount() == 1 and len(calls) == 2, dialog.status.text()
+        assert dialog.proposal is None and "Immutable fields" in dialog.status.text()
+        buttons["Preview structured proposal"].click()
+        settled()
+        buttons["Approve and send"].click()
+        settled()
+        assert dialog.tasks.topLevelItemCount() == 1 and len(calls) == 3, dialog.status.text()
+        assert dialog.proposal.tasks[0].reads == proposal.tasks[0].reads
+        assert dialog.proposal.tasks[0].writes == proposal.tasks[0].writes
+        assert dialog.proposal.tasks[0].id == proposal.tasks[0].id
         buttons["Compile and preview"].click()
         settled()
         assert dialog.approval and "Verify" in dialog.preview_text.toPlainText(), dialog.status.text()
-        assert "$1.000000" in dialog.preview_text.toPlainText() and len(calls) == 2
+        assert "$1.000000" in dialog.preview_text.toPlainText() and len(calls) == 3
+        observed = transport.AttachedResult(
+            "ERROR", 3, process_state="COMPLETED", upstream_state="SETTLED", upstream_finished=10,
+            stderr=b'AF05_BRIDGE {"event":"provider_event_limit"}\nAF03_PROVIDER_EXIT -9\n',
+            failures=({"operation": "stdin.write_header", "errno": 22, "winerror": None,
+                       "exception": "OSError", "message": "Invalid argument", "traceback": []},),
+            pipe_cleanup={"stdin": "closed_with_error", "stdout": "closed", "stderr": "closed"},
+            inference={"received": 10, "authorized": 10, "forwarded": 10, "completed": 9, "http_status": [200] * 10},
+        )
+        failure = import_module("agentforge.docker_backend").DockerWriterFailure("Controlled header failure", observed)
+        responses.append(failure)
         buttons["Approve and run"].click()
+        settled()
+        assert "BLOCKED" in dialog.report.toPlainText(), dialog.status.text()
+        assert dialog.session in dialog.workflow.sessions() and len(calls) == 13
+        assert not dialog.accept_button.isEnabled()
+        buttons["Retry / resume verified frontier"].click()
+        settled()
         settled()
         assert dialog.result and "SUCCESS" in dialog.report.toPlainText(), dialog.status.text()
         assert "+VALUE = 1" in dialog.diff.toPlainText()
-        assert "531 reported tokens" in dialog.report.toPlainText()
-        assert len(trace) == 1
+        assert "2478 reported tokens" in dialog.report.toPlainText()
+        assert len(trace) == 2
         buttons["Accept result"].click()
         settled()
         assert "Operator decision: accept" in dialog.report.toPlainText(), dialog.status.text()
-        assert len({digest for _, digest in confirmed}) == 4
-        assert calls == ["deepseek-flash"] * 3
+        assert len({digest for _, digest in confirmed}) == 6
+        assert calls == ["deepseek-flash"] * 14
         assert not (source / "src/value.py").exists()
     finally:
         dialog.cancel()
